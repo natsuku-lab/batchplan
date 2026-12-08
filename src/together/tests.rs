@@ -372,8 +372,9 @@ fn another_arm_cannot_pass_through_a_dwelling_tool() {
 
 #[test]
 fn a_shared_carry_preserves_the_synchronized_solution_bit_for_bit() {
-    use crate::{Goal, Grip, PlanOptions, PlanProblem, Pose, Timing, Trajectory};
     use glam::{Quat, Vec3};
+
+    use crate::{Goal, Grip, PlanOptions, PlanProblem, Pose, Timing, Trajectory};
     let r = common::two_pandas().unwrap();
     let d = Device::cpu(&r).unwrap();
     let w = d.upload(&[World::default()]).unwrap();

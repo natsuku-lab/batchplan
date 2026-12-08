@@ -3,11 +3,8 @@
 use std::sync::Arc;
 
 use super::{JointState, Trajectory};
-use crate::{
-    Robot,
-    error::{Result, ensure_input},
-    spline,
-};
+use crate::error::{Result, ensure_input};
+use crate::{Robot, spline};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Remaining {

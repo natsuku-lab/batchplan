@@ -8,7 +8,5 @@ mod prove;
 
 pub(crate) use depth::measure;
 pub(crate) use prove::proven_apart;
-
-#[cfg(feature = "plan")]
 #[cfg(feature = "plan")]
 pub(crate) use prove::{joint_values, revolute_displacement};

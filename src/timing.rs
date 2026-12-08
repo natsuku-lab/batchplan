@@ -14,10 +14,9 @@
 mod remaining;
 #[cfg(feature = "plan")]
 mod sweep;
-pub(crate) use remaining::Remaining;
-
 use glam::Vec3;
 use rayon::prelude::*;
+pub(crate) use remaining::Remaining;
 use serde::{Deserialize, Serialize};
 
 use crate::device::Device;

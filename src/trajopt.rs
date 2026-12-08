@@ -556,7 +556,8 @@ pub struct PlanResult {
 pub struct Planned<'a> {
     /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
     /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
-    /// where the searched path needed them. Empty for a seed that has none.
+    /// where the searched path needed them. Empty for a seed without a path and for overlapping
+    /// clocks, whose motion is given in full by [`Self::trajectory`].
     pub path: &'a [f32],
     /// Executable timing when the planner coordinates several arms or follows an ongoing motion.
     pub trajectory: Option<&'a Trajectory>,
@@ -607,11 +608,16 @@ impl PlanResult {
     /// Seed `item`, problem by problem.
     fn seed(&self, item: usize) -> Planned<'_> {
         Planned {
-            path: self
-                .timed
-                .get(item)
-                .and_then(Option::as_ref)
-                .map_or(&self.paths[item], |t| t.control_points.as_slice()),
+            path: self.timed.get(item).and_then(Option::as_ref).map_or(
+                self.paths[item].as_slice(),
+                |t| {
+                    if t.remaining.is_some() {
+                        &[]
+                    } else {
+                        t.control_points.as_slice()
+                    }
+                },
+            ),
             trajectory: self.timed.get(item).and_then(Option::as_ref),
             valid: self.valid[item],
             length: self.length[item],
@@ -651,6 +657,15 @@ impl PlanResult {
 
     /// The item of the shortest valid seed of `problem`.
     pub(crate) fn best(&self, problem: usize) -> Option<usize> {
+        if !self.timed.is_empty() {
+            let timed = (problem * self.seeds..(problem + 1) * self.seeds)
+                .filter(|&ix| self.valid[ix])
+                .filter_map(|ix| Some((ix, self.timed[ix].as_ref()?.duration())))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((ix, _)) = timed {
+                return Some(ix);
+            }
+        }
         (problem * self.seeds..(problem + 1) * self.seeds)
             .filter(|&i| self.valid[i])
             .min_by(|&a, &b| self.length[a].total_cmp(&self.length[b]))
@@ -670,10 +685,11 @@ pub fn plan(
     o: &PlanOptions,
 ) -> Result<PlanResult> {
     o.check()?;
+    let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
     crate::together::check_ongoing(device.robot(), problems)?;
     let mut result = plan_with(device, worlds, problems, &o.settings())?;
-    crate::together::time_plans(device, worlds, problems, &mut result)?;
-    crate::together::continue_plans(device, worlds, problems, o, &mut result)?;
+    crate::together::time_plans(device, worlds, problems, &mut result, deadline)?;
+    crate::together::continue_plans(device, worlds, problems, o, &mut result, deadline)?;
     Ok(result)
 }
 

@@ -6,6 +6,8 @@ pub(crate) use ongoing::{check_ongoing, continue_plans};
 #[cfg(test)]
 mod tests;
 
+use std::time::Instant;
+
 use crate::error::{Result, ensure_input, input};
 use crate::{
     Contact, Device, Held, Robot, Trajectory, WorldId, Worlds, held, spline, timing, topp,
@@ -53,8 +55,10 @@ pub(crate) struct Coordinated {
     /// The whole robot's checked, timed path.
     pub trajectory: Trajectory,
     /// Seconds at which each participant departs for each step.
+    #[cfg(test)]
     pub starts: Vec<Vec<f32>>,
     /// Seconds at which each participant arrives from each step.
+    #[cfg(test)]
     pub finishes: Vec<Vec<f32>>,
 }
 
@@ -88,6 +92,7 @@ impl std::fmt::Display for Conflict {
 /// An earlier route has priority when two moves cannot depart together. Each route keeps the
 /// geometry of its splines and waits at rest between steps. A conflict reports where the fitting
 /// failed; another priority or a different path may succeed.
+#[cfg(test)]
 pub(crate) fn together(
     device: &Device,
     worlds: &Worlds,
@@ -106,7 +111,7 @@ pub(crate) fn together(
             .iter()
             .map(|&i| Job::new(on.robot(), &problems[i]))
             .collect::<Result<Vec<_>>>()?;
-        solve(on, worlds, &mut jobs)
+        solve(on, worlds, &mut jobs, None)
     })?;
     let mut ordered = vec![None; problems.len()];
     for (items, answers) in groups {
@@ -419,12 +424,15 @@ impl<'a> Job<'a> {
     }
 
     fn answer(&self, trajectory: Trajectory) -> Coordinated {
+        #[cfg(test)]
         let h = trajectory.knot_interval;
+        #[cfg(test)]
         let starts = self
             .starts
             .iter()
             .map(|row| row.iter().map(|&s| s as f32 * h).collect())
             .collect();
+        #[cfg(test)]
         let finishes = self
             .starts
             .iter()
@@ -438,7 +446,9 @@ impl<'a> Job<'a> {
             .collect();
         Coordinated {
             trajectory,
+            #[cfg(test)]
             starts,
+            #[cfg(test)]
             finishes,
         }
     }
@@ -574,6 +584,7 @@ fn solve(
     device: &Device,
     worlds: &Worlds,
     jobs: &mut [Job<'_>],
+    deadline: Option<Instant>,
 ) -> Result<Vec<Result<Coordinated, Rejected>>> {
     let robot = device.robot();
     let n = robot.dof();
@@ -584,6 +595,10 @@ fn solve(
         let mut ids = Vec::new();
         for (i, job) in jobs.iter_mut().enumerate() {
             if answers[i].is_some() {
+                continue;
+            }
+            if !job.direct && deadline.is_some_and(|d| Instant::now() >= d) {
+                answers[i] = Some(Err(Rejected::Uncertified));
                 continue;
             }
             if !job.propose() {
@@ -770,6 +785,7 @@ pub(crate) fn time_plans(
     worlds: &Worlds,
     problems: &[crate::PlanProblem],
     result: &mut crate::PlanResult,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let robot = device.robot();
     if robot.hands() < 2 {
@@ -782,16 +798,29 @@ pub(crate) fn time_plans(
     let mut requests = Vec::new();
     let mut indexes = Vec::new();
     for (i, p) in problems.iter().enumerate() {
-        if p.ongoing.is_some()
-            || p.start_motion.is_some()
-            || !p.constraints.is_empty()
-            || p.holding
-                .iter()
-                .any(|h| !h.also.is_empty() || h.payload.is_some())
-        {
+        if p.start_motion.is_some() || !p.constraints.is_empty() {
             continue;
         }
         if matches!(&p.goal,crate::Goal::Poses(g) if g.iter().flatten().count()<2) {
+            continue;
+        }
+        let mut chains = chains.clone();
+        for h in p.holding.iter().filter(|h| !h.also.is_empty()) {
+            let tied: Vec<_> = std::iter::once(h.hand)
+                .chain(h.also.iter().map(|g| g.hand))
+                .flat_map(|h| robot.hand_joints(h))
+                .collect();
+            let mut chain = Vec::new();
+            let groups = chains.to_mut();
+            for g in groups.iter_mut() {
+                if g.iter().any(|j| tied.contains(j)) {
+                    chain.append(g);
+                }
+            }
+            groups.retain(|g| !g.is_empty());
+            groups.push(chain);
+        }
+        if chains.len() < 2 {
             continue;
         }
         for ix in i * result.seeds..(i + 1) * result.seeds {
@@ -827,43 +856,52 @@ pub(crate) fn time_plans(
             }) {
                 continue;
             }
-            let Ok(original) = Trajectory::time(robot, cp, &crate::Timing::default()) else {
-                continue;
-            };
             requests.push(Together {
                 world: p.world,
                 holding: p.holding.clone(),
                 ..Together::new(paths)
             });
-            indexes.push((ix, original));
+            indexes.push(ix);
         }
     }
     if requests.is_empty() {
         return Ok(());
     }
-    let answers = together(device, worlds, &requests)?;
     result.timed.resize_with(result.paths.len(), || None);
     let holds: Vec<_> = requests.iter().map(|p| p.holding.as_slice()).collect();
     let groups = held::by_hold(device, worlds, &holds, |on, items| {
+        let mut jobs = items
+            .iter()
+            .map(|&k| Job::new(on.robot(), &requests[k]))
+            .collect::<Result<Vec<_>>>()?;
+        let answers = solve(on, worlds, &mut jobs, deadline)?;
         Ok(items
             .iter()
-            .map(|&k| {
-                let (ix, original) = &indexes[k];
-                let answer = match &answers[k] {
-                    Ok(c) if c.trajectory.duration() <= original.duration() => {
-                        Ok(c.trajectory.clone())
-                    }
-                    _ => sweep::certify(on, worlds, requests[k].world, original)
-                        .map(|()| original.clone()),
+            .zip(answers)
+            .map(|(&k, answer)| {
+                let ix = indexes[k];
+                let original =
+                    Trajectory::time(on.robot(), &result.paths[ix], &crate::Timing::default());
+                let chosen = match (answer, original) {
+                    (Ok(c), Ok(t)) if c.trajectory.duration() <= t.duration() => Ok(c.trajectory),
+                    (_, Ok(t)) => sweep::certify(on, worlds, requests[k].world, &t).map(|()| t),
+                    (Ok(c), Err(_)) => Ok(c.trajectory),
+                    (Err(_), Err(_)) => Err(sweep::Failure::Uncertified),
                 };
-                (*ix, answer)
+                (ix, chosen)
             })
             .collect::<Vec<_>>())
     })?;
     for (_, group) in groups {
         for (ix, answer) in group {
             match answer {
-                Ok(t) => result.timed[ix] = Some(t),
+                Ok(t) => {
+                    if let Ok(samples) = t.sample(200.) {
+                        result.length[ix] = crate::shortcut::length(&samples.positions, n);
+                    }
+                    result.timed[ix] = Some(t);
+                }
+                Err(_) if problems[ix / result.seeds].ongoing.is_some() => {}
                 Err(why) => {
                     result.valid[ix] = false;
                     let i = ix / result.seeds;
