@@ -404,12 +404,12 @@ fn separate_clocks<'a>(
             return None;
         };
         if let Some(previous) = clocks.take() {
-            t.remaining = Some(Remaining {
+            t.remaining = Some(Box::new(Remaining {
                 source: Arc::new(previous),
                 joints: owned.clone(),
                 elapsed: 0.,
                 delay: 0.,
-            });
+            }));
         }
         owned.extend(active);
         clocks = Some(t);

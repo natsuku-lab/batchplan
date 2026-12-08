@@ -416,6 +416,34 @@ fn a_shared_carry_preserves_the_synchronized_solution_bit_for_bit() {
         timed(b.path),
         "the control points, clock and knot interval match"
     );
+
+    // A single-arm multi-seed batch must also bypass coordination bit for bit.
+    let panda = common::panda().unwrap();
+    let pd = Device::cpu(&panda).unwrap();
+    let pw = pd.upload(&[World::default()]).unwrap();
+    let mut g = panda.default_q().to_vec();
+    g[0] += 0.35;
+    g[1] -= 0.25;
+    let sp = PlanProblem::new(panda.default_q(), g);
+    let sopts = PlanOptions {
+        seeds: 2,
+        rng_seed: 7,
+        ..Default::default()
+    };
+    let s_main =
+        crate::trajopt::plan_with(&pd, &pw, std::slice::from_ref(&sp), &sopts.settings()).unwrap();
+    let s_got = crate::plan(&pd, &pw, &[sp], &sopts).unwrap();
+    let (ma, ga) = (s_main.at(0).unwrap(), s_got.at(0).unwrap());
+    assert!(
+        ga.trajectory.is_none(),
+        "single-arm plan carries no extra timing"
+    );
+    assert_eq!(ga.path, ma.path, "single-arm path is bit-identical to main");
+    assert_eq!(
+        ga.length.to_bits(),
+        ma.length.to_bits(),
+        "single-arm length is bit-identical to main"
+    );
 }
 
 #[test]
@@ -539,12 +567,12 @@ fn a_free_arm_can_yield_to_another_retained_clock() {
     let start = robot.default_q();
     let inner = time(&crossing.paths[0][0].path);
     let mut outer = time(&crossing.paths[1][0].path);
-    outer.remaining = Some(crate::timing::Remaining {
+    outer.remaining = Some(Box::new(crate::timing::Remaining {
         source: std::sync::Arc::new(inner),
         joints: robot.hand_joints(Hand(0)),
         elapsed: 0.,
         delay: 0.,
-    });
+    }));
     let path = outer.control_points.clone();
     let p = crate::PlanProblem {
         hold: robot.hand_joints(Hand(2)),
@@ -563,7 +591,7 @@ fn a_free_arm_can_yield_to_another_retained_clock() {
         valid: vec![true],
         failures: vec![None],
     };
-    super::continue_plans(&d, &w, &[p], &Default::default(), &mut plans, None).unwrap();
+    super::ongoing::continue_plans(&d, &w, &[p], &Default::default(), &mut plans, None).unwrap();
     let t = plans
         .at(0)
         .expect("the second cart can wait even after the third is at rest")

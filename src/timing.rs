@@ -174,7 +174,7 @@ pub struct Trajectory {
     /// path's span count at the end (or from and to where a stop starts and ends).
     pub time_points: Vec<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) remaining: Option<Remaining>,
+    pub(crate) remaining: Option<Box<Remaining>>,
 }
 
 /// The values of `d`-th differences of control points: (width, weights).

@@ -687,17 +687,10 @@ pub fn plan(
 ) -> Result<PlanResult> {
     o.check()?;
     let settings = o.settings();
-    let robot = device.robot();
-    if robot.hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
+    if device.robot().hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
         return plan_with(device, worlds, problems, &settings);
     }
-    let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
-    let mut problems = corrected_starts(robot, problems)?;
-    crate::together::free_starts(robot, &mut problems)?;
-    let mut result = plan_from_starts(device, worlds, &problems, &settings, deadline)?;
-    crate::together::time_plans(device, worlds, &problems, &mut result, deadline)?;
-    crate::together::continue_plans(device, worlds, &problems, o, &mut result, deadline)?;
-    Ok(result)
+    crate::together::plan_coordinated(device, worlds, problems, o, &settings)
 }
 
 /// [`plan`] with the settings `o` fills in, the constants a caller cannot change among them.
@@ -715,7 +708,7 @@ pub(crate) fn plan_with(
     plan_from_starts(device, worlds, &problems, o, deadline)
 }
 
-fn corrected_starts<'a>(
+pub(crate) fn corrected_starts<'a>(
     robot: &Robot,
     problems: &'a [PlanProblem],
 ) -> Result<Cow<'a, [PlanProblem]>> {
@@ -741,7 +734,7 @@ fn corrected_starts<'a>(
     Ok(corrected)
 }
 
-fn plan_from_starts(
+pub(crate) fn plan_from_starts(
     device: &Device,
     worlds: &Worlds,
     problems: &[PlanProblem],
@@ -1037,7 +1030,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
             );
         }
         held::check_holding(robot, worlds, &p.holding, || format!("problem {pi}"))?;
-        crate::together::check_ongoing(robot, p, pi)?;
+        if p.ongoing.is_some() {
+            crate::together::check_ongoing(robot, p, pi)?;
+        }
     }
     Ok(())
 }

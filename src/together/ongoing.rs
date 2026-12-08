@@ -170,12 +170,12 @@ fn fit(
         r.joints.extend_from_slice(&p.hold);
         base = Arc::make_mut(&mut r.source);
     }
-    base.remaining = Some(Remaining {
+    base.remaining = Some(Box::new(Remaining {
         source: Arc::new(source.clone()),
         joints: p.hold.clone(),
         elapsed: *elapsed,
         delay: 0.,
-    });
+    }));
     let retained = t.remaining.as_ref().expect("attached busy clock");
     let end = retained.duration();
     let fixed = retained.joints.clone();
