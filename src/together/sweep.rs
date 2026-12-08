@@ -23,7 +23,7 @@ pub(super) struct Sweep<'a> {
     robot: &'a Robot,
     scene: &'a cpu::CpuWorld,
     chains: Vec<Vec<Lever>>,
-    grid_slopes: &'a [(f64, f64)],
+    grid_slopes: Vec<(f64, f64)>,
     pad: f64,
     // Indices into each chain's cumulative travel, below the pair's shared ancestor.
     relative: Vec<[usize; 2]>,
@@ -102,11 +102,11 @@ impl<'a> Sweep<'a> {
         for (_, o) in worlds[world.0].iter() {
             scale = scale.max(o.pose.position.as_dvec3().length());
         }
-        let grid_slopes = scene.grid_slopes.get_or_init(|| {
-            scene
-                .grids
-                .iter()
-                .map(|g| {
+        let grid_slopes = scene
+            .grids
+            .iter()
+            .map(|g| {
+                *g.sweep_slope.get_or_init(|| {
                     let grid = &g.grid;
                     let [nx, ny, _] = grid.dims.map(|v| v as usize);
                     let strides = [1, nx, nx * ny];
@@ -130,8 +130,8 @@ impl<'a> Sweep<'a> {
                         32. * f64::from(f32::EPSILON) * magnitude,
                     )
                 })
-                .collect()
-        });
+            })
+            .collect();
         let relative = robot
             .self_link_pairs
             .iter()

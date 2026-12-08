@@ -186,6 +186,8 @@ pub(crate) struct PlacedGrid {
     pub(crate) rot: Mat3,
     pub(crate) center: Vec3,
     pub(crate) grid: Arc<SdfGrid>,
+    #[cfg(feature = "plan")]
+    pub(crate) sweep_slope: std::sync::OnceLock<(f64, f64)>,
     pub(crate) bounds: GridBox,
 }
 
@@ -423,8 +425,6 @@ pub(crate) struct Run {
 /// check skips: by primitive, by grid and by the world's obstacle.
 #[derive(Default)]
 pub(crate) struct CpuWorld {
-    #[cfg(feature = "plan")]
-    pub(crate) grid_slopes: std::sync::OnceLock<Vec<(f64, f64)>>,
     pub(crate) primitives: Vec<Prepared>,
     #[cfg_attr(
         not(feature = "plan"),
@@ -499,6 +499,8 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                             rot,
                             center,
                             grid: grid.clone(),
+                            #[cfg(feature = "plan")]
+                            sweep_slope: Default::default(),
                             bounds: GridBox::of(grid, rot, center),
                         });
                         grid_obstacles.push(k);
@@ -536,8 +538,6 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                 .touch_sets(robot, &held)
                 .map_err(|e| input!("world {i}: {e}"))?;
             Ok(CpuWorld {
-                #[cfg(feature = "plan")]
-                grid_slopes: Default::default(),
                 primitives,
                 bounds,
                 aabbs,
