@@ -11,6 +11,54 @@ use crate::{
     Robot, RobotPart, Timing, Trajectory, Worlds, held, trajopt,
 };
 
+/// A measured state may include the velocities of busy joints. The new geometric search
+/// holds those joints in its snapshot. Their executable derivatives come from the recording.
+pub(crate) fn free_starts(
+    robot: &Robot,
+    problems: &mut std::borrow::Cow<'_, [PlanProblem]>,
+) -> Result<()> {
+    for i in 0..problems.len() {
+        let p = &problems[i];
+        let (Some((source, elapsed)), Some(m)) = (&p.ongoing, &p.start_motion) else {
+            continue;
+        };
+        if m.velocity.len() != robot.dof()
+            || m.acceleration.len() != robot.dof()
+            || p.hold.iter().any(|&j| j >= robot.dof())
+            || !p
+                .hold
+                .iter()
+                .any(|&j| m.velocity[j] != 0. || m.acceleration[j] != 0.)
+        {
+            continue;
+        }
+        check_ongoing(robot, p, i)?;
+        let mut state = JointState::new(robot.dof());
+        source.at(*elapsed, &mut state);
+        for &j in &p.hold {
+            if m.velocity[j] != 0. || m.acceleration[j] != 0. {
+                ensure_input!(
+                    (m.velocity[j] - state.velocity[j]).abs()
+                        <= 1e-4 * (1. + robot.max_velocity()[j])
+                        && (m.acceleration[j] - state.acceleration[j]).abs()
+                            <= 1e-4 * (1. + robot.max_acceleration()[j]),
+                    "problem {i} measured motion differs from its ongoing trajectory at joint {j}"
+                );
+            }
+        }
+        let p = &mut problems.to_mut()[i];
+        let m = p.start_motion.as_mut().expect("measured start");
+        for &j in &p.hold {
+            m.velocity[j] = 0.;
+            m.acceleration[j] = 0.;
+        }
+        if m.velocity.iter().chain(&m.acceleration).all(|v| *v == 0.) {
+            p.start_motion = None;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_ongoing(robot: &Robot, p: &PlanProblem, i: usize) -> Result<()> {
     let Some((source, elapsed)) = &p.ongoing else {
         return Ok(());
@@ -36,6 +84,20 @@ pub(crate) fn check_ongoing(robot: &Robot, p: &PlanProblem, i: usize) -> Result<
         source.duration().is_finite(),
         "problem {i} ongoing duration must be finite"
     );
+    if robot.hands() > 1 && robot.independent_arms.is_none() {
+        let arms = super::plans::arms(robot);
+        for chain in arms
+            .chains
+            .iter()
+            .filter(|c| c.iter().any(|j| arms.synchronized.contains(j)))
+        {
+            ensure_input!(
+                chain.iter().all(|j| p.hold.contains(j))
+                    || chain.iter().all(|j| !p.hold.contains(j)),
+                "problem {i} ongoing motion splits hands that share an actuator"
+            );
+        }
+    }
     let pins = held::pinned(&p.holding, &p.constraints);
     // A tie may stay entirely on either clock. Taking only part of its joints would
     // separate the motions that keep the tie.
@@ -100,10 +162,6 @@ fn fit(
         Some(t) => t.clone(),
         None => Trajectory::time(on.robot(), path, &timing).map_err(|_| PlanFailure::NoSpline)?,
     };
-    let mut end = source.duration() - elapsed;
-    if elapsed + end < source.duration() {
-        end = end.next_up();
-    }
     // Independently timed moving starts may already carry other free arms. All of their
     // component clocks begin at zero. Add the supplied busy joints to that chain.
     let mut base = &mut t;
@@ -118,6 +176,9 @@ fn fit(
         elapsed: *elapsed,
         delay: 0.,
     });
+    let retained = t.remaining.as_ref().expect("attached busy clock");
+    let end = retained.duration();
+    let fixed = retained.joints.clone();
     let mut state = JointState::new(t.dof);
     t.at(0., &mut state);
     // Test every 5 ms departure through the busy motion's exact endpoint. A later departure
@@ -134,11 +195,7 @@ fn fit(
             .links
             .iter()
             .position(|l| l.name == name)
-            .is_some_and(|l| {
-                on.robot()
-                    .chain(l)
-                    .all(|(_, j)| p.hold.contains(&j) == busy)
-            })
+            .is_some_and(|l| on.robot().chain(l).all(|(_, j)| fixed.contains(&j) == busy))
     };
     let invariant = |c: &Contact| {
         [false, true].into_iter().any(|busy| match c {

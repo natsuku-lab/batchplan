@@ -692,7 +692,8 @@ pub fn plan(
         return plan_with(device, worlds, problems, &settings);
     }
     let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
-    let problems = corrected_starts(robot, problems)?;
+    let mut problems = corrected_starts(robot, problems)?;
+    crate::together::free_starts(robot, &mut problems)?;
     let mut result = plan_from_starts(device, worlds, &problems, &settings, deadline)?;
     crate::together::time_plans(device, worlds, &problems, &mut result, deadline)?;
     crate::together::continue_plans(device, worlds, &problems, o, &mut result, deadline)?;

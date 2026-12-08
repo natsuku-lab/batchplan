@@ -7,5 +7,5 @@ mod sweep;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use ongoing::{check_ongoing, continue_plans};
+pub(crate) use ongoing::{check_ongoing, continue_plans, free_starts};
 pub(crate) use plans::time_plans;

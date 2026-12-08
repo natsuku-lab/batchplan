@@ -112,6 +112,6 @@ a joint's limit, in which case slowing down cannot produce a feasible timing.
 ### Starting from a moving state
 
 Set `PlanProblem::start_motion` to the measured velocity and acceleration at the start position.
-Each held joint must have zero velocity and acceleration. Give the same motion to `Timing::start`,
+Held joints must be at rest or match their `ongoing` motion. Give the same free-joint motion to `Timing::start`,
 with full speed scale and empty hand caps. The first control points encode that motion. Check it with
 `trajectory.check(robot, Some(&measured))`. A moving start may leave too little room to brake.

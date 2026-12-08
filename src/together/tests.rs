@@ -510,3 +510,122 @@ fn a_third_move_keeps_the_shared_carry_on_its_original_clock() {
         "the untied cart finishes early"
     );
 }
+
+#[test]
+fn a_free_arm_can_yield_to_another_retained_clock() {
+    let (robot, crossing) = crossing(3);
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let time =
+        |path: &[f32]| crate::Trajectory::time(&robot, path, &crate::Timing::default()).unwrap();
+    let start = robot.default_q();
+    let inner = time(&crossing.paths[0][0].path);
+    let mut outer = time(&crossing.paths[1][0].path);
+    outer.remaining = Some(crate::timing::Remaining {
+        source: std::sync::Arc::new(inner),
+        joints: robot.hand_joints(Hand(0)),
+        elapsed: 0.,
+        delay: 0.,
+    });
+    let path = outer.control_points.clone();
+    let p = crate::PlanProblem {
+        hold: robot.hand_joints(Hand(2)),
+        ongoing: Some((time(&start.repeat(7)), 0.)),
+        ..crate::PlanProblem::new(start, outer.end())
+    };
+    assert!(
+        super::sweep::certify(&d, &w, WorldId(0), &outer).is_err(),
+        "the two free carts initially cross together"
+    );
+    let mut plans = crate::PlanResult {
+        seeds: 1,
+        timed: vec![Some(outer)],
+        paths: vec![path],
+        length: vec![1.],
+        valid: vec![true],
+        failures: vec![None],
+    };
+    super::continue_plans(&d, &w, &[p], &Default::default(), &mut plans, None).unwrap();
+    let t = plans
+        .at(0)
+        .expect("the second cart can wait even after the third is at rest")
+        .trajectory
+        .unwrap();
+    assert!(
+        t.remaining.as_ref().unwrap().delay > 0.,
+        "the second cart yields"
+    );
+    super::sweep::certify(&d, &w, WorldId(0), t).unwrap();
+}
+
+#[test]
+fn hands_on_one_rail_keep_its_clock_beside_an_independent_rail() {
+    let robot = common::planar_carts(
+        &[(0., 0.), (0., 2.)],
+        vec!["rail0".into(), "cart0".into(), "cart1".into()],
+    )
+    .unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let q = robot.default_q();
+    let tied = robot.hand_joints(Hand(1));
+    let independent = robot.hand_joints(Hand(2))[0];
+    let mut goal = q.to_vec();
+    goal[tied[0]] = 0.6;
+    goal[tied[1]] = 0.14;
+    goal[independent] = 0.025;
+    let p = crate::PlanProblem::new(q, goal.clone());
+    let o = crate::PlanOptions::default();
+    let old = crate::trajopt::plan_with(&d, &w, std::slice::from_ref(&p), &o.settings()).unwrap();
+    let old =
+        crate::Trajectory::time(&robot, old.at(0).unwrap().path, &Default::default()).unwrap();
+    let plans = crate::plan(&d, &w, &[p], &o).unwrap();
+    let t = plans
+        .at(0)
+        .unwrap()
+        .trajectory
+        .expect("an arm on its own rail has an independent clock");
+    let (mut before, mut after) = (
+        crate::JointState::new(robot.dof()),
+        crate::JointState::new(robot.dof()),
+    );
+    for k in 0..=40 {
+        let time = old.duration() * k as f32 / 40.;
+        old.at(time, &mut before);
+        t.at(time, &mut after);
+        for &j in &tied {
+            assert_eq!(
+                (
+                    before.position[j],
+                    before.velocity[j],
+                    before.acceleration[j]
+                ),
+                (after.position[j], after.velocity[j], after.acceleration[j]),
+                "the two hands share their original rail motion"
+            );
+        }
+    }
+    t.at(t.duration() * 0.8, &mut after);
+    assert_eq!(
+        after.position[independent], goal[independent],
+        "the separate rail finishes early"
+    );
+    assert!(
+        after.position[tied[0]] < goal[tied[0]],
+        "the shared rail is still moving"
+    );
+    let mut next = q.to_vec();
+    next[tied[1]] = 0.12;
+    let split = crate::PlanProblem {
+        hold: vec![tied[0]],
+        ongoing: Some((old, 0.)),
+        ..crate::PlanProblem::new(q, next)
+    };
+    assert!(
+        matches!(
+            crate::plan(&d, &w, &[split], &o),
+            Err(crate::Error::Input(_))
+        ),
+        "a new command cannot separate two hands driven by the same actuator"
+    );
+}

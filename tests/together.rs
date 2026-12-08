@@ -34,6 +34,13 @@ fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
         ongoing: Some((old.clone(), elapsed)),
         ..PlanProblem::new(&q.position[..], goal.clone())
     };
+    let measured = PlanProblem {
+        start_motion: Some(batchplan::StartMotion {
+            velocity: q.velocity.clone(),
+            acceleration: q.acceleration.clone(),
+        }),
+        ..p.clone()
+    };
     let bad = PlanProblem {
         world: WorldId(1),
         ..p.clone()
@@ -43,14 +50,24 @@ fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
         let w = d
             .upload(&[World::default(), World::new(vec![obstacle.clone()])])
             .unwrap();
-        let plans =
-            batchplan::plan(&d, &w, &[bad.clone(), p.clone()], &PlanOptions::default()).unwrap();
+        let plans = batchplan::plan(
+            &d,
+            &w,
+            &[bad.clone(), measured.clone(), p.clone()],
+            &PlanOptions::default(),
+        )
+        .unwrap();
         assert!(
             matches!(plans.at(0),Err(PlanFailure::MotionConflict{contacts,..}) if !contacts.is_empty()),
             "the busy cart crosses the obstacle: {:?}",
             plans.at(0)
         );
         let t = plans.at(1).unwrap().trajectory.unwrap();
+        assert_eq!(
+            t,
+            plans.at(2).unwrap().trajectory.unwrap(),
+            "supplying the measured busy joints preserves the same command"
+        );
         let mut before = JointState::new(n);
         let mut after = JointState::new(n);
         for k in 0..=139 {

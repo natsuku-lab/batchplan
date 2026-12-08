@@ -12,8 +12,8 @@
 //!   cargo run --release --example many_arm_weld -- --refine 2
 //!
 //! Move times include planning and timing each leg. The makespan includes travel, welding and
-//! waiting. The serial run uses the same tacks and dwell times. The default seed replays the five stations' recorded
-//! dwells. Another seed draws new ones from 0.6 to 1.6 s. Reach times include all 50 calls,
+//! waiting. The serial run uses the same tacks and dwell times. The default seed replays the five
+//! stations' recorded dwells. Another seed draws new ones from 0.6 to 1.6 s. Reach times include all 50 calls,
 //! successful or otherwise. Fetching the bicycle geometry requires uv.
 
 use std::f32::consts::PI;

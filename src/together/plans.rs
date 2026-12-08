@@ -9,17 +9,48 @@ use crate::error::Result;
 use crate::timing::Remaining;
 use crate::{Device, JointState, PlanProblem, Robot, Timing, Trajectory, Worlds, held};
 
-/// The order search caches disjoint chains for three or more hands; two independently timed
-/// tools need the same ownership test without enabling that search on a two-hand robot.
-fn arms(robot: &Robot) -> Option<std::borrow::Cow<'_, [Vec<usize>]>> {
+/// Disjoint actuator groups. Joints of hands sharing an actuator keep the original clock.
+pub(super) struct Arms<'a> {
+    pub(super) chains: std::borrow::Cow<'a, [Vec<usize>]>,
+    pub(super) synchronized: Vec<usize>,
+}
+
+/// Merge every group joined by these actuators. Existing groups are disjoint.
+fn join(chains: &mut Vec<Vec<usize>>, joints: &mut Vec<usize>) -> bool {
+    let before = chains.len();
+    chains.retain(|chain| {
+        if !chain.iter().any(|j| joints.contains(j)) {
+            return true;
+        }
+        for &j in chain {
+            if !joints.contains(&j) {
+                joints.push(j);
+            }
+        }
+        false
+    });
+    chains.len() != before
+}
+
+pub(super) fn arms(robot: &Robot) -> Arms<'_> {
     if let Some(chains) = &robot.independent_arms {
-        Some(std::borrow::Cow::Borrowed(chains))
-    } else if robot.hands() == 2 && !robot.hands_share_joints() {
-        Some(std::borrow::Cow::Owned(
-            (0..2).map(|i| robot.hand_joints(crate::Hand(i))).collect(),
-        ))
-    } else {
-        None
+        return Arms {
+            chains: std::borrow::Cow::Borrowed(chains),
+            synchronized: vec![],
+        };
+    }
+    let mut chains = vec![];
+    let mut synchronized = vec![];
+    for h in 0..robot.hands() {
+        let mut joints = robot.hand_joints(crate::Hand(h));
+        if join(&mut chains, &mut joints) {
+            synchronized.extend_from_slice(&joints);
+        }
+        chains.push(joints);
+    }
+    Arms {
+        chains: std::borrow::Cow::Owned(chains),
+        synchronized,
     }
 }
 
@@ -34,9 +65,10 @@ pub(crate) fn time_plans(
     if robot.hands() < 2 {
         return Ok(());
     }
-    let Some(chains) = arms(robot) else {
+    let groups = arms(robot);
+    if groups.chains.len() < 2 {
         return Ok(());
-    };
+    }
     let n = robot.dof();
     let mut requests = Vec::new();
     let mut indexes = Vec::new();
@@ -46,26 +78,17 @@ pub(crate) fn time_plans(
         if matches!(&p.goal,crate::Goal::Poses(g) if g.iter().flatten().count()<2) {
             continue;
         }
-        let mut chains = chains.clone();
+        let mut chains = std::borrow::Cow::Borrowed(groups.chains.as_ref());
         let pins = held::pinned(&p.holding, &p.constraints);
-        let mut synchronized = vec![];
+        let mut synchronized = groups.synchronized.clone();
         for c in pins.iter().filter(|c| c.relative_to.is_some()) {
-            let tied: Vec<_> = std::iter::once(c.hand)
+            let mut tied: Vec<_> = std::iter::once(c.hand)
                 .chain(c.relative_to)
                 .flat_map(|h| robot.hand_joints(h))
                 .collect();
+            join(chains.to_mut(), &mut tied);
             synchronized.extend_from_slice(&tied);
-            let mut chain = Vec::new();
-            let groups = chains.to_mut();
-            for g in groups.iter_mut() {
-                if g.iter().any(|j| tied.contains(j)) {
-                    chain.append(g);
-                }
-            }
-            groups.retain(|g| !g.is_empty());
-            if !chain.is_empty() {
-                groups.push(chain);
-            }
+            chains.to_mut().push(tied);
         }
         if chains.len() < 2 {
             continue;
