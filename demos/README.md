@@ -28,6 +28,14 @@ cargo run --release --bin handover -- 16 --save handover.rrd      # a recording 
 
 ## GIFs
 
+### Tack-welding a bicycle frame
+
+<img width="1135" height="654" alt="Five pedestal-mounted reBot arms welding the head tube, seat cluster, bottom bracket and rear dropouts of an inclined bicycle frame" src="gifs/many_arm_weld.gif" />
+
+The GIF shows the [many-arm welding example](../examples/many_arm_weld.rs) in motion. Each arm moves to its next tack as its own dwell ends. The motion was simulated in MuJoCo and rendered in Blender.
+
+Bicycle frame: [NVIDIA SimReady `vehicle_bicycle_green_a01`](https://huggingface.co/datasets/nvidia/simready-assets/tree/dd1221ce6cb796f5a62dc6534bf9e902c995bfb2/vehicle_bicycle_green_a01), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), isolated from the bicycle and refinished. Arms: [Seeed Studio reBot B601-DM](https://github.com/Seeed-Projects/reBot-DevArm), [CERN-OHL-W-2.0](https://github.com/Seeed-Projects/reBot-DevArm/blob/9ac616955640702ed7836a636a17c22242dc7c38/LICENSE).
+
 ### Handovers
 
 <img width="1135" height="654" alt="Two reBot arms at each of many tables handing a block over, around posts, screens and low walls" src="gifs/handover.gif" />

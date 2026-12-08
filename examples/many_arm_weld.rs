@@ -1,0 +1,722 @@
+//! Five reBot B601 arms tack-weld an inclined bicycle frame. Each arm dwells at its first tack,
+//! moves directly between its tacks and finally parks. Each call to `plan` moves one chain on the
+//! assembled robot. Travel can overlap after a collision check of the combined motion every 5 ms.
+//!
+//!   scripts/fetch_rebot.sh
+//!   scripts/fetch_bicycle_frame.sh
+//!   cargo run --release --example many_arm_weld
+//!   cargo run --release --example many_arm_weld -- --cpu --arms 2 --seed 2441
+//!   cargo run --release --example many_arm_weld -- --arms 8 --reach
+//!
+//! Move times measure `plan`. The makespan includes travel, welding and waiting. The serial run
+//! uses the same tacks and dwell times. The default seed replays the five stations' recorded
+//! dwells. Another seed draws new ones from 0.6 to 1.6 s. Reach times include all 50 calls,
+//! successful or otherwise. Fetching the bicycle geometry requires uv.
+
+use std::f32::consts::PI;
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use batchplan::rng::Rng;
+use batchplan::{
+    CollisionModel, Device, Hand, IkOptions, IkProblem, IkSeed, JointLimits, JointState, Obstacle,
+    Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SdfOptions, SphereOptions, Timing,
+    Trajectory, World, WorldId, Worlds,
+};
+use glam::{Quat, Vec3};
+
+const ARM: &str = "data/rebot/DM/urdf/ReBot_Arm_DM_torch.urdf";
+const FRAME: &str = "data/bicycle/frame.xml";
+const DEMO_SEED: u64 = 2441;
+const HZ: usize = 200;
+const STANDOFF: f32 = 0.014;
+
+fn jig() -> Pose {
+    Pose::new(
+        Vec3::new(0.0, -0.180, 0.205),
+        Quat::from_rotation_x(-55_f32.to_radians()),
+    )
+}
+
+// Pedestal top centres and base yaw, with the dropout stations at either end of the list.
+fn mounts(count: usize) -> Vec<Pose> {
+    let stations = [
+        (-0.720, -0.430, 43.99489_f32),
+        (0.078, -0.600, 102.28597),
+        (0.900, 0.090, 167.84853),
+        (-0.105, 0.660, -94.74346),
+        (-0.730, 0.180, -39.98692),
+        (-0.360, -0.470, 65.0),
+        (0.495, 0.560, -135.0),
+        (-0.545, 0.555, -45.0),
+    ];
+    let all = [0, 1, 2, 3, 4, 5, 6, 7];
+    // The two-arm cell uses the front-left and head-tube pedestals to reach all five clusters.
+    let ids: &[usize] = match count {
+        2 => &[5, 2],
+        3 => &[1, 2, 4],
+        4 => &[0, 1, 2, 3],
+        _ => &all[..count],
+    };
+    ids.iter()
+        .map(|&i| {
+            let (x, y, yaw) = stations[i];
+            Pose::new(
+                Vec3::new(x, y, 0.310),
+                Quat::from_rotation_z(yaw.to_radians()),
+            )
+        })
+        .collect()
+}
+
+fn robot(mounts: &[Pose]) -> Result<Robot> {
+    let fingers = [("finger_left", 0.013), ("finger_right", -0.013)];
+    let started = Instant::now();
+    let single = Robot::load(
+        ARM,
+        &RobotOptions {
+            ee_links: vec!["wire_tip".into()],
+            lock_joints: fingers.map(|(j, v)| (j.into(), v)).into(),
+            spheres: SphereOptions {
+                budget: Some(192),
+                voxel_size: 0.004,
+                ..Default::default()
+            },
+            sphere_tolerances: [("torch".into(), 0.005)].into(),
+            ..Default::default()
+        },
+    )?;
+    let model = single.collision_model();
+    println!(
+        "Single-arm fit: {} spheres in {:.3} s",
+        model.spheres.values().map(Vec::len).sum::<usize>(),
+        started.elapsed().as_secs_f64()
+    );
+    let parts: Vec<_> = mounts
+        .iter()
+        .enumerate()
+        .map(|(i, &base)| Part {
+            path: ARM.into(),
+            prefix: format!("arm{i}_"),
+            base,
+        })
+        .collect();
+    let models: Vec<_> = parts.iter().map(|p| (p.prefix.as_str(), model)).collect();
+    let mut options = RobotOptions {
+        ee_links: parts
+            .iter()
+            .map(|p| format!("{}wire_tip", p.prefix))
+            .collect(),
+        collision_model: Some(CollisionModel::assemble(&models)),
+        max_acceleration: 8.0,
+        max_jerk: 80.0,
+        ..Default::default()
+    };
+    for p in &parts {
+        for (name, v) in fingers {
+            options.lock_joints.insert(format!("{}{name}", p.prefix), v);
+        }
+        let yaw = if p.base.position.x < -0.7 {
+            p.base.position.y.signum() * 0.35
+        } else {
+            0.0
+        };
+        for (j, v) in [yaw, -1.48, -1.90, 1.06, 0.08, 1.1].into_iter().enumerate() {
+            let name = format!("{}joint{}", p.prefix, j + 1);
+            options.default_q.insert(name.clone(), v);
+            options.joint_limits.insert(
+                name,
+                JointLimits {
+                    velocity: Some(2.6),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    Ok(Robot::assemble(&parts, &options)?)
+}
+
+fn scene(mounts: &[Pose], robot: &Robot) -> Result<World> {
+    let grids = SdfOptions {
+        voxel: 0.005,
+        padding: 0.075,
+    };
+    let mut world = World::load("examples/many_arm_weld/jig.xml", &grids)?;
+    let frame = World::load(FRAME, &grids)
+        .context("loading the frame from scripts/fetch_bicycle_frame.sh")?;
+    for (_, tube) in frame.iter() {
+        world.add(tube.transformed(jig()));
+    }
+    for p in mounts {
+        for (z, h, x, y) in [
+            (0.008, 0.008, 0.155, 0.147),
+            (0.147, 0.131, 0.119, 0.114),
+            (0.283, 0.005, 0.127, 0.122),
+            (0.299, 0.011, 0.141, 0.135),
+        ] {
+            world.add(Obstacle::cuboid(
+                Vec3::new(p.position.x, p.position.y, z),
+                Vec3::new(x, y, h),
+            ));
+        }
+    }
+    world.add_always_touching(robot);
+    Ok(world)
+}
+
+// Frame coordinates in metres and the six taught joint angles at the original pedestal.
+#[derive(serde::Deserialize)]
+struct Site {
+    name: String,
+    point: Vec3,
+    joints: [f32; 6],
+    dwell_ticks: usize,
+}
+
+struct Cell<'a> {
+    device: &'a Device,
+    worlds: Worlds,
+    chains: Vec<Vec<usize>>,
+}
+
+impl<'a> Cell<'a> {
+    fn new(device: &'a Device, world: &World) -> Result<Self> {
+        let worlds = device.upload(std::slice::from_ref(world))?;
+        let chains = (0..device.robot().hands())
+            .map(|i| device.robot().hand_joints(Hand(i)))
+            .collect();
+        Ok(Self {
+            device,
+            worlds,
+            chains,
+        })
+    }
+    fn clear(&self, states: &[f32]) -> Result<bool> {
+        let items = vec![WorldId(0); states.len() / self.device.robot().dof()];
+        Ok(self
+            .device
+            .clearance(&self.worlds, &items, states, &[])?
+            .iter()
+            .all(|v| v.world >= 0.0 && v.self_collision >= 0.0))
+    }
+}
+
+struct Tack {
+    point: Vec3,
+    joints: Vec<f32>,
+    dwell: usize,
+}
+
+// Roll and tilt are free at a tack. Try the preceding torch orientation first, then aim the wire
+// towards the tube from different angles. All IK solutions include the other arms and the jig.
+fn weld_pose(
+    cell: &Cell,
+    arm: usize,
+    point: Vec3,
+    base: Pose,
+    seed: &[f32],
+) -> Result<Option<Vec<f32>>> {
+    let robot = cell.device.robot();
+    let previous = robot.ee_pose(seed, Hand(arm)).rotation;
+    let inward = (point - base.position).normalize();
+    let mut rng = Rng::new(41);
+    for round in 0..8 {
+        let problems: Vec<_> = (0..32)
+            .map(|i| {
+                let rotation = if i == 0 && round == 0 {
+                    previous
+                } else {
+                    let axis = match i % 3 {
+                        0 => inward,
+                        1 => -Vec3::Z,
+                        _ => Vec3::ZERO,
+                    };
+                    let direction =
+                        (axis + Vec3::new(rng.normal(), rng.normal(), rng.normal())).normalize();
+                    Quat::from_rotation_arc(Vec3::Z, direction)
+                        * Quat::from_rotation_z(rng.range(-PI, PI))
+                };
+                let mut targets = vec![None; robot.hands()];
+                targets[arm] = Some(Pose::new(point - rotation * Vec3::Z * STANDOFF, rotation));
+                IkProblem {
+                    targets,
+                    seed: Some(seed.to_vec()),
+                    ..IkProblem::new(Pose::IDENTITY)
+                }
+            })
+            .collect();
+        let options = IkOptions {
+            seeds: 16,
+            kept: 6,
+            iterations: 50,
+            position_tolerance: 0.0005,
+            ..Default::default()
+        };
+        let solved = batchplan::solve_ik(cell.device, &cell.worlds, &problems, &options)?;
+        let cost = |s: &IkSeed<'_>| {
+            let travel = cell.chains[arm]
+                .iter()
+                .map(|&j| (s.q[j] - seed[j]).powi(2))
+                .sum::<f32>();
+            travel + 400.0 * (0.005 - s.world_clearance.min(s.self_clearance)).max(0.0)
+        };
+        let solutions = (0..problems.len())
+            .flat_map(|i| solved.seeds(i))
+            .filter(|s| s.success);
+        if let Some(best) = solutions.min_by(|a, b| cost(a).total_cmp(&cost(b))) {
+            return Ok(Some(cell.chains[arm].iter().map(|&j| best.q[j]).collect()));
+        }
+    }
+    Ok(None)
+}
+
+fn routes(cell: &Cell, mounts: &[Pose], seed: u64) -> Result<Vec<Vec<Tack>>> {
+    let robot = cell.device.robot();
+    let mut rng = Rng::new(seed);
+    let mut rest = robot.default_q().to_vec();
+    let mut routes: Vec<Vec<Tack>> = (0..mounts.len()).map(|_| Vec::new()).collect();
+    let stations: [Vec<Site>; 5] = serde_json::from_str(include_str!("many_arm_weld/tacks.json"))?;
+    for (station, sites) in stations.iter().enumerate() {
+        for site in sites {
+            let point = jig().position + jig().rotation * site.point;
+            let mut candidates: Vec<_> = (0..mounts.len()).collect();
+            candidates.sort_by(|&a, &b| {
+                mounts[a]
+                    .position
+                    .distance_squared(point)
+                    .total_cmp(&mounts[b].position.distance_squared(point))
+            });
+            if mounts.len() == 5 {
+                candidates = vec![station];
+            }
+            let mut assigned = false;
+            for arm in candidates {
+                let mut q = if routes[arm].is_empty() {
+                    rest.clone()
+                } else {
+                    robot.default_q().to_vec()
+                };
+                if let Some(last) = routes[arm].last() {
+                    for (&j, &v) in cell.chains[arm].iter().zip(&last.joints) {
+                        q[j] = v;
+                    }
+                }
+                let mut nominal = q.clone();
+                for (&j, v) in cell.chains[arm].iter().zip(site.joints) {
+                    nominal[j] = v;
+                }
+                let tip = robot.ee_pose(&nominal, Hand(arm));
+                let error = (tip.position + tip.rotation * Vec3::Z * STANDOFF).distance(point);
+                let taught_here = error < 0.0008 && cell.clear(&nominal)?;
+                let solution = if taught_here {
+                    Some(site.joints.to_vec())
+                } else {
+                    weld_pose(cell, arm, point, mounts[arm], &q)?
+                };
+                if let Some(joints) = solution {
+                    if routes[arm].is_empty() {
+                        for (&j, &v) in cell.chains[arm].iter().zip(&joints) {
+                            rest[j] = v;
+                        }
+                    }
+                    routes[arm].push(Tack {
+                        point,
+                        joints,
+                        dwell: (if seed == DEMO_SEED {
+                            site.dwell_ticks
+                        } else {
+                            12 + (rng.next_u64() % 21) as usize
+                        }) * HZ
+                            / 20,
+                    });
+                    assigned = true;
+                    break;
+                }
+            }
+            ensure!(
+                assigned,
+                "no arm can reach {} at station {}",
+                site.name,
+                station + 1
+            );
+        }
+    }
+    Ok(routes)
+}
+
+struct Move {
+    arm: usize,
+    start: usize,
+    finish: usize,
+    ms: f64,
+    waited: bool,
+}
+
+// Extend all previously planned motion by holding its last pose. Only replace the moving chain,
+// including after arrival if another arm travels for longer.
+fn compose(states: &[f32], path: &Trajectory, chain: &[usize], start: usize) -> Vec<f32> {
+    let dof = path.start().len();
+    let finish = start + (path.duration() * HZ as f32).ceil() as usize;
+    let end = finish.max(states.len() / dof - 1);
+    let mut state = JointState::new(dof);
+    let mut suffix = Vec::with_capacity((end - start + 1) * dof);
+    for tick in start..=end {
+        let at = tick.min(states.len() / dof - 1) * dof;
+        let offset = suffix.len();
+        suffix.extend_from_slice(&states[at..at + dof]);
+        path.at((tick - start) as f32 / HZ as f32, &mut state);
+        for &j in chain {
+            suffix[offset + j] = state.position[j];
+        }
+    }
+    suffix
+}
+
+struct Schedule {
+    moves: Vec<Move>,
+    end: usize,
+    plan_ms: f64,
+    visits: usize,
+}
+
+fn schedule(planner: &Cell, check: &Cell, routes: &[Vec<Tack>], serial: bool) -> Result<Schedule> {
+    let robot = planner.device.robot();
+    let home = robot.default_q();
+    let mut states = home.to_vec();
+    let mut next = vec![0; routes.len()];
+    let mut due = vec![None; routes.len()];
+    let mut moves: Vec<Move> = Vec::new();
+    let mut plan_ms = 0.0;
+    let mut visits = 0;
+    let mut now = 0;
+    for (arm, route) in routes.iter().enumerate() {
+        if let Some(first) = route.first() {
+            for (&j, &v) in planner.chains[arm].iter().zip(&first.joints) {
+                states[j] = v;
+            }
+            due[arm] = Some(first.dwell + if serial { 0 } else { arm * 3 * HZ / 20 });
+        }
+    }
+    ensure!(check.clear(&states)?, "initial tack poses collide");
+    // A serial station owns the cell for all its dwells and moves, through its return to park.
+    while let Some(first_station) = due.iter().position(Option::is_some) {
+        let mut events = Vec::new();
+        let mut blocked = Vec::new();
+        for (arm, route) in routes.iter().enumerate() {
+            if serial && arm != first_station {
+                continue;
+            }
+            let Some(ready) = due[arm] else { continue };
+            if ready > now {
+                events.push(ready);
+                continue;
+            }
+            let at = now.min(states.len() / home.len() - 1) * home.len();
+            let current = &states[at..at + home.len()];
+            let chain = &planner.chains[arm];
+            let tip = robot.ee_pose(current, Hand(arm));
+            let tack = &route[next[arm]];
+            ensure!(
+                (tip.position + tip.rotation * Vec3::Z * STANDOFF).distance(tack.point) < 0.001,
+                "arm {} missed tack {}",
+                arm + 1,
+                next[arm] + 1
+            );
+            let mut goal = current.to_vec();
+            for (k, &j) in chain.iter().enumerate() {
+                goal[j] = route.get(next[arm] + 1).map_or(home[j], |t| t.joints[k]);
+            }
+            let problem = PlanProblem {
+                hold: (0..home.len()).filter(|j| !chain.contains(j)).collect(),
+                ..PlanProblem::new(current, goal)
+            };
+            let options = PlanOptions {
+                clearance: 0.007,
+                rng_seed: 42,
+                ..Default::default()
+            };
+            let clock = Instant::now();
+            let plans = batchplan::plan(planner.device, &planner.worlds, &[problem], &options)?;
+            let ms = clock.elapsed().as_secs_f64() * 1000.0;
+            plan_ms += ms;
+            let path = match plans.at(0) {
+                Ok(p) => Trajectory::time(
+                    robot,
+                    p.path,
+                    &Timing {
+                        speed_scale: 0.82,
+                        ..Default::default()
+                    },
+                )?,
+                Err(reason) => {
+                    blocked.push(format!("arm {}: {reason}", arm + 1));
+                    continue;
+                }
+            };
+            let suffix = compose(&states, &path, chain, now);
+            if !check.clear(&suffix)? {
+                blocked.push(format!("arm {}: composed collision", arm + 1));
+                continue;
+            }
+            let finish = now + (path.duration() * HZ as f32).ceil() as usize;
+            // The old timeline may end before the weld dwell has elapsed.
+            while states.len() < now * home.len() {
+                states.extend_from_within(states.len() - home.len()..);
+            }
+            states.truncate(now * home.len());
+            states.extend(suffix);
+            moves.push(Move {
+                arm,
+                start: now,
+                finish,
+                ms,
+                waited: now > ready,
+            });
+            events.push(finish);
+            next[arm] += 1;
+            visits += 1;
+            due[arm] = route.get(next[arm]).map(|t| finish + t.dwell);
+            if serial && due[arm].is_none() {
+                if let Some(following) = due.iter().position(Option::is_some) {
+                    due[following] = Some(finish + routes[following][0].dwell);
+                }
+                break;
+            }
+        }
+        events.extend(moves.iter().map(|m| m.finish).filter(|&f| f > now));
+        if due.iter().any(Option::is_some) {
+            now = events.into_iter().min().with_context(|| {
+                format!(
+                    "schedule stalled at {:.3} s: {}",
+                    now as f64 / HZ as f64,
+                    blocked.join(", ")
+                )
+            })?;
+        }
+    }
+    ensure!(check.clear(&states)?, "whole composed motion collides");
+    ensure!(
+        states[states.len() - home.len()..]
+            .iter()
+            .zip(home)
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "an arm missed its park pose"
+    );
+    Ok(Schedule {
+        moves,
+        end: states.len() / home.len() - 1,
+        plan_ms,
+        visits,
+    })
+}
+
+fn endpoint(cell: &Cell, mounts: &[Pose], rng: &mut Rng) -> Result<Vec<f32>> {
+    let robot = cell.device.robot();
+    let mut q = robot.default_q().to_vec();
+    for (arm, chain) in cell.chains.iter().enumerate() {
+        let mut found = false;
+        for _ in 0..10_000 {
+            for &j in chain {
+                let [lo, hi] = robot.bounds(j);
+                q[j] = rng.range(lo, hi);
+            }
+            let point = robot.ee_pose(&q, Hand(arm)).position;
+            // Inside the ring and within 35 cm of the clamped frame's longitudinal midline.
+            let local = jig()
+                .inverse()
+                .mul_pose(Pose::new(point, Quat::IDENTITY))
+                .position;
+            let near = Vec3::new(local.x.clamp(-0.43, 0.42), 0.0, 0.26);
+            if local.distance(near) < 0.35
+                && point.truncate().length() < mounts[arm].position.truncate().length() - 0.15
+                && cell.clear(&q)?
+            {
+                found = true;
+                break;
+            }
+        }
+        ensure!(found, "could not draw a free reach for arm {}", arm + 1);
+    }
+    Ok(q)
+}
+
+fn reach(planner: &Cell, check: &Cell, mounts: &[Pose], seed: u64) -> Result<()> {
+    let mut rng = Rng::new(seed);
+    let mut times = Vec::new();
+    let mut solved = 0;
+    for _ in 0..50 {
+        let p = PlanProblem::new(
+            endpoint(check, mounts, &mut rng)?,
+            endpoint(check, mounts, &mut rng)?,
+        );
+        let options = PlanOptions {
+            rng_seed: seed,
+            ..Default::default()
+        };
+        let clock = Instant::now();
+        let plans = batchplan::plan(planner.device, &planner.worlds, &[p], &options)?;
+        times.push(clock.elapsed().as_secs_f64() * 1000.0);
+        if let Ok(solution) = plans.at(0) {
+            let t = Trajectory::time(planner.device.robot(), solution.path, &Timing::default())?;
+            ensure!(
+                check.clear(&t.sample(HZ as f32)?.positions)?,
+                "reach replay collided"
+            );
+            solved += 1;
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "Reach: {solved}/50 solved, median {:.2} ms, worst {:.2} ms",
+        times[24].midpoint(times[25]),
+        times[49]
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut arms = 5;
+    let mut seed = DEMO_SEED;
+    let mut cpu = false;
+    let mut reaching = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cpu" => cpu = true,
+            "--reach" => reaching = true,
+            "--seed" => seed = args.next().context("--seed needs an integer")?.parse()?,
+            "--arms" => arms = args.next().context("--arms needs a count")?.parse()?,
+            _ => bail!("unknown argument {arg} (use --cpu, --reach, --arms N or --seed K)"),
+        }
+    }
+    ensure!((2..=8).contains(&arms), "--arms must be 2 to 8");
+    ensure!(
+        Path::new(ARM).is_file() && Path::new(FRAME).is_file(),
+        "missing welding cell data; run scripts/fetch_rebot.sh and scripts/fetch_bicycle_frame.sh from the repository root"
+    );
+    let mounts = mounts(arms);
+    let robot = robot(&mounts)?;
+    let world = scene(&mounts, &robot)?;
+    let reference = Device::cpu(&robot)?;
+    let check = Cell::new(&reference, &world)?;
+    let (gpu, gpu_cell);
+    let planner = if cpu {
+        &check
+    } else {
+        gpu = Device::gpu(&robot)?;
+        gpu_cell = Cell::new(&gpu, &world)?;
+        &gpu_cell
+    };
+    println!(
+        "{arms} arms, {} joints, {}, seed {seed}",
+        robot.dof(),
+        planner.device.name()
+    );
+    if reaching {
+        return reach(planner, &check, &mounts, seed);
+    }
+    let jobs = routes(&check, &mounts, seed)?;
+    let parallel = schedule(planner, &check, &jobs, /* serial */ false)?;
+    let serial = schedule(planner, &check, &jobs, /* serial */ true)?;
+    let mut overlaps = 0;
+    let mut waits = 0;
+    let mut range = (f64::INFINITY, 0.0_f64);
+    for m in &parallel.moves {
+        let overlapped = parallel
+            .moves
+            .iter()
+            .any(|other| other.arm != m.arm && other.start < m.finish && m.start < other.finish);
+        let travel = if overlapped { "overlapped" } else { "solo" };
+        let dispatch = if m.waited { "waited" } else { "on time" };
+        println!(
+            "arm {} at {:.3} s: {:.2} ms, {travel}, {dispatch}",
+            m.arm + 1,
+            m.start as f64 / HZ as f64,
+            m.ms
+        );
+        overlaps += usize::from(overlapped);
+        waits += usize::from(m.waited);
+        range = (range.0.min(m.ms), range.1.max(m.ms));
+    }
+    println!(
+        "{} tacks, {} moves, {overlaps} overlaps, {waits} waits",
+        parallel.visits,
+        parallel.moves.len()
+    );
+    println!(
+        "Makespan {:.3} s, one arm at a time {:.3} s",
+        parallel.end as f64 / HZ as f64,
+        serial.end as f64 / HZ as f64
+    );
+    println!(
+        "Planning {:.2} ms total, {:.2} to {:.2} ms per accepted move",
+        parallel.plan_ms, range.0, range.1
+    );
+    println!(
+        "Whole composed motion clear at 5 ms ({} samples)",
+        parallel.end + 1
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "common/mod.rs"]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cross(bases: &[(f32, f32)]) -> Result<Schedule> {
+        let robot = common::planar_carts(bases, vec!["cart0".into(), "cart1".into()])?;
+        let device = Device::cpu(&robot)?;
+        let cell = Cell::new(&device, &World::default())?;
+        let mut routes = vec![];
+        for (arm, goal) in [[1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
+            let mut q = robot.default_q().to_vec();
+            let mut route = vec![];
+            for (joints, dwell) in [([0.0, 0.0], HZ - arm * 3 * HZ / 20), (goal, HZ)] {
+                for (&j, &v) in cell.chains[arm].iter().zip(&joints) {
+                    q[j] = v;
+                }
+                let tip = robot.ee_pose(&q, Hand(arm));
+                route.push(Tack {
+                    point: tip.position + tip.rotation * Vec3::Z * STANDOFF,
+                    joints: joints.to_vec(),
+                    dwell,
+                });
+            }
+            routes.push(route);
+        }
+        schedule(&cell, &cell, &routes, /* serial */ false)
+    }
+
+    #[test]
+    fn crossing_in_flight_waits_until_clear() -> Result<()> {
+        let run = cross(&[(-0.5, 0.0), (0.0, -0.5)])?;
+        assert!(
+            run.moves[1].waited,
+            "the two tool spheres cross at the same time"
+        );
+        assert_eq!(
+            run.visits, 4,
+            "both arms must finish both tacks and park after waiting"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn separated_travel_keeps_both_schedules() -> Result<()> {
+        let run = cross(&[(-0.5, 0.0), (0.0, 0.5)])?;
+        assert_eq!(
+            run.moves[0].start, run.moves[1].start,
+            "both arms must leave as soon as their dwell ends"
+        );
+        assert_eq!(
+            run.visits, 4,
+            "both arms must finish both tacks during the composed schedule"
+        );
+        Ok(())
+    }
+}

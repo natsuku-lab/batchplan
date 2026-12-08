@@ -160,6 +160,11 @@ name = "latency"
 required-features = ["plan"]
 
 [[example]]
+name = "many_arm_weld"
+test = true
+required-features = ["plan"]
+
+[[example]]
 name = "many_arms"
 test = true
 required-features = ["plan"]

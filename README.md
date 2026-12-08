@@ -33,6 +33,10 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 - **Data** (`batchplan-data`)**:** reaches with recoveries, pick-and-place and handover episodes, exported as LeRobot v3.0 datasets or NumPy arrays.
 - **Embeddable:** CPU-only builds, threads you own, time budgets and allocation-free sampling, for a robot's control process.
 
+<img width="1135" height="654" alt="Five pedestal-mounted reBot arms reaching from opposite sides of a tilted bicycle frame, with sparks at the tubes and dropouts" src="https://raw.githubusercontent.com/natsuku-lab/batchplan/main/demos/gifs/many_arm_weld.gif" />
+
+<p align="center"><em>Five arms tack-weld a bicycle frame, each on its own schedule, with <code>plan</code> treating them as one 30-joint robot and checking every move against the busy arms (25 moves, 0.21 to 93.97 ms per move on an Apple M4 Pro in the <a href="examples/many_arm_weld.rs">welding example</a>).</em></p>
+
 ## Install
 
 ```bash
