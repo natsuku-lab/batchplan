@@ -475,6 +475,7 @@ impl Follower {
                 acceleration: from.acceleration.clone(),
             };
             let problem = PlanProblem {
+                ongoing: None,
                 world: self.world,
                 start: from.position.clone(),
                 goal: Goal::Joints(self.goal.clone()),
@@ -565,6 +566,7 @@ impl Follower {
         let inside = constraint::breach(&self.robot, &self.o.constraints, &position).is_none();
         let planned = if self.o.keeps == Keeps::Goal && inside {
             let problem = PlanProblem {
+                ongoing: None,
                 world: self.world,
                 start: position.clone(),
                 goal: Goal::Joints(self.goal.clone()),

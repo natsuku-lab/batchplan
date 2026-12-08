@@ -279,6 +279,7 @@ mod tests {
             support: false,
         };
         let trajectory = Trajectory {
+            remaining: None,
             dof: 1,
             control_points: vec![0.0; 7],
             knot_interval: 1.0,

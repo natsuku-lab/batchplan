@@ -10,14 +10,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
-- `together` coordinates disjoint joint paths with dwells into one checked trajectory, reporting
-  the colliding parts when a schedule cannot be fitted.
 - The `many_arm_weld` example and GIF show five arms tack-welding a bicycle frame fetched with
   `scripts/fetch_bicycle_frame.sh`, each arm on its own schedule.
 
 ## [0.19.1] - 2026-12-08
 
 ### Changed
+
+- For independent goals on several arms, `plan` returns a trajectory in which each arm arrives when it can, with total duration at most that of synchronized motion.
 
 - Searches with held joints cache stationary link poses and stationary-pair collision checks within
   each query, producing identical plans faster on one-hand moves and multi-arm order legs.

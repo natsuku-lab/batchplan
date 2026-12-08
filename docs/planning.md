@@ -50,16 +50,13 @@ always runs, work already submitted can finish, and validation still runs. Allow
 controller deadline. Without a time budget the planner uses no clock. GPU rounding in pose-goal
 IK can change the endpoint across devices or batch sizes.
 
-### Coordinating independent paths
-
-Pass one full-robot spline per participant to `Together::new(paths)` and call
-`batchplan::together(device, worlds, &problems)`. All paths start at the same configuration
-and move disjoint joints. For a route with several stops, give its `PathStep`s in order.
-Each step's `dwell` is the minimum time at rest before departure, in seconds.
-A `Coordinated` gives the executable `trajectory` and the departure and arrival times of
-every step. A `Conflict` names the contacts and where each route was when fitting failed.
-Earlier paths take priority. To try other orders, submit several problems and retain the
-shortest valid answer. Python takes `Together(paths)` or `Together.from_steps(routes)`.
+For independent arm goals, `plan` fits each arm in time and keeps the shorter of that motion and
+the synchronized one. A shared joint, shared grasp or hand constraint keeps the arms together.
+Read the executable motion from `Planned.trajectory` when present. For an arm still travelling,
+set `PlanProblem.ongoing` to its previous trajectory and elapsed seconds. List its joints in
+`hold` and copy their current positions into both endpoints. The returned trajectory preserves
+those joints on the original clock, including velocity and acceleration, then holds them at rest.
+Use that trajectory directly: the geometric `path` alone carries no retained clock.
 
 ## Inverse kinematics
 

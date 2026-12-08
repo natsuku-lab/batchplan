@@ -1,1 +1,116 @@
-//! Coordination through the public planner.
+//! An in-flight arm retains its clock when a separate arm starts a new move.
+#[path = "../examples/common/mod.rs"]
+mod common;
+
+use batchplan::{
+    Device, Hand, JointState, PlanFailure, PlanOptions, PlanProblem, Timing, Trajectory, World,
+    WorldId,
+};
+
+#[test]
+fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
+    let robot =
+        common::planar_carts(&[(0., 0.), (0., 2.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let start = robot.default_q();
+    let n = robot.dof();
+    let busy = robot.hand_joints(Hand(0));
+    let free = robot.hand_joints(Hand(1));
+    let mut cp = start.repeat(8);
+    for (q, x) in cp.chunks_mut(n).zip([0., 0., 0., 0.1, 0.8, 1., 1., 1.]) {
+        q[busy[0]] = x;
+    }
+    let old = Trajectory::time(&robot, &cp, &Timing::default()).unwrap();
+    let elapsed = old.duration() * 0.213;
+    let mut q = JointState::new(n);
+    old.at(elapsed, &mut q);
+    assert!(
+        q.velocity[busy[0]] > 0.,
+        "the retained arm is already moving"
+    );
+    let mut goal = q.position.clone();
+    goal[free[0]] += 0.3;
+    let p = PlanProblem {
+        hold: busy.clone(),
+        ongoing: Some((old.clone(), elapsed)),
+        ..PlanProblem::new(&q.position[..], goal.clone())
+    };
+    let bad = PlanProblem {
+        world: WorldId(1),
+        ..p.clone()
+    };
+    let obstacle = batchplan::Obstacle::sphere(glam::Vec3::X * 0.65, 0.15);
+    for d in common::devices(&robot) {
+        let w = d
+            .upload(&[World::default(), World::new(vec![obstacle.clone()])])
+            .unwrap();
+        let plans =
+            batchplan::plan(&d, &w, &[bad.clone(), p.clone()], &PlanOptions::default()).unwrap();
+        assert!(
+            matches!(plans.at(0),Err(PlanFailure::MotionConflict{contacts,..}) if !contacts.is_empty()),
+            "the busy cart crosses the obstacle: {:?}",
+            plans.at(0)
+        );
+        let t = plans.at(1).unwrap().trajectory.unwrap();
+        let mut before = JointState::new(n);
+        let mut after = JointState::new(n);
+        for k in 0..=139 {
+            let time = t.duration() * k as f32 / 139.;
+            old.at(elapsed + time, &mut before);
+            t.at(time, &mut after);
+            for &j in &busy {
+                assert_eq!(
+                    [
+                        before.position[j],
+                        before.velocity[j],
+                        before.acceleration[j]
+                    ],
+                    [after.position[j], after.velocity[j], after.acceleration[j]],
+                    "the original motion at {time}"
+                );
+            }
+        }
+        old.at(elapsed, &mut before);
+        before.position.clone_from(&p.start);
+        t.check(&robot, Some(&before)).unwrap();
+        assert_eq!(
+            t.end()[free[0]],
+            goal[free[0]],
+            "the new arm reaches its goal"
+        );
+        let replay: Trajectory = serde_json::from_str(&serde_json::to_string(t).unwrap()).unwrap();
+        assert_eq!(
+            &replay, t,
+            "the published trajectory keeps both clocks across serialization"
+        );
+    }
+}
+
+#[test]
+fn an_independent_goal_arrives_early_and_one_active_arm_keeps_its_path() {
+    let robot = common::two_pandas().unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let start = robot.default_q();
+    let a = robot.hand_joints(Hand(0))[0];
+    let b = robot.hand_joints(Hand(1))[0];
+    let mut goal = start.to_vec();
+    goal[a] += 0.32;
+    let one = PlanProblem::new(start, goal.clone());
+    goal[b] += 0.03;
+    let plans = batchplan::plan(
+        &d,
+        &w,
+        &[one, PlanProblem::new(start, goal.clone())],
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        plans.at(0).unwrap().trajectory.is_none(),
+        "one moving arm keeps its original spline"
+    );
+    let t = plans.at(1).unwrap().trajectory.unwrap();
+    let mut q = JointState::new(robot.dof());
+    t.at(0.75 * t.duration(), &mut q);
+    assert_eq!(q.position[b], goal[b], "shorter move has arrived");
+    assert!(q.position[a] < goal[a], "the other arm is still travelling");
+}

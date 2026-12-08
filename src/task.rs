@@ -721,7 +721,9 @@ impl CandidateStop {
         match self {
             Self::Start { contacts }
             | Self::Transit(
-                PlanFailure::StartCollides { contacts } | PlanFailure::GoalCollides { contacts },
+                PlanFailure::StartCollides { contacts }
+                | PlanFailure::GoalCollides { contacts }
+                | PlanFailure::MotionConflict { contacts, .. },
             ) => contacts,
             Self::Reach(why)
             | Self::Turn { why, .. }
@@ -747,7 +749,10 @@ impl CandidateStop {
     /// How a sentence counts it: out of reach, colliding or jumping, or none of those.
     fn kind(&self) -> Option<&'static str> {
         let why = match self {
-            Self::Start { .. } | Self::Transit(PlanFailure::GoalCollides { .. }) => {
+            Self::Start { .. }
+            | Self::Transit(
+                PlanFailure::GoalCollides { .. } | PlanFailure::MotionConflict { .. },
+            ) => {
                 return Some("colliding");
             }
             Self::Reach(why)

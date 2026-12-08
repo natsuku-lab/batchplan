@@ -11,6 +11,9 @@
 //!   timing of the same path, smoothed and stretched until velocity, acceleration and jerk, sampled
 //!   densely along it, keep their limits.
 
+mod remaining;
+pub(crate) use remaining::Remaining;
+
 use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -169,6 +172,8 @@ pub struct Trajectory {
     /// The time map's control points: a uniform cubic B-spline in `s`, from 0 at the start to the
     /// path's span count at the end (or from and to where a stop starts and ends).
     pub time_points: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remaining: Option<Remaining>,
 }
 
 /// The values of `d`-th differences of control points: (width, weights).
@@ -298,6 +303,7 @@ impl Trajectory {
             (knot, points) = (tau, map);
         }
         Ok(Self {
+            remaining: None,
             dof: n,
             control_points: control_points.to_vec(),
             knot_interval: knot / speed_scale,
@@ -327,6 +333,7 @@ impl Trajectory {
         let spans = control_points.len() / n - 3;
         // Uniform timing at exactly h0, when that is no faster than the differences allow.
         let at = |knot_interval: f32, time_points: Vec<f32>| Self {
+            remaining: None,
             dof: n,
             control_points: control_points.to_vec(),
             knot_interval,
@@ -362,6 +369,13 @@ impl Trajectory {
     /// Seconds from its start to where it comes to rest.
     #[must_use]
     pub fn duration(&self) -> f32 {
+        let own = self.native_duration();
+        self.remaining.as_ref().map_or(own, |r| {
+            (own + r.delay).max(r.source.duration() - r.elapsed)
+        })
+    }
+
+    fn native_duration(&self) -> f32 {
         (self.time_points.len() - 3) as f32 * self.knot_interval
     }
 
@@ -387,6 +401,14 @@ impl Trajectory {
 
     /// The state at time `t` (clamped to the trajectory), written into `out` without allocating.
     pub fn at(&self, t: f32, out: &mut JointState) {
+        if self.remaining.is_some() {
+            self.write_remaining(t, out);
+        } else {
+            self.at_native(t, out);
+        }
+    }
+
+    fn at_native(&self, t: f32, out: &mut JointState) {
         let n = self.dof;
         for v in [&mut out.position, &mut out.velocity, &mut out.acceleration] {
             v.resize(n, 0.0);
@@ -395,7 +417,7 @@ impl Trajectory {
         let (h, maps) = (self.knot_interval, self.time_points.len() - 3);
         let x = if h <= 0.0 || t <= 0.0 {
             0.0
-        } else if t >= self.duration() {
+        } else if t >= self.native_duration() {
             maps as f32
         } else {
             t / h
@@ -448,7 +470,7 @@ impl Trajectory {
         // t / h at t = duration() can round to just under the last span's end.
         let x = if h <= 0.0 || t <= 0.0 {
             0.0
-        } else if t >= self.duration() {
+        } else if t >= self.native_duration() {
             maps as f32
         } else {
             (t / h).min(maps as f32)
@@ -505,6 +527,22 @@ impl Trajectory {
             self.dof,
             robot.dof()
         );
+        if let Some(r) = &self.remaining {
+            let mut native = self.clone();
+            native.remaining = None;
+            let mut stopped = native.stop_carrying(robot, (t - r.delay).max(0.), carried)?;
+            let held = r.source.stop_carrying(robot, r.time(t), carried)?;
+            stopped.remaining = Some(Remaining {
+                source: std::sync::Arc::new(held),
+                joints: r.joints.clone(),
+                elapsed: 0.,
+                delay: 0.,
+            });
+            let mut state = JointState::new(self.dof);
+            self.at(t, &mut state);
+            stopped.check(robot, Some(&state))?;
+            return Ok(stopped);
+        }
         let (s0, v0, a0) = self.map_at(t);
         // At rest already (as where a path ends at rest under a uniform map that does not slow):
         // nothing to brake, so the map stands still.
@@ -596,6 +634,7 @@ impl Trajectory {
         let mut map = vec![0.0f32; m + 3];
         stop_map(s0, v0, a0, jerk, m, tau, &mut map);
         Ok(Self {
+            remaining: None,
             dof: n,
             control_points: cp.to_vec(),
             knot_interval: tau,
@@ -649,7 +688,9 @@ impl Trajectory {
     /// in instead of at rest: each position to 1e-4 of (1 + |q|) rad, and each velocity and
     /// acceleration to 1e-4 of its value plus the joint's limit.
     pub fn check(&self, robot: &Robot, from: Option<&JointState>) -> Result<()> {
-        self.verify(robot, from, /* torque */ true)
+        self.verify(
+            robot, from, /* torque */ true, /* recording */ false,
+        )
     }
 
     /// Each joint's largest torque along the trajectory as a share of its limit on that side,
@@ -690,6 +731,29 @@ impl Trajectory {
         let (cp, tp, h) = (&self.control_points, &self.time_points, self.knot_interval);
         let mut ws = crate::dynamics::InverseWorkspace::default();
         let (mut torque, mut q) = (vec![0.0f32; n], vec![0.0f32; n]);
+        if self.remaining.is_some() {
+            let samples =
+                (self.duration() / self.sample_interval() * CHECK_SAMPLES as f32).ceil() as usize;
+            let mut state = JointState::new(n);
+            for k in 0..=samples {
+                self.at(
+                    self.duration() * (k as f32 / samples.max(1) as f32),
+                    &mut state,
+                );
+                dynamics.inverse(
+                    robot,
+                    &state.position,
+                    &state.velocity,
+                    &state.acceleration,
+                    &mut ws,
+                    &mut torque,
+                );
+                if !each(&torque) {
+                    break;
+                }
+            }
+            return;
+        }
         if h <= 0.0 {
             let rest = vec![0.0f32; n];
             dynamics.inverse(robot, &cp[..n], &rest, &rest, &mut ws, &mut torque);
@@ -717,10 +781,27 @@ impl Trajectory {
     /// them.
     #[cfg(feature = "plan")]
     pub(crate) fn check_start(&self, robot: &Robot, start: &JointState) -> Result<()> {
-        self.verify(robot, Some(start), /* torque */ false)
+        self.verify(
+            robot,
+            Some(start),
+            /* torque */ false,
+            /* recording */ false,
+        )
     }
 
-    fn verify(&self, robot: &Robot, start: Option<&JointState>, torque: bool) -> Result<()> {
+    pub(crate) fn check_recording(&self, robot: &Robot) -> Result<()> {
+        self.verify(
+            robot, None, /* torque */ true, /* recording */ true,
+        )
+    }
+
+    fn verify(
+        &self,
+        robot: &Robot,
+        start: Option<&JointState>,
+        torque: bool,
+        recording: bool,
+    ) -> Result<()> {
         let n = robot.dof();
         let cp = &self.control_points;
         ensure_input!(
@@ -783,7 +864,27 @@ impl Trajectory {
             stops || (at_path_end && rests(points - 3)),
             "trajectory must end at rest: three equal control points at the path's end, or a time map that stops"
         );
+        if let Some(r) = &self.remaining {
+            r.validate(robot)?;
+            ensure_safe!(
+                r.delay == 0. || rests(0),
+                "a moving start cannot wait for departure"
+            );
+            if start.is_none() && !recording {
+                let mut state = JointState::new(n);
+                self.at(0., &mut state);
+                ensure_safe!(
+                    state
+                        .velocity
+                        .iter()
+                        .chain(&state.acceleration)
+                        .all(|v| v.abs() <= 1e-5),
+                    "ongoing joints start in motion"
+                );
+            }
+        }
         match start {
+            None if recording => {}
             None => ensure_safe!(
                 ends[0].abs() < slack && rests(0),
                 "trajectory must start at rest (three equal control points at the start)"
@@ -1100,13 +1201,21 @@ impl Trajectory {
                 range.1 = range.1.max(f64::from(v));
             }
         }
+        if let Some(r) = &self.remaining {
+            let mut held = vec![(f64::INFINITY, f64::NEG_INFINITY); self.dof];
+            r.source.joint_ranges(&mut held);
+            for &j in &r.joints {
+                out[j] = held[j];
+            }
+        }
     }
 
     /// Over a monotone time map the image of a time interval is a single geometric interval.
     /// On each cubic span the derivative is a convex combination of its three quadratic
     /// Bezier controls. Integrating their largest magnitude bounds travel, including reversals.
     pub(crate) fn travel_bounds(&self, lo: f32, hi: f32, out: &mut [f64]) {
-        let (a, b) = (self.map_at(lo).0, self.map_at(hi).0);
+        let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
+        let (a, b) = (self.map_at(lo - delay).0, self.map_at(hi - delay).0);
         for span in (a as usize).min(self.spans() - 1)..=(b as usize).min(self.spans() - 1) {
             let width =
                 (f64::from(b).min(span as f64 + 1.) - f64::from(a).max(span as f64)).max(0.);
@@ -1116,6 +1225,13 @@ impl Trajectory {
                     * (0.5 * (p(2usize) - p(0usize)).abs())
                         .max((p(2usize) - p(1usize)).abs())
                         .max(0.5 * (p(3usize) - p(1usize)).abs());
+            }
+        }
+        if let Some(r) = &self.remaining {
+            let mut held = vec![0.; self.dof];
+            r.source.travel_bounds(r.time(lo), r.time(hi), &mut held);
+            for &j in &r.joints {
+                out[j] = held[j];
             }
         }
     }

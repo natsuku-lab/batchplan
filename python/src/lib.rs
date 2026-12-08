@@ -22,7 +22,6 @@ mod sdf;
 mod surface;
 mod task;
 mod timing;
-mod together;
 mod tool_path;
 mod world;
 
@@ -76,7 +75,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     surface::register(m)?;
     rest::register(m)?;
     join::register(m)?;
-    together::register(m)?;
     meshes::register(m)?;
     datagen::register(m)?;
     npy::register(m)?;

@@ -269,6 +269,11 @@ pub struct PlanProblem {
     /// (`Robot::hand_joints` lists an arm's); `goal` has the same values there. Searching,
     /// shortening and optimizing all leave them still.
     pub hold: Vec<usize>,
+    /// An already running trajectory and elapsed seconds on its clock. Joints in `hold` follow
+    /// that trajectory unchanged and then stay at its endpoint. Their positions in `start` must
+    /// equal the recording there, and their joint goals still equal `start`. Other joints take
+    /// the new path. Read the combined motion from [`Planned::trajectory`].
+    pub ongoing: Option<(Trajectory, f32)>,
     /// Where the hands must stay along the whole path, as a tray carried upright; `start` and
     /// `goal` must keep them. Every state the path is checked at keeps them.
     pub constraints: Vec<HandConstraint>,
@@ -298,6 +303,7 @@ impl PlanProblem {
             goal: goal.into(),
             start_motion: None,
             hold: Vec::new(),
+            ongoing: None,
             constraints: Vec::new(),
             holding: Vec::new(),
             tool_offsets: Vec::new(),
@@ -470,6 +476,15 @@ pub enum PlanFailure {
     /// A path was found, but no spline along it (fitted, repaired, or with more control points)
     /// checked collision-free, or followed the start's motion.
     NoSpline,
+    /// While timing a hand against other motion a continuous collision check found penetration.
+    MotionConflict {
+        /// The hand and the time on the proposed trajectory's clock.
+        hand: Hand,
+        /// Seconds since the problem started.
+        time: f32,
+        /// The penetrating contacts at that time, nearest first.
+        contacts: Vec<Contact>,
+    },
     /// The time budget ran out first.
     OutOfTime,
 }
@@ -497,6 +512,16 @@ impl fmt::Display for PlanFailure {
             PlanFailure::NoSpline => write!(
                 f,
                 "a path was found, but no spline along it checked valid or kept the start's motion"
+            ),
+            PlanFailure::MotionConflict {
+                hand,
+                time,
+                contacts,
+            } => write!(
+                f,
+                "hand {} collides at {time} s{}",
+                hand.0,
+                Nearest(contacts)
             ),
             PlanFailure::OutOfTime => write!(f, "the time budget ran out"),
         }
@@ -645,8 +670,10 @@ pub fn plan(
     o: &PlanOptions,
 ) -> Result<PlanResult> {
     o.check()?;
+    crate::together::check_ongoing(device.robot(), problems)?;
     let mut result = plan_with(device, worlds, problems, &o.settings())?;
     crate::together::time_plans(device, worlds, problems, &mut result)?;
+    crate::together::continue_plans(device, worlds, problems, o, &mut result)?;
     Ok(result)
 }
 

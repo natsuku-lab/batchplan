@@ -271,12 +271,6 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |
 | `Joined` | One sequence's motions as joined: `join`'s answer for it. Fields: `paths`, `blends`. |
 | `join(device, worlds, sequences)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world: one `Joined` per sequence, in order. Guide: [joining motions](tool-paths.md#joining-motions). |
-| `PathStep` | A rest-to-rest motion, released after a dwell at its starting configuration. Fields: `path`, `dwell`. |
-| `Together` | Independent routes to execute from one start, earlier routes taking priority at conflicts. Fields: `world`, `paths`, `holding`. |
-| `Together::new(paths)` | One step per participant, with no initial dwells, in the first world. |
-| `Coordinated` | A coordinated trajectory and the event times on its clock. Fields: `trajectory`, `starts`, `finishes`. |
-| `Conflict` | A collision encountered trying to fit fixed paths in time. Fields: `contacts`, `at`. |
-| `together(device, worlds, problems)` | Fits each problem's disjoint paths in time, returning its trajectory or a collision. Guide: [coordinating independent paths](planning.md#coordinating-independent-paths). |
 
 ## Tasks
 

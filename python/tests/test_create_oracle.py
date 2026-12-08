@@ -301,3 +301,32 @@ def test_the_so101_needs_an_axis_freed_that_its_pose_decides():
         assert covered == [0, 1], (roll, "freed", fraction[1:4])
         covered = [axis for axis in range(3) if fraction[4 + axis] == 1.0]
         assert covered == [banded], (roll, "banded", fraction[4:7])
+
+
+def test_plan_retains_the_other_arms_running_trajectory():
+    robot = two_pandas()
+    q = np.array(robot.default_q)
+    for prefix in ["left_", "right_"]:
+        for joint, value in [(2, -1.3), (4, -2.5), (6, 1.5), (7, 0.8)]:
+            q[list(robot.joint_names).index(f"{prefix}panda_joint{joint}")] = value
+    left, right = (list(robot.hand_joints(i)) for i in (0, 1))
+    goal = q.copy()
+    goal[left[0]] += 0.32
+    goal[right[0]] += 0.03
+    device = bp.Device.cpu(robot)
+    worlds = device.upload([bp.World()])
+    (first,) = bp.plan(device, worlds, [bp.PlanProblem(0, q, goal)])
+    assert isinstance(first, bp.Planned) and first.trajectory is not None
+    prior = first.trajectory
+    elapsed = prior.duration * 0.751
+    now = prior.at(elapsed)
+    second = np.array(now.position)
+    second[right[1]] += 0.10
+    problem = bp.PlanProblem(0, now.position, second, hold=left, ongoing=(prior, elapsed))
+    (result,) = bp.plan(device, worlds, [problem])
+    assert isinstance(result, bp.Planned) and result.trajectory is not None
+    motion = result.trajectory
+    for t in np.linspace(0, motion.duration, 37, dtype=np.float32):
+        a, b = prior.at(np.float32(elapsed) + t), motion.at(t)
+        for field in ["position", "velocity", "acceleration"]:
+            np.testing.assert_array_equal(getattr(a, field)[left], getattr(b, field)[left])

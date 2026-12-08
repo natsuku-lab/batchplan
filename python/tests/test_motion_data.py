@@ -41,26 +41,6 @@ def test_two_motions_join_without_stopping_between_them(tasks_robot):
         assert not any(device.contacts(worlds, [0] * len(q), q, 0.0)), "it stays clear"
 
 
-def test_independent_paths_keep_their_dwells_and_report_colliding_parts(tasks_robot):
-    device = bp.Device.cpu(tasks_robot)
-    start = tasks_robot.default_q
-    goal = start.copy()
-    goal[0] += 0.2
-    path = np.stack([start, start, start, (start + goal) / 2, goal, goal, goal])
-    worlds = device.upload([bp.World(), bp.World([bp.Obstacle.sphere((0, 0, 0), 2.0)])])
-    steps = [bp.PathStep(path), bp.PathStep(path[::-1], 0.7)]
-    good = bp.Together.from_steps([steps])
-    blocked = bp.Together([path], world=1)
-    motion, conflict = bp.together(device, worlds, [good, blocked])
-    assert isinstance(motion, bp.Coordinated)
-    assert motion.starts[0][1] >= motion.finishes[0][0] + 0.7 - 1e-5
-    np.testing.assert_allclose(motion.trajectory.end, start, atol=1e-5)
-    assert isinstance(conflict, bp.Conflict) and conflict.contacts
-    assert isinstance(conflict.contacts[0], bp.Contact.World)
-    with pytest.raises(bp.InputError):
-        bp.together(device, worlds, [bp.Together([path, path])])
-
-
 def test_demonstrations_and_their_recoveries_export_as_arrays(tasks_robot, tmp_path):
     down = (1.0, 0.0, 0.0, 0.0)
     goals = [bp.IkProblem(0, bp.Pose((0.5, y, 0.25), down)) for y in (-0.2, 0.0, 0.2)]

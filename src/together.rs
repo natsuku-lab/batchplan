@@ -1,6 +1,8 @@
 //! Coordinating independent joint paths of one robot in a shared world.
 
+mod ongoing;
 mod sweep;
+pub(crate) use ongoing::{check_ongoing, continue_plans};
 #[cfg(test)]
 mod tests;
 
@@ -388,6 +390,7 @@ impl<'a> Job<'a> {
             }
         }
         Trajectory {
+            remaining: None,
             dof: n,
             control_points: points,
             knot_interval: self.knot,
@@ -611,8 +614,15 @@ fn solve(
             if job.done() {
                 let h = timing::uniform_knot(robot, &curve.control_points);
                 curve.knot_interval = curve.knot_interval.max(h);
-                if let Some(load) = topp::Torques::held(robot, &curve.control_points, None)? {
-                    curve.knot_interval = curve.knot_interval.max(load.uniform_knot());
+                match topp::Torques::held(robot, &curve.control_points, None) {
+                    Ok(Some(load)) => {
+                        curve.knot_interval = curve.knot_interval.max(load.uniform_knot())
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        answers[i] = Some(Err(Rejected::Uncertified));
+                        continue;
+                    }
                 }
             }
             let mut knots = Vec::new();
@@ -772,7 +782,8 @@ pub(crate) fn time_plans(
     let mut requests = Vec::new();
     let mut indexes = Vec::new();
     for (i, p) in problems.iter().enumerate() {
-        if p.start_motion.is_some()
+        if p.ongoing.is_some()
+            || p.start_motion.is_some()
             || !p.constraints.is_empty()
             || p.holding
                 .iter()
@@ -783,59 +794,83 @@ pub(crate) fn time_plans(
         if matches!(&p.goal,crate::Goal::Poses(g) if g.iter().flatten().count()<2) {
             continue;
         }
-        let Some(ix) = result.best(i) else {
-            continue;
-        };
-        let cp = &result.paths[ix];
-        let first = &cp[..n];
-        let last = &cp[cp.len() - n..];
-        let active: Vec<_> = chains
-            .iter()
-            .filter(|chain| chain.iter().any(|&j| first[j] != last[j]))
-            .collect();
-        if active.len() < 2 {
-            continue;
-        }
-        let mut covered = vec![false; n];
-        let mut paths = Vec::new();
-        for chain in active {
-            let mut projected = first.repeat(cp.len() / n);
-            for &j in chain {
-                covered[j] = true;
-                for (a, b) in projected.chunks_mut(n).zip(cp.chunks(n)) {
-                    a[j] = b[j];
-                }
+        for ix in i * result.seeds..(i + 1) * result.seeds {
+            if !result.valid[ix] {
+                continue;
             }
-            paths.push(projected);
+            let cp = &result.paths[ix];
+            let first = &cp[..n];
+            let last = &cp[cp.len() - n..];
+            let active: Vec<_> = chains
+                .iter()
+                .filter(|chain| chain.iter().any(|&j| first[j] != last[j]))
+                .collect();
+            if active.len() < 2 {
+                continue;
+            }
+            let mut covered = vec![false; n];
+            let mut paths = Vec::new();
+            for chain in active {
+                let mut projected = first.repeat(cp.len() / n);
+                for &j in chain {
+                    covered[j] = true;
+                    for (a, b) in projected.chunks_mut(n).zip(cp.chunks(n)) {
+                        a[j] = b[j];
+                    }
+                }
+                paths.push(projected);
+            }
+            if cp.chunks_exact(n).any(|q| {
+                q.iter()
+                    .enumerate()
+                    .any(|(j, &v)| !covered[j] && v != first[j])
+            }) {
+                continue;
+            }
+            let Ok(original) = Trajectory::time(robot, cp, &crate::Timing::default()) else {
+                continue;
+            };
+            requests.push(Together {
+                world: p.world,
+                holding: p.holding.clone(),
+                ..Together::new(paths)
+            });
+            indexes.push((ix, original));
         }
-        if cp.chunks_exact(n).any(|q| {
-            q.iter()
-                .enumerate()
-                .any(|(j, &v)| !covered[j] && v != first[j])
-        }) {
-            continue;
-        }
-        let Ok(original) = Trajectory::time(robot, cp, &crate::Timing::default()) else {
-            continue;
-        };
-        requests.push(Together {
-            world: p.world,
-            holding: p.holding.clone(),
-            ..Together::new(paths)
-        });
-        indexes.push((ix, original));
     }
     if requests.is_empty() {
         return Ok(());
     }
     let answers = together(device, worlds, &requests)?;
     result.timed.resize_with(result.paths.len(), || None);
-    for ((ix, original), answer) in indexes.into_iter().zip(answers) {
-        let selected = match answer {
-            Ok(c) if c.trajectory.duration() <= original.duration() => c.trajectory,
-            _ => original,
-        };
-        result.timed[ix] = Some(selected);
+    let holds: Vec<_> = requests.iter().map(|p| p.holding.as_slice()).collect();
+    let groups = held::by_hold(device, worlds, &holds, |on, items| {
+        Ok(items
+            .iter()
+            .map(|&k| {
+                let (ix, original) = &indexes[k];
+                let answer = match &answers[k] {
+                    Ok(c) if c.trajectory.duration() <= original.duration() => {
+                        Ok(c.trajectory.clone())
+                    }
+                    _ => sweep::certify(on, worlds, requests[k].world, original)
+                        .map(|()| original.clone()),
+                };
+                (*ix, answer)
+            })
+            .collect::<Vec<_>>())
+    })?;
+    for (_, group) in groups {
+        for (ix, answer) in group {
+            match answer {
+                Ok(t) => result.timed[ix] = Some(t),
+                Err(why) => {
+                    result.valid[ix] = false;
+                    let i = ix / result.seeds;
+                    result.failures[i] = Some(ongoing::failure(robot, &problems[i], why));
+                }
+            }
+        }
     }
     Ok(())
 }
