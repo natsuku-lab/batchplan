@@ -473,7 +473,7 @@ fn prepare(
         }
         let set = |q: &mut [f32], target: Option<&Tack>| {
             for (c, &j) in chain.iter().enumerate() {
-                q[j] = target.map_or(robot.default_q()[j], |t| t.joints[c]);
+                q[j] = target.map_or_else(|| robot.default_q()[j], |t| t.joints[c]);
             }
         };
         set(&mut q, Some(&routes[arm][k]));
