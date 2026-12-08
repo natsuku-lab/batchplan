@@ -757,14 +757,15 @@ fn refinement(
     mut cache: Cache,
     mut best: Schedule,
     budget: Duration,
-) -> Result<Schedule> {
+) -> Result<(Schedule, Vec<Vec<Tack>>)> {
     if budget.is_zero() {
-        return Ok(best);
+        return Ok((best, jobs));
     }
     let until = Instant::now()
         .checked_add(budget)
         .context("refinement deadline exceeds clock range")?;
     let (send, receive) = mpsc::channel();
+    let mut selected = jobs.clone();
     std::thread::spawn(move || {
         let mut work = || -> Result<()> {
             let mut rng = Rng::new(42);
@@ -790,10 +791,10 @@ fn refinement(
                     break;
                 }
                 let answers = batchplan::together(&planner.device, &planner.worlds, &requests)?;
-                for ((order, legs, participants), answer) in candidates.iter().zip(answers) {
+                for ((order, legs, participants), answer) in candidates.into_iter().zip(answers) {
                     if let Ok(plan) = answer {
-                        let result = checked(&check, order, legs, participants, &plan)?;
-                        if Instant::now() >= until || send.send(Ok(result)).is_err() {
+                        let result = checked(&check, &order, &legs, &participants, &plan)?;
+                        if Instant::now() >= until || send.send(Ok((result, order))).is_err() {
                             return Ok(());
                         }
                     }
@@ -807,12 +808,13 @@ fn refinement(
     });
     while let Ok(candidate) = receive.recv_timeout(until.saturating_duration_since(Instant::now()))
     {
-        let candidate = candidate?;
+        let (candidate, order) = candidate?;
         if candidate.end < best.end {
             best = candidate;
+            selected = order;
         }
     }
-    Ok(best)
+    Ok((best, selected))
 }
 
 fn endpoint(cell: &Cell, mounts: &[Pose], rng: &mut Rng) -> Result<Vec<f32>> {
@@ -933,16 +935,16 @@ fn main() -> Result<()> {
         clock.elapsed().as_secs_f64() * 1000.0,
         parallel.end as f64 / HZ as f64
     );
-    let parallel = refinement(
+    let (parallel, selected) = refinement(
         Arc::clone(&planner),
         Arc::clone(&check),
-        jobs.clone(),
+        jobs,
         cache,
         parallel,
         refine,
     )?;
     let total_ms = clock.elapsed().as_secs_f64() * 1000.0;
-    let serial = serial_schedule(&planner, &check, &jobs)?;
+    let serial = serial_schedule(&planner, &check, &selected)?;
     let mut overlaps = 0;
     let mut waits = 0;
     let mut range = (f64::INFINITY, 0.0_f64);
