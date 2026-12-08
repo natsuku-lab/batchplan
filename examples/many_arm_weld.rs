@@ -1,6 +1,7 @@
 //! Five reBot B601 arms tack-weld an inclined bicycle frame. Each arm dwells at its first tack,
 //! moves directly between its tacks and finally parks. Each call to `plan` moves one chain on the
-//! assembled robot. Travel can overlap after a collision check of the combined motion every 5 ms.
+//! assembled robot. `together` fits the moves and welding dwells in time. The finished motion is
+//! replayed at 5 ms. Refinement tries other visit orders and keeps the shortest clear schedule.
 //!
 //!   scripts/fetch_rebot.sh
 //!   scripts/fetch_bicycle_frame.sh
@@ -8,21 +9,25 @@
 //!   cargo run --release --example many_arm_weld -- --cpu --arms 2 --seed 2441
 //!   cargo run --release --example many_arm_weld -- --arms 8 --reach
 //!
-//! Move times measure `plan`. The makespan includes travel, welding and waiting. The serial run
+//!   cargo run --release --example many_arm_weld -- --refine 2
+//!
+//! Move times include planning and timing each leg. The makespan includes travel, welding and waiting. The serial run
 //! uses the same tacks and dwell times. The default seed replays the five stations' recorded
 //! dwells. Another seed draws new ones from 0.6 to 1.6 s. Reach times include all 50 calls,
 //! successful or otherwise. Fetching the bicycle geometry requires uv.
 
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, Device, Hand, IkOptions, IkProblem, IkSeed, JointLimits, JointState, Obstacle,
-    Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SdfOptions, SphereOptions, Timing,
-    Trajectory, World, WorldId, Worlds,
+    CollisionModel, Coordinated, Device, Hand, IkOptions, IkProblem, IkSeed, JointLimits,
+    JointState, Obstacle, Part, PathStep, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
+    SdfOptions, SphereOptions, Timing, Together, Trajectory, World, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -47,9 +52,9 @@ fn mounts(count: usize) -> Vec<Pose> {
         (0.900, 0.090, 167.84853),
         (-0.105, 0.660, -94.74346),
         (-0.730, 0.180, -39.98692),
-        (-0.360, -0.470, 65.0),
-        (0.495, 0.560, -135.0),
-        (-0.545, 0.555, -45.0),
+        (-0.4248, -0.5546, 65.0),
+        (0.5841, 0.6608, -135.0),
+        (-0.6431, 0.6549, -45.0),
     ];
     let all = [0, 1, 2, 3, 4, 5, 6, 7];
     // The two-arm cell uses the front-left and head-tube pedestals to reach all five clusters.
@@ -61,7 +66,11 @@ fn mounts(count: usize) -> Vec<Pose> {
     };
     ids.iter()
         .map(|&i| {
-            let (x, y, yaw) = stations[i];
+            let (x, y, yaw) = if count == 2 && i == 5 {
+                (-0.360, -0.470, 65.0)
+            } else {
+                stations[i]
+            };
             Pose::new(
                 Vec3::new(x, y, 0.310),
                 Quat::from_rotation_z(yaw.to_radians()),
@@ -172,16 +181,17 @@ struct Site {
     point: Vec3,
     joints: [f32; 6],
     dwell_ticks: usize,
+    extra_pedestal: Option<usize>,
 }
 
-struct Cell<'a> {
-    device: &'a Device,
+struct Cell {
+    device: Device,
     worlds: Worlds,
     chains: Vec<Vec<usize>>,
 }
 
-impl<'a> Cell<'a> {
-    fn new(device: &'a Device, world: &World) -> Result<Self> {
+impl Cell {
+    fn new(device: Device, world: &World) -> Result<Self> {
         let worlds = device.upload(std::slice::from_ref(world))?;
         let chains = (0..device.robot().hands())
             .map(|i| device.robot().hand_joints(Hand(i)))
@@ -202,6 +212,7 @@ impl<'a> Cell<'a> {
     }
 }
 
+#[derive(Clone)]
 struct Tack {
     point: Vec3,
     joints: Vec<f32>,
@@ -253,7 +264,7 @@ fn weld_pose(
             position_tolerance: 0.0005,
             ..Default::default()
         };
-        let solved = batchplan::solve_ik(cell.device, &cell.worlds, &problems, &options)?;
+        let solved = batchplan::solve_ik(&cell.device, &cell.worlds, &problems, &options)?;
         let cost = |s: &IkSeed<'_>| {
             let travel = cell.chains[arm]
                 .iter()
@@ -280,16 +291,24 @@ fn routes(cell: &Cell, mounts: &[Pose], seed: u64) -> Result<Vec<Vec<Tack>>> {
     for (station, sites) in stations.iter().enumerate() {
         for site in sites {
             let point = jig().position + jig().rotation * site.point;
-            let mut candidates: Vec<_> = (0..mounts.len()).collect();
-            candidates.sort_by(|&a, &b| {
-                mounts[a]
-                    .position
-                    .distance_squared(point)
-                    .total_cmp(&mounts[b].position.distance_squared(point))
-            });
-            if mounts.len() == 5 {
-                candidates = vec![station];
-            }
+            // Each extra pedestal serves a distinct set of bosses or cable stops. Splitting
+            // adjacent tacks on a single tube can leave two idle torches blocking one another.
+            let candidates = if mounts.len() >= 5 {
+                site.extra_pedestal
+                    .filter(|&i| i < mounts.len())
+                    .into_iter()
+                    .chain([station])
+                    .collect()
+            } else {
+                let mut nearest: Vec<_> = (0..mounts.len()).collect();
+                nearest.sort_by(|&a, &b| {
+                    mounts[a]
+                        .position
+                        .distance_squared(point)
+                        .total_cmp(&mounts[b].position.distance_squared(point))
+                });
+                nearest
+            };
             let mut assigned = false;
             for arm in candidates {
                 let mut q = if routes[arm].is_empty() {
@@ -345,6 +364,7 @@ fn routes(cell: &Cell, mounts: &[Pose], seed: u64) -> Result<Vec<Vec<Tack>>> {
     Ok(routes)
 }
 
+#[derive(Clone)]
 struct Move {
     arm: usize,
     start: usize,
@@ -353,26 +373,7 @@ struct Move {
     waited: bool,
 }
 
-// Extend all previously planned motion by holding its last pose. Only replace the moving chain,
-// including after arrival if another arm travels for longer.
-fn compose(states: &[f32], path: &Trajectory, chain: &[usize], start: usize) -> Vec<f32> {
-    let dof = path.start().len();
-    let finish = start + (path.duration() * HZ as f32).ceil() as usize;
-    let end = finish.max(states.len() / dof - 1);
-    let mut state = JointState::new(dof);
-    let mut suffix = Vec::with_capacity((end - start + 1) * dof);
-    for tick in start..=end {
-        let at = tick.min(states.len() / dof - 1) * dof;
-        let offset = suffix.len();
-        suffix.extend_from_slice(&states[at..at + dof]);
-        path.at((tick - start) as f32 / HZ as f32, &mut state);
-        for &j in chain {
-            suffix[offset + j] = state.position[j];
-        }
-    }
-    suffix
-}
-
+#[derive(Clone)]
 struct Schedule {
     moves: Vec<Move>,
     end: usize,
@@ -380,135 +381,438 @@ struct Schedule {
     visits: usize,
 }
 
-fn schedule(planner: &Cell, check: &Cell, routes: &[Vec<Tack>], serial: bool) -> Result<Schedule> {
+// Times are predictions while building the individual paths. The returned trajectory and every
+// departure and arrival come from the coordination of all the routes.
+struct Leg {
+    arm: usize,
+    step: usize,
+    at: f32,
+    path: Trajectory,
+    ms: f64,
+}
+
+struct Routes {
+    problem: Together,
+    legs: Vec<Leg>,
+    participants: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct PlannedLeg {
+    path: Trajectory,
+    ms: f64,
+}
+type Cache = HashMap<(usize, Vec<u32>, Vec<u32>), PlannedLeg>;
+
+fn prepare(
+    planner: &Cell,
+    routes: &[Vec<Tack>],
+    serial: bool,
+    cache: &mut Cache,
+    deadline: Option<Instant>,
+) -> Result<Routes> {
     let robot = planner.device.robot();
-    let home = robot.default_q();
-    let mut states = home.to_vec();
-    let mut next = vec![0; routes.len()];
-    let mut due = vec![None; routes.len()];
-    let mut moves: Vec<Move> = Vec::new();
-    let mut plan_ms = 0.0;
-    let mut visits = 0;
-    let mut now = 0;
-    for (arm, route) in routes.iter().enumerate() {
-        if let Some(first) = route.first() {
-            for (&j, &v) in planner.chains[arm].iter().zip(&first.joints) {
-                states[j] = v;
-            }
-            due[arm] = Some(first.dwell + if serial { 0 } else { arm * 3 * HZ / 20 });
+    let n = robot.dof();
+    let mut start = robot.default_q().to_vec();
+    let participants: Vec<_> = routes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| (!r.is_empty()).then_some(i))
+        .collect();
+    for &arm in &participants {
+        for (&j, &v) in planner.chains[arm].iter().zip(&routes[arm][0].joints) {
+            start[j] = v;
         }
     }
-    ensure!(check.clear(&states)?, "initial tack poses collide");
-    // A serial station owns the cell for all its dwells and moves, through its return to park.
-    while let Some(first_station) = due.iter().position(Option::is_some) {
-        let mut events = Vec::new();
-        let mut blocked = Vec::new();
-        for (arm, route) in routes.iter().enumerate() {
-            if serial && arm != first_station {
-                continue;
-            }
-            let Some(ready) = due[arm] else { continue };
-            if ready > now {
-                events.push(ready);
-                continue;
-            }
-            let at = now.min(states.len() / home.len() - 1) * home.len();
-            let current = &states[at..at + home.len()];
-            let chain = &planner.chains[arm];
-            let tip = robot.ee_pose(current, Hand(arm));
-            let tack = &route[next[arm]];
-            ensure!(
-                (tip.position + tip.rotation * Vec3::Z * STANDOFF).distance(tack.point) < 0.001,
-                "arm {} missed tack {}",
-                arm + 1,
-                next[arm] + 1
-            );
-            let mut goal = current.to_vec();
-            for (k, &j) in chain.iter().enumerate() {
-                goal[j] = route.get(next[arm] + 1).map_or(home[j], |t| t.joints[k]);
-            }
-            let problem = PlanProblem {
-                hold: (0..home.len()).filter(|j| !chain.contains(j)).collect(),
-                ..PlanProblem::new(current, goal)
-            };
-            let options = PlanOptions {
-                clearance: 0.007,
-                rng_seed: 42,
-                ..Default::default()
-            };
-            let clock = Instant::now();
-            let plans = batchplan::plan(planner.device, &planner.worlds, &[problem], &options)?;
-            let ms = clock.elapsed().as_secs_f64() * 1000.0;
-            plan_ms += ms;
-            let path = match plans.at(0) {
-                Ok(p) => Trajectory::time(
-                    robot,
-                    p.path,
-                    &Timing {
-                        speed_scale: 0.82,
-                        ..Default::default()
-                    },
-                )?,
-                Err(reason) => {
-                    blocked.push(format!("arm {}: {reason}", arm + 1));
-                    continue;
-                }
-            };
-            let suffix = compose(&states, &path, chain, now);
-            if !check.clear(&suffix)? {
-                blocked.push(format!("arm {}: composed collision", arm + 1));
-                continue;
-            }
-            let finish = now + (path.duration() * HZ as f32).ceil() as usize;
-            // The old timeline may end before the weld dwell has elapsed.
-            while states.len() < now * home.len() {
-                states.extend_from_within(states.len() - home.len()..);
-            }
-            states.truncate(now * home.len());
-            states.extend(suffix);
-            moves.push(Move {
-                arm,
-                start: now,
-                finish,
-                ms,
-                waited: now > ready,
-            });
-            events.push(finish);
-            next[arm] += 1;
-            visits += 1;
-            due[arm] = route.get(next[arm]).map(|t| finish + t.dwell);
-            if serial && due[arm].is_none() {
-                if let Some(following) = due.iter().position(Option::is_some) {
-                    due[following] = Some(finish + routes[following][0].dwell);
-                }
-                break;
-            }
-        }
-        events.extend(moves.iter().map(|m| m.finish).filter(|&f| f > now));
-        if due.iter().any(Option::is_some) {
-            now = events.into_iter().min().with_context(|| {
-                format!(
-                    "schedule stalled at {:.3} s: {}",
-                    now as f64 / HZ as f64,
-                    blocked.join(", ")
-                )
-            })?;
-        }
-    }
-    ensure!(check.clear(&states)?, "whole composed motion collides");
-    ensure!(
-        states[states.len() - home.len()..]
+    let origin = |i: usize| if serial { 0.0 } else { i as f32 * 0.15 };
+    let mut ready: Vec<_> = routes
+        .iter()
+        .enumerate()
+        .map(|(i, route)| {
+            route
+                .first()
+                .map(|t| t.dwell as f32 / HZ as f32 + origin(i))
+        })
+        .collect();
+    let mut steps = vec![vec![]; routes.len()];
+    let mut legs: Vec<Leg> = Vec::new();
+    let mut last = vec![None; routes.len()];
+    let mut serial_end = 0.0f32;
+    while ready.iter().any(Option::is_some) {
+        ensure!(
+            deadline.is_none_or(|d| Instant::now() < d),
+            "refinement deadline reached"
+        );
+        let candidates = ready
             .iter()
-            .zip(home)
-            .all(|(a, b)| (a - b).abs() < 1e-5),
-        "an arm missed its park pose"
-    );
-    Ok(Schedule {
-        moves,
-        end: states.len() / home.len() - 1,
-        plan_ms,
-        visits,
+            .enumerate()
+            .filter_map(|(i, r)| r.map(|t| (i, t)));
+        let (arm, time) = if serial {
+            candidates.into_iter().next()
+        } else {
+            candidates.min_by(|a, b| a.1.total_cmp(&b.1))
+        }
+        .context("no tack ready")?;
+        let k = steps[arm].len();
+        let time = if serial {
+            time.max(serial_end + routes[arm][k].dwell as f32 / HZ as f32)
+        } else {
+            time
+        };
+        let chain = &planner.chains[arm];
+        let mut q = start.clone();
+        let mut sample = JointState::new(n);
+        for &a in &participants {
+            if let Some(index) = last[a] {
+                let leg: &Leg = &legs[index];
+                leg.path.at(time - leg.at, &mut sample);
+                for &j in &planner.chains[a] {
+                    q[j] = sample.position[j];
+                }
+            }
+        }
+        let set = |q: &mut [f32], target: Option<&Tack>| {
+            for (c, &j) in chain.iter().enumerate() {
+                q[j] = target.map_or(robot.default_q()[j], |t| t.joints[c]);
+            }
+        };
+        set(&mut q, Some(&routes[arm][k]));
+        let mut goal = q.clone();
+        set(&mut goal, routes[arm].get(k + 1));
+        let key = (
+            arm,
+            chain.iter().map(|&j| q[j].to_bits()).collect(),
+            chain.iter().map(|&j| goal[j].to_bits()).collect(),
+        );
+        let PlannedLeg { path, ms } = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let clock = Instant::now();
+                let path = plan_leg(planner, arm, &q, &goal, &start, serial, deadline)?;
+                entry
+                    .insert(PlannedLeg {
+                        path,
+                        ms: clock.elapsed().as_secs_f64() * 1000.0,
+                    })
+                    .clone()
+            }
+        };
+        let finish = time + path.duration();
+        serial_end = finish;
+        let dwell = routes[arm][k].dwell as f32 / HZ as f32 + if k == 0 { origin(arm) } else { 0. };
+        steps[arm].push(PathStep {
+            path: path.control_points.clone(),
+            dwell,
+        });
+        last[arm] = Some(legs.len());
+        legs.push(Leg {
+            arm,
+            step: k,
+            at: time,
+            path,
+            ms,
+        });
+        ready[arm] = routes[arm]
+            .get(k + 1)
+            .map(|t| finish + t.dwell as f32 / HZ as f32);
+    }
+    let paths = participants
+        .iter()
+        .map(|&a| std::mem::take(&mut steps[a]))
+        .collect();
+    Ok(Routes {
+        problem: Together {
+            world: WorldId(0),
+            paths,
+            holding: vec![],
+        },
+        legs,
+        participants,
     })
+}
+
+fn serial_schedule(planner: &Cell, check: &Cell, routes: &[Vec<Tack>]) -> Result<Schedule> {
+    let request = prepare(
+        planner,
+        routes,
+        /* serial */ true,
+        &mut Cache::new(),
+        None,
+    )?;
+    let robot = planner.device.robot();
+    let mut moves = Vec::new();
+    let mut end = 0.;
+    let mut plan_ms = 0.;
+    {
+        // The serial reference holds all other arms where they actually are.
+        let mut q = robot.default_q().to_vec();
+        for &a in &request.participants {
+            for (&j, &v) in planner.chains[a].iter().zip(&routes[a][0].joints) {
+                q[j] = v;
+            }
+        }
+        for leg in &request.legs {
+            let mut cp = leg.path.control_points.clone();
+            for row in cp.chunks_exact_mut(q.len()) {
+                for (j, &v) in q.iter().enumerate() {
+                    if !planner.chains[leg.arm].contains(&j) {
+                        row[j] = v;
+                    }
+                }
+            }
+            let result =
+                batchplan::together(&planner.device, &planner.worlds, &[Together::new(vec![cp])])?
+                    .remove(0)
+                    .map_err(anyhow::Error::msg)?;
+            let samples = result.trajectory.sample(HZ as f32)?;
+            ensure!(
+                check.clear(&samples.positions)?,
+                "serial trajectory collides"
+            );
+            end += routes[leg.arm][leg.step].dwell as f32 / HZ as f32;
+            let begin = end;
+            end += result.trajectory.duration();
+            q = result.trajectory.end();
+            moves.push(Move {
+                arm: leg.arm,
+                start: (begin * HZ as f32).round() as usize,
+                finish: (end * HZ as f32).round() as usize,
+                ms: leg.ms,
+                waited: false,
+            });
+            plan_ms += leg.ms;
+        }
+    }
+    Ok(Schedule {
+        visits: moves.len(),
+        moves,
+        end: (end * HZ as f32).ceil() as usize,
+        plan_ms,
+    })
+}
+
+fn checked(
+    check: &Cell,
+    routes: &[Vec<Tack>],
+    legs: &[Leg],
+    participants: &[usize],
+    plan: &Coordinated,
+) -> Result<Schedule> {
+    let robot = check.device.robot();
+    let mut moves = Vec::new();
+    let mut plan_ms = 0.0;
+    let samples = plan.trajectory.sample(HZ as f32)?;
+    ensure!(
+        check.clear(&samples.positions)?,
+        "whole composed motion collides"
+    );
+    let mut q = JointState::new(robot.dof());
+    for leg in legs {
+        let (arm, k) = (leg.arm, leg.step);
+        let i = participants
+            .iter()
+            .position(|&a| a == arm)
+            .context("missing participant")?;
+        let begin = plan.starts[i][k];
+        let finish = plan.finishes[i][k];
+        plan.trajectory.at(begin, &mut q);
+        let tip = robot.ee_pose(&q.position, Hand(arm));
+        ensure!(
+            (tip.position + tip.rotation * Vec3::Z * STANDOFF).distance(routes[arm][k].point)
+                < 0.001,
+            "arm {} missed tack {}",
+            arm + 1,
+            k + 1
+        );
+        let ready = if k == 0 {
+            0.15 * arm as f32
+        } else {
+            plan.finishes[i][k - 1]
+        } + routes[arm][k].dwell as f32 / HZ as f32;
+        moves.push(Move {
+            arm,
+            start: (begin * HZ as f32).round() as usize,
+            finish: (finish * HZ as f32).round() as usize,
+            ms: leg.ms,
+            waited: begin - ready > plan.trajectory.knot_interval + 1e-4,
+        });
+        plan_ms += leg.ms;
+    }
+    ensure!(
+        plan.trajectory
+            .end()
+            .iter()
+            .zip(robot.default_q())
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "an arm missed park"
+    );
+    let end = plan.trajectory.duration();
+    Ok(Schedule {
+        visits: moves.len(),
+        moves,
+        end: (end * HZ as f32).ceil() as usize,
+        plan_ms,
+    })
+}
+fn plan_leg(
+    cell: &Cell,
+    arm: usize,
+    q: &[f32],
+    goal: &[f32],
+    start: &[f32],
+    serial: bool,
+    deadline: Option<Instant>,
+) -> Result<Trajectory> {
+    let robot = cell.device.robot();
+    let chain = &cell.chains[arm];
+    let hold: Vec<_> = (0..robot.dof()).filter(|j| !chain.contains(j)).collect();
+    let run = |q: &[f32], goal: &[f32]| {
+        let p = PlanProblem {
+            hold: hold.clone(),
+            ..PlanProblem::new(q, goal)
+        };
+        let options = PlanOptions {
+            clearance: 0.007,
+            rng_seed: 42,
+            time_budget: deadline.map(|d| d.saturating_duration_since(Instant::now())),
+            ..Default::default()
+        };
+        let result = batchplan::plan(&cell.device, &cell.worlds, &[p], &options)?;
+        Ok::<_, batchplan::Error>(
+            result
+                .at(0)
+                .map(|p| p.path.to_vec())
+                .map_err(ToString::to_string),
+        )
+    };
+    let mut planned = run(q, goal)?;
+    if planned.is_err() && !serial {
+        // Other arms can move before this leg departs. Try its geometry with them parked.
+        // The coordinator still checks their actual motion and all their stationary poses.
+        let mut from = robot.default_q().to_vec();
+        let mut to = from.clone();
+        for &j in chain {
+            from[j] = q[j];
+            to[j] = goal[j];
+        }
+        planned = run(&from, &to)?;
+    }
+    let mut cp = planned.map_err(|s| anyhow::anyhow!("arm {}: {s}", arm + 1))?;
+    for row in cp.chunks_exact_mut(robot.dof()) {
+        for &j in &hold {
+            row[j] = start[j];
+        }
+    }
+    Ok(Trajectory::time(robot, &cp, &Timing::default())?)
+}
+
+fn first(planner: &Cell, check: &Cell, jobs: &[Vec<Tack>], cache: &mut Cache) -> Result<Schedule> {
+    let request = prepare(planner, jobs, /* serial */ false, cache, None)?;
+    let answer = batchplan::together(
+        &planner.device,
+        &planner.worlds,
+        std::slice::from_ref(&request.problem),
+    )?
+    .remove(0)
+    .map_err(anyhow::Error::msg)?;
+    checked(check, jobs, &request.legs, &request.participants, &answer)
+}
+
+// Keep the initial tack and the same park. The first alternative always visits the nearest
+// remaining joint goal. Later alternatives exchange two visits on each eligible route.
+fn alternative(jobs: &[Vec<Tack>], k: usize, rng: &mut Rng) -> Vec<Vec<Tack>> {
+    let mut out = jobs.to_vec();
+    for route in &mut out {
+        if route.len() < 3 {
+            continue;
+        }
+        if k == 0 {
+            for t in 1..route.len() - 1 {
+                let travel = |i: usize| {
+                    route[t - 1]
+                        .joints
+                        .iter()
+                        .zip(&route[i].joints)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0, f32::max)
+                };
+                let nearest = (t..route.len())
+                    .min_by(|&a, &b| travel(a).total_cmp(&travel(b)))
+                    .expect("a remaining tack");
+                route.swap(t, nearest);
+            }
+        } else {
+            let i = 1 + rng.next_u64() as usize % (route.len() - 1);
+            let j = 1 + rng.next_u64() as usize % (route.len() - 1);
+            route.swap(i, j);
+        }
+    }
+    out
+}
+
+fn refinement(
+    planner: Arc<Cell>,
+    check: Arc<Cell>,
+    jobs: Vec<Vec<Tack>>,
+    mut cache: Cache,
+    mut best: Schedule,
+    budget: Duration,
+) -> Result<Schedule> {
+    if budget.is_zero() {
+        return Ok(best);
+    }
+    let until = Instant::now()
+        .checked_add(budget)
+        .context("refinement deadline exceeds clock range")?;
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut work = || -> Result<()> {
+            let mut rng = Rng::new(42);
+            let mut index = 0;
+            while Instant::now() < until {
+                let mut candidates = Vec::new();
+                let mut requests = Vec::new();
+                for _ in 0..2 {
+                    let order = alternative(&jobs, index, &mut rng);
+                    index += 1;
+                    if let Ok(request) = prepare(
+                        &planner,
+                        &order,
+                        /* serial */ false,
+                        &mut cache,
+                        Some(until),
+                    ) {
+                        requests.push(request.problem);
+                        candidates.push((order, request.legs, request.participants));
+                    }
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                let answers = batchplan::together(&planner.device, &planner.worlds, &requests)?;
+                for ((order, legs, participants), answer) in candidates.iter().zip(answers) {
+                    if let Ok(plan) = answer {
+                        let result = checked(&check, order, legs, participants, &plan)?;
+                        if Instant::now() >= until || send.send(Ok(result)).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = work() {
+            let _ = send.send(Err(error));
+        }
+    });
+    while let Ok(candidate) = receive.recv_timeout(until.saturating_duration_since(Instant::now()))
+    {
+        let candidate = candidate?;
+        if candidate.end < best.end {
+            best = candidate;
+        }
+    }
+    Ok(best)
 }
 
 fn endpoint(cell: &Cell, mounts: &[Pose], rng: &mut Rng) -> Result<Vec<f32>> {
@@ -555,7 +859,7 @@ fn reach(planner: &Cell, check: &Cell, mounts: &[Pose], seed: u64) -> Result<()>
             ..Default::default()
         };
         let clock = Instant::now();
-        let plans = batchplan::plan(planner.device, &planner.worlds, &[p], &options)?;
+        let plans = batchplan::plan(&planner.device, &planner.worlds, &[p], &options)?;
         times.push(clock.elapsed().as_secs_f64() * 1000.0);
         if let Ok(solution) = plans.at(0) {
             let t = Trajectory::time(planner.device.robot(), solution.path, &Timing::default())?;
@@ -580,14 +884,22 @@ fn main() -> Result<()> {
     let mut seed = DEMO_SEED;
     let mut cpu = false;
     let mut reaching = false;
+    let mut refine = Duration::ZERO;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--cpu" => cpu = true,
             "--reach" => reaching = true,
+            "--refine" => {
+                let seconds = args.next().context("--refine needs seconds")?.parse()?;
+                refine =
+                    Duration::try_from_secs_f64(seconds).context("invalid refinement budget")?;
+            }
             "--seed" => seed = args.next().context("--seed needs an integer")?.parse()?,
             "--arms" => arms = args.next().context("--arms needs a count")?.parse()?,
-            _ => bail!("unknown argument {arg} (use --cpu, --reach, --arms N or --seed K)"),
+            _ => bail!(
+                "unknown argument {arg} (use --cpu, --reach, --refine SECONDS, --arms N or --seed K)"
+            ),
         }
     }
     ensure!((2..=8).contains(&arms), "--arms must be 2 to 8");
@@ -598,15 +910,11 @@ fn main() -> Result<()> {
     let mounts = mounts(arms);
     let robot = robot(&mounts)?;
     let world = scene(&mounts, &robot)?;
-    let reference = Device::cpu(&robot)?;
-    let check = Cell::new(&reference, &world)?;
-    let (gpu, gpu_cell);
+    let check = Arc::new(Cell::new(Device::cpu(&robot)?, &world)?);
     let planner = if cpu {
-        &check
+        Arc::clone(&check)
     } else {
-        gpu = Device::gpu(&robot)?;
-        gpu_cell = Cell::new(&gpu, &world)?;
-        &gpu_cell
+        Arc::new(Cell::new(Device::gpu(&robot)?, &world)?)
     };
     println!(
         "{arms} arms, {} joints, {}, seed {seed}",
@@ -614,11 +922,27 @@ fn main() -> Result<()> {
         planner.device.name()
     );
     if reaching {
-        return reach(planner, &check, &mounts, seed);
+        return reach(&planner, &check, &mounts, seed);
     }
+    let clock = Instant::now();
     let jobs = routes(&check, &mounts, seed)?;
-    let parallel = schedule(planner, &check, &jobs, /* serial */ false)?;
-    let serial = schedule(planner, &check, &jobs, /* serial */ true)?;
+    let mut cache = HashMap::new();
+    let parallel = first(&planner, &check, &jobs, &mut cache)?;
+    println!(
+        "First plan {:.2} ms, makespan {:.3} s",
+        clock.elapsed().as_secs_f64() * 1000.0,
+        parallel.end as f64 / HZ as f64
+    );
+    let parallel = refinement(
+        Arc::clone(&planner),
+        Arc::clone(&check),
+        jobs.clone(),
+        cache,
+        parallel,
+        refine,
+    )?;
+    let total_ms = clock.elapsed().as_secs_f64() * 1000.0;
+    let serial = serial_schedule(&planner, &check, &jobs)?;
     let mut overlaps = 0;
     let mut waits = 0;
     let mut range = (f64::INFINITY, 0.0_f64);
@@ -650,7 +974,7 @@ fn main() -> Result<()> {
         serial.end as f64 / HZ as f64
     );
     println!(
-        "Planning {:.2} ms total, {:.2} to {:.2} ms per accepted move",
+        "Planning {total_ms:.2} ms total, selected legs {:.2} ms, {:.2} to {:.2} ms per move",
         parallel.plan_ms, range.0, range.1
     );
     println!(
@@ -671,7 +995,7 @@ mod tests {
     fn cross(bases: &[(f32, f32)]) -> Result<Schedule> {
         let robot = common::planar_carts(bases, vec!["cart0".into(), "cart1".into()])?;
         let device = Device::cpu(&robot)?;
-        let cell = Cell::new(&device, &World::default())?;
+        let cell = Cell::new(device, &World::default())?;
         let mut routes = vec![];
         for (arm, goal) in [[1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
             let mut q = robot.default_q().to_vec();
@@ -689,7 +1013,7 @@ mod tests {
             }
             routes.push(route);
         }
-        schedule(&cell, &cell, &routes, /* serial */ false)
+        first(&cell, &cell, &routes, &mut Cache::new())
     }
 
     #[test]
