@@ -3195,7 +3195,12 @@ impl Robot {
 #[cfg(feature = "plan")]
 fn turned_toward(from: f32, v: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
-    from + (v - from + PI).rem_euclid(TAU) - PI
+    if from == v {
+        // Turning by zero must preserve a held joint's exact angle.
+        v
+    } else {
+        from + (v - from + PI).rem_euclid(TAU) - PI
+    }
 }
 
 impl Robot {

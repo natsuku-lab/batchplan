@@ -1455,9 +1455,8 @@ mod tests {
         }
     }
 
-    /// A marked-held continuous joint wrapped by `turn_toward` (`2^-24` rad → `0`) generates
-    /// configurations differing from the held value; eligibility must come from the generated
-    /// configurations so the endpoint collision is never missed in release builds.
+    /// A held angle of 2^-24 rad clears the obstacle, but rounding it to zero hits it. The edge
+    /// checker must reject that changed endpoint even when its joint is marked held.
     #[test]
     fn held_wrapped_continuous_joint_cannot_miss_collision() {
         use std::collections::BTreeMap;
@@ -1498,12 +1497,8 @@ mod tests {
         let q = 2.0f32.powi(-24);
         let start = vec![0.0, q];
         let goal = vec![0.5, q];
-        let mut wrapped = goal.clone();
-        robot.turn_toward(&start, &mut wrapped);
-        assert_eq!(
-            wrapped[1], 0.0,
-            "turn_toward must wrap 2^-24 rad to 0 in f32 to reproduce the defect"
-        );
+        // The edge produced when turn normalization used to round the held angle down to zero.
+        let wrapped = [goal[0], 0.0];
 
         let obstacle = Obstacle::sphere(Vec3::new(1.0, -0.02 + 3.0e-8, 0.0), 0.01);
         let world = World::new(vec![obstacle]);
@@ -1574,15 +1569,17 @@ mod tests {
             ..Default::default()
         };
         let found = connect(&cpu, &worlds, &[problem], &o);
-        if let Some(path) = &found[0] {
-            for cfg in path.chunks(2) {
-                let c = cpu.clearance(&worlds, &[WorldId(0)], cfg, &[]).unwrap()[0];
-                assert!(
-                    c.world >= 0.0,
-                    "returned path must not pass through colliding wrapped state {cfg:?} (clearance {})",
-                    c.world
-                );
-            }
+        let path = found[0]
+            .as_ref()
+            .expect("the edge at the held angle is free");
+        for cfg in path.chunks(robot.dof()) {
+            assert_eq!(cfg[1], q, "the generated path keeps the exact held angle");
+            let c = cpu.clearance(&worlds, &[WorldId(0)], cfg, &[]).unwrap()[0];
+            assert!(
+                c.world >= 0.0,
+                "returned path must not pass through colliding wrapped state {cfg:?} (clearance {})",
+                c.world
+            );
         }
     }
 

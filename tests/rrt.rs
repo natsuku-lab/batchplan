@@ -194,6 +194,42 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
 }
 
 #[test]
+fn a_plan_keeps_a_held_continuous_joint_exactly() {
+    let robot = Robot::from_urdf(common::TURNTABLE, &RobotOptions::default()).unwrap();
+    let turn = 0.1_f32;
+    let problem = PlanProblem {
+        hold: vec![0],
+        ..PlanProblem::new(vec![turn, 0.0], vec![turn, 0.5])
+    };
+    let options = PlanOptions {
+        seeds: 4,
+        ..PlanOptions::default()
+    };
+    for device in common::devices(&robot) {
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let result =
+            batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &options).unwrap();
+        let answer = result.at(0).expect("the free shoulder can reach its goal");
+        assert!(
+            result.seeds(0).next().expect("the search has a slot").valid,
+            "turn normalization must retain the held value in the searched goal"
+        );
+        assert!(
+            answer
+                .path
+                .chunks_exact(robot.dof())
+                .all(|q| q[0].to_bits() == turn.to_bits()),
+            "the held turntable must keep its exact angle"
+        );
+        assert_eq!(
+            answer.path.last(),
+            Some(&0.5),
+            "the free shoulder reaches the goal"
+        );
+    }
+}
+
+#[test]
 fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
     let dir = std::env::temp_dir().join(format!("batchplan-turntable-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
