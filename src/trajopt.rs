@@ -1273,6 +1273,8 @@ struct Planning<'call> {
     ahead: Arc<Ahead>,
     /// The problem's constraints, which every check keeps.
     region: Option<Arc<Region>>,
+    /// Held-joint mask shared by simplification, spline fitting, and repair checks.
+    held: Option<Arc<[bool]>>,
     /// Whether a search found a path, and which end of the last search, if any, kept it from
     /// starting.
     found: bool,
@@ -1335,6 +1337,12 @@ impl<'call> Planning<'call> {
             ahead,
             region: (!problem.constraints.is_empty())
                 .then(|| Arc::new(Region::new(robot, &problem.constraints))),
+            held: (!problem.hold.is_empty()).then(|| {
+                let mask: Vec<bool> = (0..robot.dof())
+                    .map(|j| problem.hold.contains(&j))
+                    .collect();
+                Arc::from(mask.as_slice())
+            }),
             found: false,
             blocked: None,
         }
@@ -1342,15 +1350,24 @@ impl<'call> Planning<'call> {
 
     fn repair(&mut self, fit: Box<Fitting<'call>>) {
         let points = fit.first.len() / self.robot.dof();
-        self.phase = Phase::Repair(Box::new(Repair {
-            optimizer: PathOptimizer::new(
+        let region = self
+            .region
+            .as_ref()
+            .map(|_| Arc::new(Region::inset(self.robot, &self.problem.constraints)));
+        let optimizer = if self.problem.hold.is_empty() {
+            PathOptimizer::new(self.robot, points, &repairing(self.o), region)
+        } else {
+            PathOptimizer::new_held(
                 self.robot,
                 points,
                 &repairing(self.o),
-                self.region
-                    .as_ref()
-                    .map(|_| Arc::new(Region::inset(self.robot, &self.problem.constraints))),
-            ),
+                region,
+                &self.problem.hold,
+                &self.problem.start,
+            )
+        };
+        self.phase = Phase::Repair(Box::new(Repair {
+            optimizer,
             spline: fit.first.clone(),
             rounds: 0,
             keep: fit.keeps.last().expect("splines keep a clearance").clone(),
@@ -1375,24 +1392,16 @@ impl<'call> Planning<'call> {
         self.found |= path.is_some();
         self.blocked = blocked;
         self.phase = match path {
-            Some(path) => {
-                let held = (!self.problem.hold.is_empty()).then(|| {
-                    let mask: Vec<bool> = (0..self.robot.dof())
-                        .map(|j| self.problem.hold.contains(&j))
-                        .collect();
-                    Arc::from(mask.as_slice())
-                });
-                Phase::Simplify(Box::new(Simplify::new(
-                    self.problem.world.0,
-                    self.robot.dof(),
-                    path,
-                    &self.o.shortcut,
-                    self.region.is_some().then(|| {
-                        Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
-                    }),
-                    held,
-                )))
-            }
+            Some(path) => Phase::Simplify(Box::new(Simplify::new(
+                self.problem.world.0,
+                self.robot.dof(),
+                path,
+                &self.o.shortcut,
+                self.region.is_some().then(|| {
+                    Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
+                }),
+                self.held.clone(),
+            ))),
             None => Phase::Done,
         };
     }
@@ -1545,6 +1554,7 @@ fn next_fit(
         return Some(EdgeQuery {
             keep,
             region: fit.region.clone(),
+            held: fit.held.clone(),
             ..EdgeQuery::states(problem.world.0, edges)
         });
     }
@@ -1630,6 +1640,7 @@ struct Fitting<'call> {
     /// The problem's constraints, and the projection that puts the points a constrained spline
     /// passes through inside them.
     region: Option<Arc<Region>>,
+    held: Option<Arc<[bool]>>,
     projector: Option<Projector<'call>>,
     /// The first spline at the current count, the smoothed path spread out, which a repair starts
     /// from.
@@ -1864,6 +1875,7 @@ impl Search for Planning<'_> {
                         from: 0,
                         relaxing: None,
                         region: self.region.clone(),
+                        held: self.held.clone(),
                         projector,
                         first: vec![],
                         timed: vec![],
@@ -1928,6 +1940,7 @@ impl Search for Planning<'_> {
                     return Some(EdgeQuery {
                         keep,
                         region: self.region.clone(),
+                        held: self.held.clone(),
                         ..EdgeQuery::states(self.problem.world.0, edges)
                     });
                 }
@@ -2878,6 +2891,7 @@ mod tests {
             from: 0,
             relaxing: None,
             region: None,
+            held: None,
             projector: None,
             first: vec![],
             timed: vec![],
@@ -2987,6 +3001,7 @@ mod tests {
                 from: 0,
                 relaxing: None,
                 region: None,
+                held: None,
                 projector: None,
                 first: vec![],
                 timed: vec![],
