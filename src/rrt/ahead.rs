@@ -92,7 +92,7 @@ struct Base {
     start: Vec<f32>,
     line_goal: Vec<f32>,
     across: Vec<f32>,
-    held: Vec<bool>,
+    held: Option<Arc<[bool]>>,
 }
 
 /// A search's side of its helpers: the `Ahead` it shares, the nodes of the start's tree and the
@@ -510,7 +510,7 @@ impl Helper<'_> {
             &base.start,
             &base.line_goal,
             &base.across,
-            &base.held,
+            base.held.as_deref(),
             tube,
             target,
             &mut self.unit,
@@ -629,6 +629,7 @@ fn query(base: &Base, edges: Vec<f32>) -> EdgeQuery {
         spacing: base.resolution,
         keep: base.keep.clone(),
         region: None,
+        held: base.held.clone(),
     }
 }
 

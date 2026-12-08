@@ -2878,6 +2878,7 @@ impl Search for FirstFree {
             spacing: 1.0,
             keep: None,
             region: None,
+            held: None,
         })
     }
 

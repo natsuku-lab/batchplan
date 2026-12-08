@@ -98,6 +98,8 @@ pub(crate) struct Simplify<'call> {
     /// inside them.
     region: Option<Arc<Region>>,
     projector: Option<Projector<'call>>,
+    /// Per joint, whether every waypoint holds the start's value; `None` when none are held.
+    held: Option<Arc<[bool]>>,
     /// Where smoothing would move the waypoint under check.
     to: Vec<f32>,
     /// A constrained path's walks: their hops (one pass of the lanes at `resolution`), the hops of
@@ -116,6 +118,7 @@ impl<'call> Simplify<'call> {
         path: Vec<f32>,
         o: &ShortcutOptions,
         projector: Option<Projector<'call>>,
+        held: Option<Arc<[bool]>>,
     ) -> Self {
         let ends = vec![path[..n].to_vec(), path[path.len() - n..].to_vec()];
         let keep = (o.clearance > 0.0).then(|| {
@@ -139,6 +142,7 @@ impl<'call> Simplify<'call> {
             keep,
             region: projector.as_ref().map(Projector::bounds),
             projector,
+            held,
             to,
             hop: LANES as f32 * o.resolution,
             steps: vec![],
@@ -170,6 +174,7 @@ impl<'call> Simplify<'call> {
             spacing: self.o.resolution,
             keep: self.keep.clone(),
             region: self.region.clone(),
+            held: self.held.clone(),
         })
     }
 
@@ -313,6 +318,7 @@ impl Search for Simplify<'_> {
                     return Some(EdgeQuery {
                         keep: self.keep.clone(),
                         region: self.region.clone(),
+                        held: self.held.clone(),
                         ..EdgeQuery::states(self.world, moved)
                     });
                 }
@@ -563,7 +569,7 @@ mod tests {
             .zip(world)
             .map(|(path, &world)| {
                 let path = std::mem::take(path);
-                Deferred::new(None, move || Simplify::new(world, n, path, o, None))
+                Deferred::new(None, move || Simplify::new(world, n, path, o, None, None))
             })
             .collect();
         let mut running: Vec<&mut dyn Search> =
@@ -800,6 +806,70 @@ mod tests {
         assert!(
             worst_clearance(&cpu, &worlds, &[(0, &paths[0])], o.resolution / 4.0) > -1e-3,
             "the shortcut path collides"
+        );
+    }
+
+    /// Smoothing a path where a held joint holds a subnormal (`f32::from_bits(1)`) across three
+    /// waypoints must preserve the exact weighted-average arithmetic (rounding to 0.0) so smoothed
+    /// waypoints stay bit-identical to an unheld run.
+    #[test]
+    fn smooth_with_held_subnormal_matches_unheld_bits() {
+        let robot = ur5e();
+        let cpu = Device::cpu(&robot).unwrap();
+        let n = robot.dof();
+        let sub = f32::from_bits(1);
+
+        // Two-segment bent path where joint 0 moves enough for smoothing to accept `to`, while
+        // held joint 5 carries `f32::from_bits(1)` at every waypoint. Place a small obstacle
+        // blocking the direct w0 -> w2 shortcut so Simplify reaches Step::Smooth with w1 intact.
+        let mut w0 = vec![0.0; n];
+        let mut w1 = vec![0.0; n];
+        let mut w2 = vec![0.0; n];
+        w0[1] = -1.2;
+        w1[1] = -0.2;
+        w2[1] = -1.2;
+        w0[0] = -0.8;
+        w1[0] = 0.0;
+        w2[0] = 0.8;
+        w0[5] = sub;
+        w1[5] = sub;
+        w2[5] = sub;
+
+        let mid_straight: Vec<f32> = w0.iter().zip(&w2).map(|(a, b)| 0.5 * (a + b)).collect();
+        let tip = robot.ee_pose(&mid_straight, Hand(0)).position;
+        let worlds = cpu
+            .upload(&[World::new(vec![Obstacle::sphere(tip, 0.03)])])
+            .unwrap();
+        let path = [w0, w1, w2].concat();
+        let o = ShortcutOptions {
+            passes: 1,
+            clearance: 0.0,
+            straighten: false,
+            ..Default::default()
+        };
+
+        let run_one = |held: Option<Arc<[bool]>>| {
+            let mut s = Simplify::new(0, n, path.clone(), &o, None, held);
+            cpu.search(&worlds, &mut [&mut s as &mut dyn Search], None)
+                .unwrap();
+            s.into_paths().0
+        };
+        let mask: Arc<[bool]> = Arc::from((0..n).map(|j| j == 5).collect::<Vec<_>>());
+        let unheld = run_one(None);
+        let held = run_one(Some(mask));
+        assert!(
+            unheld.len() >= 3 * n,
+            "obstacle should keep the interior waypoint so Step::Smooth runs"
+        );
+        assert!(
+            unheld.chunks(n).skip(1).any(|w| w[5].to_bits() == 0),
+            "unheld smooth must round the subnormal average to 0.0"
+        );
+        let held_bits: Vec<u32> = held.iter().map(|v| v.to_bits()).collect();
+        let unheld_bits: Vec<u32> = unheld.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            held_bits, unheld_bits,
+            "held Simplify must match unheld Simplify bit-for-bit on subnormal held joints"
         );
     }
 }

@@ -8,6 +8,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Changed
+
+- Searches with held joints cache stationary link poses and stationary-pair collision checks within
+  each query, producing identical plans faster on one-hand moves and multi-arm order legs.
+
 ## [0.19.0] - 2026-12-08
 
 ### Added
