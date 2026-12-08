@@ -374,9 +374,6 @@ const HIERARCHY_WORLD_MIN_PRIMITIVES: usize = 4;
 /// (`<= 1e-6`), `into_frame` `f32` dot-product rounding (`<= 32 * f32::EPSILON`), and non-Sterbenz
 /// subtraction rounding (`<= 0.5 * f32::EPSILON`) across all finite ranges.
 const RADIUS_PAD_SCALE: f32 = 1.0001;
-/// Half-margin multiplier for baking `apart` symmetrically into both links' padded radii:
-/// `2 * HALF_PAD_SCALE = 1.0002 >= RADIUS_PAD_SCALE`.
-const HALF_PAD_SCALE: f32 = 0.5001;
 /// Additive minimum slack (10 um) for padded link bounds and margin separation so near-zero radii
 /// or margins still absorb sub-micron rounding.
 const RADIUS_PAD_MIN: f32 = 1e-5;
@@ -1500,8 +1497,8 @@ impl Lanes {
 
     #[inline(always)]
     fn init_static_links<S: Simd>(&self, simd: S, s: &mut LaneState) {
+        self.pose_links::<S, false>(simd, &self.static_links, s);
         for &i in &self.static_links {
-            self.pose_link::<S, false>(simd, i, s);
             self.bound_center(simd, i, s);
             self.place(simd, i, s);
             if self.has_clusters {
@@ -1698,6 +1695,24 @@ impl Lanes {
         }
     }
 
+    /// Runs [`Lanes::pose_link`] over `links` out of line, re-entering the caller's SIMD level
+    /// once per `(S, BOUND)` instead of duplicating the five-variant joint FK loop into every
+    /// `pose`, `pose_moving`, `prepare_held` and `init_static_links` call site.
+    #[inline(never)]
+    fn pose_links<S: Simd, const BOUND: bool>(&self, simd: S, links: &[usize], s: &mut LaneState) {
+        if links.is_empty() {
+            return;
+        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for &i in links {
+                    self.pose_link::<S, BOUND>(simd, i, s);
+                }
+            },
+        );
+    }
+
     /// Loads up to eight configurations (`[k, dof]`) into lanes, repeating the last into unused
     /// lanes, and runs forward kinematics on dynamic links (`with_region` also poses non-collision
     /// links such as tool sites); sphere centres follow per link (`place`).
@@ -1739,19 +1754,13 @@ impl Lanes {
         }
         if self.hierarchy.is_some() {
             state.bounded.fill(true);
-            for &i in &self.collision_links {
-                self.pose_link::<S, true>(simd, i, state);
-            }
+            self.pose_links::<S, true>(simd, &self.collision_links, state);
         } else {
             state.bounded.copy_from_slice(&self.static_mask);
-            for &i in &self.collision_links {
-                self.pose_link::<S, false>(simd, i, state);
-            }
+            self.pose_links::<S, false>(simd, &self.collision_links, state);
         }
         if with_region {
-            for &i in &self.region_only_links {
-                self.pose_link::<S, false>(simd, i, state);
-            }
+            self.pose_links::<S, false>(simd, &self.region_only_links, state);
         }
     }
 
@@ -1810,9 +1819,7 @@ impl Lanes {
         }
         if let Some(hier) = &self.hierarchy {
             state.bounded.fill(true);
-            for &i in &cache.stationary_dynamic_links {
-                self.pose_link::<S, true>(simd, i, state);
-            }
+            self.pose_links::<S, true>(simd, &cache.stationary_dynamic_links, state);
             update_hierarchy_bounds_subset(
                 simd,
                 hier,
@@ -1823,9 +1830,7 @@ impl Lanes {
             );
         } else {
             state.bounded.copy_from_slice(&self.static_mask);
-            for &i in &cache.stationary_dynamic_links {
-                self.pose_link::<S, false>(simd, i, state);
-            }
+            self.pose_links::<S, false>(simd, &cache.stationary_dynamic_links, state);
             for &link in &cache.stationary_pair_links {
                 self.bound_center(simd, link, state);
             }
@@ -1886,25 +1891,35 @@ impl Lanes {
             }
         }
         if self.hierarchy.is_some() {
-            for &i in &cache.moving_collision_links {
-                self.pose_link::<S, true>(simd, i, state);
-            }
+            self.pose_links::<S, true>(simd, &cache.moving_collision_links, state);
         } else {
-            for &i in &cache.moving_collision_links {
-                self.pose_link::<S, false>(simd, i, state);
-            }
+            self.pose_links::<S, false>(simd, &cache.moving_collision_links, state);
         }
         if with_region {
-            for &i in &cache.moving_region_links {
-                self.pose_link::<S, false>(simd, i, state);
-            }
+            self.pose_links::<S, false>(simd, &cache.moving_region_links, state);
         }
+    }
+
+    /// Dispatches [`Lanes::clearance`] once at `level` so `CpuBackend::clearances` and unit tests
+    /// share one instantiation per SIMD level.
+    #[inline(never)]
+    pub(crate) fn clearance_at(
+        &self,
+        level: Level,
+        world: &CpuWorld,
+        q: &[f32],
+        out: &mut [[f32; 2]],
+        s: &mut LaneScratch,
+    ) {
+        fearless_simd::dispatch!(level, simd => {
+            self.clearance(simd, world, q, out, s)
+        });
     }
 
     /// World and self clearance of up to eight configurations (`[k, dof]`, `k = out.len()`), as
     /// `cpu::collision` computes them with no margins.
     #[inline(always)]
-    pub(crate) fn clearance<S: Simd>(
+    fn clearance<S: Simd>(
         &self,
         simd: S,
         world: &CpuWorld,
@@ -1978,18 +1993,76 @@ impl Lanes {
         least
     }
 
-    /// Whether all of up to eight configurations (`[k, dof]`) keep `region`'s constraints, if any,
-    /// and `margin[lane]` from the world, and are free of self-collision, as `collision_free`
-    /// judges their clearance with a zero margin; stops at the first collision. The constraints
-    /// come first, a few operations per hand; then links from the tip, where collisions are
-    /// likeliest, each first through its bounding sphere.
+    /// Dispatches [`Lanes::keeps_with_outlined`] once per `APART` variant at `level` so unit tests
+    /// do not re-instantiate `keeps_with` across every test function and SIMD level.
     #[cfg(test)]
-    #[inline(always)]
+    #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the arguments of `keeps_with`, which it dispatches"
+        reason = "test dispatch wrapper for `keeps_with`"
     )]
-    pub(crate) fn keeps<S: Simd>(
+    pub(crate) fn test_keeps(
+        &self,
+        level: Level,
+        world: &CpuWorld,
+        q: &[f32],
+        margin: [f32; LANES],
+        apart: [f32; LANES],
+        region: Option<&Region>,
+        s: &mut LaneScratch,
+    ) -> bool {
+        if apart.iter().any(|&a| a > 0.0) {
+            fearless_simd::dispatch!(level, simd => {
+                self.keeps_with_outlined::<_, true>(simd, world, q, margin, apart, region, s)
+            })
+        } else {
+            fearless_simd::dispatch!(level, simd => {
+                self.keeps_with_outlined::<_, false>(simd, world, q, margin, apart, region, s)
+            })
+        }
+    }
+
+    /// Dispatches [`Lanes::prepare_held`] followed by [`Lanes::keeps_held_with`] once per `APART`
+    /// variant at `level` for unit tests.
+    #[cfg(test)]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test dispatch wrapper for `prepare_held` + `keeps_held_with`"
+    )]
+    fn test_keeps_held(
+        &self,
+        level: Level,
+        world_key: Option<usize>,
+        held: &[bool],
+        world: &CpuWorld,
+        q: &[f32],
+        margin: [f32; LANES],
+        apart: [f32; LANES],
+        region: Option<&Region>,
+        s: &mut LaneScratch,
+    ) -> bool {
+        if apart.iter().any(|&a| a > 0.0) {
+            fearless_simd::dispatch!(level, simd => {
+                self.prepare_held(simd, world_key, held, &q[..self.dof], s);
+                self.keeps_held_with::<_, true>(simd, world, q, margin, apart, region, s)
+            })
+        } else {
+            fearless_simd::dispatch!(level, simd => {
+                self.prepare_held(simd, world_key, held, &q[..self.dof], s);
+                self.keeps_held_with::<_, false>(simd, world, q, margin, apart, region, s)
+            })
+        }
+    }
+
+    /// Out-of-line entry to [`Lanes::keeps_with`] for non-finite `keeps_held_with` fallbacks and
+    /// unit tests so `keeps_held_with` does not inline a second full copy of `keeps_with`.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "out-of-line SIMD entry matching `keeps_with`"
+    )]
+    fn keeps_with_outlined<S: Simd, const APART: bool>(
         &self,
         simd: S,
         world: &CpuWorld,
@@ -1999,15 +2072,49 @@ impl Lanes {
         region: Option<&Region>,
         s: &mut LaneScratch,
     ) -> bool {
-        if apart.iter().any(|&a| a > 0.0) {
-            self.keeps_with::<S, true>(simd, world, q, margin, apart, region, s)
-        } else {
-            self.keeps_with::<S, false>(simd, world, q, margin, apart, region, s)
-        }
+        simd.vectorize(
+            #[inline(always)]
+            || self.keeps_with::<S, APART>(simd, world, q, margin, apart, region, s),
+        )
     }
 
-    /// `keeps`, where with `APART` pairs of links must also keep `apart[lane]` between their
-    /// spheres, self-collision buffers included.
+    /// Out-of-line entry to [`Lanes::world_keep`] for stationary held-cache misses and non-finite
+    /// hierarchical-world fallbacks.
+    #[inline(never)]
+    fn world_keep_outlined<S: Simd>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        links: &[(usize, usize, usize, [f32; 4])],
+        margin: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || self.world_keep(simd, world, links, F::simd_from(simd, margin), s),
+        )
+    }
+
+    /// Out-of-line entry to [`Lanes::pairs_keep`] for stationary held-cache misses and non-finite
+    /// hierarchical-self fallbacks.
+    #[inline(never)]
+    fn pairs_keep_outlined<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        pair_links: &[usize],
+        pairs: &[(usize, usize, f32, f32)],
+        apart: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || self.pairs_keep::<S, APART>(simd, pair_links, pairs, F::simd_from(simd, apart), s),
+        )
+    }
+
+    /// Whether all of up to eight configurations (`[k, dof]`) keep `region`'s constraints, if any,
+    /// and `margin[lane]` from the world, and are free of self-collision; with `APART`, pairs of
+    /// links must also keep `apart[lane]` between their spheres, self-collision buffers included.
     // Without `APART` for the checks that keep links no farther apart than touching, a copy kept
     // for speed: with it in every check, apart zero, a tool path's move of 10 cm took 0.2% to 1.3%
     // longer on one thread of a Ryzen AI Max+ 395 and of an M3 Max, at one codegen unit and at
@@ -2035,49 +2142,50 @@ impl Lanes {
         {
             return false;
         }
-        if let Some(hier) = &self.hierarchy {
-            if world.primitives.len() >= HIERARCHY_WORLD_MIN_PRIMITIVES
-                && !world.primitive_touch.has_guards()
-            {
-                return self.check_hierarchy_world::<S, APART>(
-                    simd,
-                    hier,
-                    world,
-                    &self.world_links,
-                    &hier.all_supers,
-                    None,
-                    &hier.schedule,
-                    margin,
-                    apart,
-                    &mut s.state,
-                );
-            }
-            if !self.world_links.is_empty()
-                && !self.world_keep(
-                    simd,
-                    world,
-                    &self.world_links,
-                    F::simd_from(simd, margin),
-                    &mut s.state,
-                )
-            {
-                return false;
-            }
-            if !hier.schedule.pairs.is_empty() {
-                return self.self_keeps_hierarchy_all::<S, APART>(simd, hier, apart, &mut s.state);
-            }
-            return true;
+        let state = &mut s.state;
+        if let Some(hier) = &self.hierarchy
+            && world.primitives.len() >= HIERARCHY_WORLD_MIN_PRIMITIVES
+            && !world.primitive_touch.has_guards()
+        {
+            return self.check_hierarchy_world::<S, APART>(
+                simd,
+                hier,
+                world,
+                &self.world_links,
+                &hier.all_supers,
+                None,
+                &hier.schedule,
+                margin,
+                apart,
+                state,
+            );
         }
-        self.check_active::<S, APART>(
-            simd,
-            world,
-            &self.world_links,
-            &self.pair_links,
-            &self.pairs,
-            margin,
-            apart,
-            &mut s.state,
-        )
+        if !self.world_links.is_empty()
+            && !self.world_keep(
+                simd,
+                world,
+                &self.world_links,
+                F::simd_from(simd, margin),
+                state,
+            )
+        {
+            return false;
+        }
+        if let Some(hier) = &self.hierarchy {
+            if hier.schedule.pairs.is_empty() {
+                return true;
+            }
+            self.update_all_hierarchy_bounds(simd, hier, state);
+            return self.schedule_keeps::<S, APART>(simd, &hier.schedule, apart, state);
+        }
+        self.pairs.is_empty()
+            || self.pairs_keep::<S, APART>(
+                simd,
+                &self.pair_links,
+                &self.pairs,
+                F::simd_from(simd, apart),
+                state,
+            )
     }
 
     /// `keeps_with` after [`Lanes::prepare_held`]: checks stationary links and stationary-only
@@ -2103,7 +2211,7 @@ impl Lanes {
         let finite =
             margin.iter().all(|m| m.is_finite()) && (!APART || apart.iter().all(|a| a.is_finite()));
         if !finite {
-            return self.keeps_with::<S, APART>(simd, world, q, margin, apart, region, s);
+            return self.keeps_with_outlined::<S, APART>(simd, world, q, margin, apart, region, s);
         }
         let cache = s
             .held
@@ -2124,11 +2232,11 @@ impl Lanes {
                 {
                     state.stationary_world_checks += 1;
                 }
-                let clear = self.world_keep(
+                let clear = self.world_keep_outlined(
                     simd,
                     world,
                     &cache.stationary_world_links,
-                    F::splat(simd, m_max),
+                    [m_max; LANES],
                     state,
                 );
                 if !clear {
@@ -2162,23 +2270,19 @@ impl Lanes {
                 {
                     state.stationary_pair_checks += 1;
                 }
-                let clear = if let Some(hier) = &self.hierarchy {
-                    self.self_keeps_hierarchy_subset::<S, APART>(
+                let clear = if self.hierarchy.is_some() {
+                    self.schedule_keeps::<S, APART>(
                         simd,
-                        hier,
-                        &[],
-                        &[],
-                        &[],
                         &cache.stationary_schedule,
                         [a_max; LANES],
                         state,
                     )
                 } else {
-                    self.pairs_keep::<S, APART>(
+                    self.pairs_keep_outlined::<S, APART>(
                         simd,
                         &[],
                         &cache.stationary_pairs,
-                        F::splat(simd, a_max),
+                        [a_max; LANES],
                         state,
                     )
                 };
@@ -2201,95 +2305,61 @@ impl Lanes {
         {
             return false;
         }
+        if let Some(hier) = &self.hierarchy
+            && world.primitives.len() >= HIERARCHY_WORLD_MIN_PRIMITIVES
+            && !world.primitive_touch.has_guards()
+        {
+            return self.check_hierarchy_world::<S, APART>(
+                simd,
+                hier,
+                world,
+                &cache.moving_world_links,
+                &cache.moving_supers,
+                Some(MovingGroups {
+                    leaves: &cache.moving_leaves,
+                    mids: &cache.moving_mids,
+                    supers: &cache.moving_supers,
+                    link_moves: &cache.link_moves,
+                }),
+                &cache.active_schedule,
+                margin,
+                apart,
+                state,
+            );
+        }
+        if !cache.moving_world_links.is_empty()
+            && !self.world_keep(
+                simd,
+                world,
+                &cache.moving_world_links,
+                F::simd_from(simd, margin),
+                state,
+            )
+        {
+            return false;
+        }
         if let Some(hier) = &self.hierarchy {
-            if world.primitives.len() >= HIERARCHY_WORLD_MIN_PRIMITIVES
-                && !world.primitive_touch.has_guards()
-            {
-                return self.check_hierarchy_world::<S, APART>(
-                    simd,
-                    hier,
-                    world,
-                    &cache.moving_world_links,
-                    &cache.moving_supers,
-                    Some(MovingGroups {
-                        leaves: &cache.moving_leaves,
-                        mids: &cache.moving_mids,
-                        supers: &cache.moving_supers,
-                        link_moves: &cache.link_moves,
-                    }),
-                    &cache.active_schedule,
-                    margin,
-                    apart,
-                    state,
-                );
+            if cache.active_schedule.pairs.is_empty() {
+                return true;
             }
-            if !cache.moving_world_links.is_empty()
-                && !self.world_keep(
-                    simd,
-                    world,
-                    &cache.moving_world_links,
-                    F::simd_from(simd, margin),
-                    state,
-                )
-            {
-                return false;
-            }
-            if !cache.active_schedule.pairs.is_empty() {
-                return self.self_keeps_hierarchy_subset::<S, APART>(
-                    simd,
-                    hier,
-                    &cache.moving_leaves,
-                    &cache.moving_mids,
-                    &cache.moving_supers,
-                    &cache.active_schedule,
-                    apart,
-                    state,
-                );
-            }
-            return true;
+            update_hierarchy_bounds_subset(
+                simd,
+                hier,
+                &cache.moving_leaves,
+                &cache.moving_mids,
+                &cache.moving_supers,
+                state,
+            );
+            return self.schedule_keeps::<S, APART>(simd, &cache.active_schedule, apart, state);
         }
-        self.check_active::<S, APART>(
-            simd,
-            world,
-            &cache.moving_world_links,
-            &cache.moving_pair_links,
-            &cache.active_pairs,
-            margin,
-            apart,
-            state,
-        )
-    }
-
-    /// World and self-collision check sequence shared by whole-robot and held-joint flat calls.
-    #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared inline hot path for whole-robot and held checks"
-    )]
-    fn check_active<S: Simd, const APART: bool>(
-        &self,
-        simd: S,
-        world: &CpuWorld,
-        world_links: &[(usize, usize, usize, [f32; 4])],
-        pair_links: &[usize],
-        pairs: &[(usize, usize, f32, f32)],
-        margin: [f32; LANES],
-        apart: [f32; LANES],
-        s: &mut LaneState,
-    ) -> bool {
-        if !world_links.is_empty() {
-            let margin = F::simd_from(simd, margin);
-            if !self.world_keep(simd, world, world_links, margin, s) {
-                return false;
-            }
-        }
-        if !pairs.is_empty() {
-            let apart = F::simd_from(simd, apart);
-            if !self.pairs_keep::<S, APART>(simd, pair_links, pairs, apart, s) {
-                return false;
-            }
-        }
-        true
+        cache.active_pairs.is_empty()
+            || self.pairs_keep::<S, APART>(
+                simd,
+                &cache.moving_pair_links,
+                &cache.active_pairs,
+                F::simd_from(simd, apart),
+                state,
+            )
     }
 
     /// World collision check for `links` (checked tip-first) at `margin`.
@@ -2726,15 +2796,14 @@ impl Lanes {
         smin.min(near.select(pair_min, gap))
     }
 
-    /// Combined hierarchical world and self-collision check in cluttered worlds
-    /// (`>= HIERARCHY_WORLD_MIN_PRIMITIVES`): updates group AABBs (all groups when `subset` is
-    /// `None`, or only the moving subset for held-joint queries), prunes primitives top-down, then
-    /// checks self-collision groups. Kept out of line so single-chain robots and sparse worlds pay
-    /// zero hierarchy cost.
+    /// Orchestrates hierarchical world and self-collision checks in cluttered worlds
+    /// (`>= HIERARCHY_WORLD_MIN_PRIMITIVES`), delegating each SIMD phase to its own out-of-line
+    /// kernel so world pruning and self schedules are instantiated once per SIMD level rather than
+    /// duplicated across every caller and `APART` variant.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "out-of-line SIMD entry shared by whole-robot and held-joint cluttered checks"
+        reason = "shared cluttered-world coordinator for whole-robot and held-joint checks"
     )]
     fn check_hierarchy_world<S: Simd, const APART: bool>(
         &self,
@@ -2749,61 +2818,39 @@ impl Lanes {
         apart: [f32; LANES],
         s: &mut LaneState,
     ) -> bool {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let moving_only = match subset {
-                    Some(g) => {
-                        update_hierarchy_bounds_subset(simd, hier, g.leaves, g.mids, g.supers, s);
-                        Some(g.link_moves)
-                    }
-                    None => {
-                        self.update_all_hierarchy_bounds::<S, false>(
-                            simd,
-                            hier,
-                            F::splat(simd, 0.0),
-                            s,
-                        );
-                        None
-                    }
-                };
-                if !world_links.is_empty()
-                    && !self.world_keep_hierarchy(
-                        simd,
-                        hier,
-                        world,
-                        world_links,
-                        world_supers,
-                        moving_only,
-                        margin,
-                        s,
-                    )
-                {
-                    return false;
-                }
-                if !schedule.pairs.is_empty() {
-                    let apart_v = F::simd_from(simd, apart);
-                    if APART && !apart.iter().all(|a| a.is_finite()) {
-                        return self.pairs_keep::<S, APART>(simd, &[], &schedule.pairs, apart_v, s);
-                    }
-                    let zero = F::splat(simd, 0.0);
-                    let pad = if APART {
-                        apart_v.max(zero) * RADIUS_PAD_SCALE + RADIUS_PAD_MIN
-                    } else {
-                        zero
-                    };
-                    return self.schedule_keeps::<S, APART, APART>(simd, schedule, apart_v, pad, s);
-                }
-                true
-            },
-        )
+        let moving_only = match subset {
+            Some(g) => {
+                update_hierarchy_bounds_subset(simd, hier, g.leaves, g.mids, g.supers, s);
+                Some(g.link_moves)
+            }
+            None => {
+                self.update_all_hierarchy_bounds(simd, hier, s);
+                None
+            }
+        };
+        if !world_links.is_empty()
+            && !self.world_keep_hierarchy(
+                simd,
+                hier,
+                world,
+                world_links,
+                world_supers,
+                moving_only,
+                margin,
+                s,
+            )
+        {
+            return false;
+        }
+        schedule.pairs.is_empty() || self.schedule_keeps::<S, APART>(simd, schedule, apart, s)
     }
 
-    /// Top-down hierarchical world primitive pruning using already-computed group AABBs.
-    #[inline(always)]
+    /// Top-down hierarchical world primitive pruning using already-computed group AABBs, out of
+    /// line and independent of `APART` so it is instantiated once per SIMD level.
+    #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "inlined inside out-of-line check_hierarchy_world"
+        reason = "out-of-line SIMD world pruning shared by unheld and held cluttered checks"
     )]
     fn world_keep_hierarchy<S: Simd>(
         &self,
@@ -2816,247 +2863,230 @@ impl Lanes {
         margin_arr: [f32; LANES],
         s: &mut LaneState,
     ) -> bool {
-        let margin = F::simd_from(simd, margin_arr);
         if !margin_arr.iter().all(|m| m.is_finite()) {
-            return self.world_keep(simd, world, world_links, margin, s);
+            return self.world_keep_outlined(simd, world, world_links, margin_arr, s);
         }
-        let pad = margin.max(F::splat(simd, 0.0)) * RADIUS_PAD_SCALE + RADIUS_PAD_MIN;
-        let h = s.hierarchy.take().expect("hierarchy scratch");
-        let mut ok = true;
-        'arms: for &sg in world_supers.iter().rev() {
-            if !hier.super_has_world[sg] {
-                continue;
-            }
-            let (m_start, m_end) = hier.supers[sg];
-            let s_box = h.supers[sg].load(simd);
-            for (j, (o, &(obs_min, obs_max))) in
-                world.primitives.iter().zip(&world.aabbs).enumerate()
-            {
-                let o_box = (V3::splat(simd, obs_min), V3::splat(simd, obs_max));
-                if aabb_separated::<S, true>(s_box, o_box, pad) {
-                    continue;
-                }
-                for m in (m_start..m_end).rev() {
-                    if !hier.mid_has_world[m]
-                        || (m_end - m_start > 1
-                            && aabb_separated::<S, true>(h.mids[m].load(simd), o_box, pad))
-                    {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let margin = F::simd_from(simd, margin_arr);
+                let pad = margin.max(F::splat(simd, 0.0)) * RADIUS_PAD_SCALE + RADIUS_PAD_MIN;
+                let h = s.hierarchy.take().expect("hierarchy scratch");
+                let mut ok = true;
+                'arms: for &sg in world_supers.iter().rev() {
+                    if !hier.super_has_world[sg] {
                         continue;
                     }
-                    let (l_start, l_end) = hier.mids[m];
-                    for g in (l_start..l_end).rev() {
-                        let (w_start, w_end) = hier.leaf_world_ranges[g];
-                        if w_start == w_end
-                            || (l_end - l_start > 1
-                                && aabb_separated::<S, true>(h.leaves[g].load(simd), o_box, pad))
-                        {
+                    let (m_start, m_end) = hier.supers[sg];
+                    let s_box = h.supers[sg].load(simd);
+                    for (j, (o, &(obs_min, obs_max))) in
+                        world.primitives.iter().zip(&world.aabbs).enumerate()
+                    {
+                        let o_box = (V3::splat(simd, obs_min), V3::splat(simd, obs_max));
+                        if aabb_separated::<S, true>(s_box, o_box, pad) {
                             continue;
                         }
-                        for &(link, first, end, b) in &hier.leaf_world_links[w_start..w_end] {
-                            if moving_only.is_some_and(|mv| !mv[link])
-                                || world.primitive_touch.contains(j, link)
+                        for m in (m_start..m_end).rev() {
+                            if !hier.mid_has_world[m]
+                                || (m_end - m_start > 1
+                                    && aabb_separated::<S, true>(h.mids[m].load(simd), o_box, pad))
                             {
                                 continue;
                             }
-                            let bc = V3::load(simd, &s.bound[link]);
-                            if !within(o, bc, margin + b[3]).any_true() {
-                                continue;
-                            }
-                            self.place(simd, link, s);
-                            for i in first..end {
-                                if within(o, V3::load(simd, &s.centers[i]), margin + self.radius[i])
-                                    .any_true()
+                            let (l_start, l_end) = hier.mids[m];
+                            for g in (l_start..l_end).rev() {
+                                let (w_start, w_end) = hier.leaf_world_ranges[g];
+                                if w_start == w_end
+                                    || (l_end - l_start > 1
+                                        && aabb_separated::<S, true>(
+                                            h.leaves[g].load(simd),
+                                            o_box,
+                                            pad,
+                                        ))
                                 {
-                                    ok = false;
-                                    break 'arms;
+                                    continue;
+                                }
+                                for &(link, first, end, b) in &hier.leaf_world_links[w_start..w_end]
+                                {
+                                    if moving_only.is_some_and(|mv| !mv[link])
+                                        || world.primitive_touch.contains(j, link)
+                                    {
+                                        continue;
+                                    }
+                                    let bc = V3::load(simd, &s.bound[link]);
+                                    if !within(o, bc, margin + b[3]).any_true() {
+                                        continue;
+                                    }
+                                    self.place(simd, link, s);
+                                    for i in first..end {
+                                        if within(
+                                            o,
+                                            V3::load(simd, &s.centers[i]),
+                                            margin + self.radius[i],
+                                        )
+                                        .any_true()
+                                        {
+                                            ok = false;
+                                            break 'arms;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
-        s.hierarchy = Some(h);
-        ok && (world.grids.is_empty() || self.grids_keep(simd, world, world_links, margin, s))
-    }
-
-    /// Out-of-line hierarchical self-collision pass when all chains move: bakes any inter-link
-    /// `apart` margin once into each link's padded radius while building group AABBs in one fused
-    /// bottom-up pass, then checks inter-branch groups with zero inner-loop padding arithmetic.
-    #[inline(never)]
-    fn self_keeps_hierarchy_all<S: Simd, const APART: bool>(
-        &self,
-        simd: S,
-        hier: &PairHierarchy,
-        apart: [f32; LANES],
-        s: &mut LaneState,
-    ) -> bool {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let apart_v = F::simd_from(simd, apart);
-                if APART && !apart.iter().all(|a| a.is_finite()) {
-                    return self.pairs_keep::<S, APART>(
-                        simd,
-                        &[],
-                        &hier.schedule.pairs,
-                        apart_v,
-                        s,
-                    );
-                }
-                let zero = F::splat(simd, 0.0);
-                let half_pad = if APART {
-                    apart_v.max(zero) * HALF_PAD_SCALE + RADIUS_PAD_MIN
-                } else {
-                    zero
-                };
-                self.update_all_hierarchy_bounds::<S, APART>(simd, hier, half_pad, s);
-                self.schedule_keeps::<S, APART, false>(simd, &hier.schedule, apart_v, zero, s)
-            },
-        )
-    }
-
-    /// Out-of-line hierarchical self-collision pass updating only a subset of groups (used by
-    /// held-joint stationary and moving checks; link bounds were already computed during pose).
-    #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "out-of-line SIMD entry with subset of moving groups and schedule"
-    )]
-    fn self_keeps_hierarchy_subset<S: Simd, const APART: bool>(
-        &self,
-        simd: S,
-        hier: &PairHierarchy,
-        leaves: &[usize],
-        mids: &[usize],
-        supers: &[usize],
-        schedule: &PairSchedule,
-        apart: [f32; LANES],
-        s: &mut LaneState,
-    ) -> bool {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let apart_v = F::simd_from(simd, apart);
-                if APART && !apart.iter().all(|a| a.is_finite()) {
-                    return self.pairs_keep::<S, APART>(simd, &[], &schedule.pairs, apart_v, s);
-                }
-                update_hierarchy_bounds_subset(simd, hier, leaves, mids, supers, s);
-                let zero = F::splat(simd, 0.0);
-                let pad = if APART {
-                    apart_v.max(zero) * RADIUS_PAD_SCALE + RADIUS_PAD_MIN
-                } else {
-                    zero
-                };
-                self.schedule_keeps::<S, APART, APART>(simd, schedule, apart_v, pad, s)
+                s.hierarchy = Some(h);
+                ok && (world.grids.is_empty()
+                    || self.grids_keep(simd, world, world_links, margin, s))
             },
         )
     }
 
     /// Fused bottom-up update of all leaf, mid and super eight-lane AABBs from `s.bound` (already
     /// computed in registers during `pose`), folding child AABBs into parent AABBs in registers
-    /// with outward-rounded endpoints. When `BAKED` is true, adds `half_pad` to every link's
-    /// padded radius so subsequent pair checks need zero padding arithmetic.
-    #[inline(always)]
-    fn update_all_hierarchy_bounds<S: Simd, const BAKED: bool>(
+    /// with outward-rounded endpoints. Shared out of line across world, self and clearance passes.
+    #[inline(never)]
+    fn update_all_hierarchy_bounds<S: Simd>(
         &self,
         simd: S,
         hier: &PairHierarchy,
-        half_pad: F<S>,
         s: &mut LaneState,
     ) {
-        let h_box = s.hierarchy.as_deref_mut().expect("hierarchy scratch");
-        for (sg, &(m_start, m_end)) in hier.supers.iter().enumerate() {
-            let mut s_lo = V3::splat(simd, Vec3::ZERO);
-            let mut s_hi = V3::splat(simd, Vec3::ZERO);
-            for m in m_start..m_end {
-                let (l_start, l_end) = hier.mids[m];
-                let mut m_lo = V3::splat(simd, Vec3::ZERO);
-                let mut m_hi = V3::splat(simd, Vec3::ZERO);
-                for g in l_start..l_end {
-                    let (start, end) = hier.leaves[g];
-                    let l0 = hier.leaf_links[start];
-                    let r0 = if BAKED {
-                        F::splat(simd, hier.r_pad[l0]) + half_pad
-                    } else {
-                        F::splat(simd, hier.r_pad[l0])
-                    };
-                    let (mut lo, mut hi) = outward_bounds(simd, V3::load(simd, &s.bound[l0]), r0);
-                    for &l in &hier.leaf_links[start + 1..end] {
-                        let r = if BAKED {
-                            F::splat(simd, hier.r_pad[l]) + half_pad
-                        } else {
-                            F::splat(simd, hier.r_pad[l])
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let h_box = s.hierarchy.as_deref_mut().expect("hierarchy scratch");
+                for (sg, &(m_start, m_end)) in hier.supers.iter().enumerate() {
+                    let mut s_lo = V3::splat(simd, Vec3::ZERO);
+                    let mut s_hi = V3::splat(simd, Vec3::ZERO);
+                    for m in m_start..m_end {
+                        let (l_start, l_end) = hier.mids[m];
+                        let mut m_lo = V3::splat(simd, Vec3::ZERO);
+                        let mut m_hi = V3::splat(simd, Vec3::ZERO);
+                        for g in l_start..l_end {
+                            let (start, end) = hier.leaves[g];
+                            let l0 = hier.leaf_links[start];
+                            let (mut lo, mut hi) = outward_bounds(
+                                simd,
+                                V3::load(simd, &s.bound[l0]),
+                                F::splat(simd, hier.r_pad[l0]),
+                            );
+                            for &l in &hier.leaf_links[start + 1..end] {
+                                let (l_lo, l_hi) = outward_bounds(
+                                    simd,
+                                    V3::load(simd, &s.bound[l]),
+                                    F::splat(simd, hier.r_pad[l]),
+                                );
+                                lo = lo.min(l_lo);
+                                hi = hi.max(l_hi);
+                            }
+                            h_box.leaves[g] = LaneAabb {
+                                min: lo.store(),
+                                max: hi.store(),
+                            };
+                            if g == l_start {
+                                m_lo = lo;
+                                m_hi = hi;
+                            } else {
+                                m_lo = m_lo.min(lo);
+                                m_hi = m_hi.max(hi);
+                            }
+                        }
+                        h_box.mids[m] = LaneAabb {
+                            min: m_lo.store(),
+                            max: m_hi.store(),
                         };
-                        let (l_lo, l_hi) = outward_bounds(simd, V3::load(simd, &s.bound[l]), r);
-                        lo = lo.min(l_lo);
-                        hi = hi.max(l_hi);
+                        if m == m_start {
+                            s_lo = m_lo;
+                            s_hi = m_hi;
+                        } else {
+                            s_lo = s_lo.min(m_lo);
+                            s_hi = s_hi.max(m_hi);
+                        }
                     }
-                    h_box.leaves[g] = LaneAabb {
-                        min: lo.store(),
-                        max: hi.store(),
+                    h_box.supers[sg] = LaneAabb {
+                        min: s_lo.store(),
+                        max: s_hi.store(),
                     };
-                    if g == l_start {
-                        m_lo = lo;
-                        m_hi = hi;
-                    } else {
-                        m_lo = m_lo.min(lo);
-                        m_hi = m_hi.max(hi);
-                    }
                 }
-                h_box.mids[m] = LaneAabb {
-                    min: m_lo.store(),
-                    max: m_hi.store(),
-                };
-                if m == m_start {
-                    s_lo = m_lo;
-                    s_hi = m_hi;
-                } else {
-                    s_lo = s_lo.min(m_lo);
-                    s_hi = s_hi.max(m_hi);
-                }
-            }
-            h_box.supers[sg] = LaneAabb {
-                min: s_lo.store(),
-                max: s_hi.store(),
-            };
-        }
+            },
+        );
     }
 
-    /// Evaluates `schedule` for boolean self-collision, iterating inter-branch and tip groups
-    /// first (`.rev()`). `PAD` is true only when `apart` was not already baked into the AABBs.
+    /// Evaluates `schedule` for boolean self-collision, dispatching once to the unclustered or
+    /// clustered out-of-line kernel (or flat fallback on non-finite `apart`).
     #[inline(always)]
-    fn schedule_keeps<S: Simd, const APART: bool, const PAD: bool>(
+    fn schedule_keeps<S: Simd, const APART: bool>(
         &self,
         simd: S,
         schedule: &PairSchedule,
-        apart: F<S>,
-        pad: F<S>,
+        apart: [f32; LANES],
         s: &mut LaneState,
     ) -> bool {
+        if APART && !apart.iter().all(|a| a.is_finite()) {
+            return self.pairs_keep_outlined::<S, APART>(simd, &[], &schedule.pairs, apart, s);
+        }
         if self.has_clusters {
-            self.schedule_keeps_with::<S, APART, PAD, true>(simd, schedule, apart, pad, s)
+            self.schedule_keeps_clustered::<S, APART>(simd, schedule, apart, s)
         } else {
-            self.schedule_keeps_with::<S, APART, PAD, false>(simd, schedule, apart, pad, s)
+            self.schedule_keeps_unclustered::<S, APART>(simd, schedule, apart, s)
         }
     }
 
-    /// Shared three-level schedule traversal for boolean self-collision, selecting the clustered
-    /// or unclustered leaf check at compile time via `CLUSTERED`.
-    #[inline(always)]
-    fn schedule_keeps_with<S: Simd, const APART: bool, const PAD: bool, const CLUSTERED: bool>(
+    /// Out-of-line hierarchical self-collision traversal for unclustered robots, shared across
+    /// unheld, held, stationary and cluttered-world callers.
+    #[inline(never)]
+    fn schedule_keeps_unclustered<S: Simd, const APART: bool>(
         &self,
         simd: S,
         schedule: &PairSchedule,
-        apart: F<S>,
-        pad: F<S>,
+        apart: [f32; LANES],
         s: &mut LaneState,
     ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || self.schedule_keeps_with::<S, APART, false>(simd, schedule, apart, s),
+        )
+    }
+
+    /// Out-of-line hierarchical self-collision traversal for clustered robots, kept out of line so
+    /// unclustered callers never instantiate `link_pair_keeps_clustered`.
+    #[inline(never)]
+    fn schedule_keeps_clustered<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        schedule: &PairSchedule,
+        apart: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || self.schedule_keeps_with::<S, APART, true>(simd, schedule, apart, s),
+        )
+    }
+
+    /// Shared three-level schedule traversal for boolean self-collision, iterating inter-branch
+    /// and tip groups first (`.rev()`).
+    #[inline(always)]
+    fn schedule_keeps_with<S: Simd, const APART: bool, const CLUSTERED: bool>(
+        &self,
+        simd: S,
+        schedule: &PairSchedule,
+        apart_arr: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        let apart = F::simd_from(simd, apart_arr);
+        let zero = F::splat(simd, 0.0);
+        let pad = if APART {
+            apart.max(zero) * RADIUS_PAD_SCALE + RADIUS_PAD_MIN
+        } else {
+            zero
+        };
         let h = s.hierarchy.take().expect("hierarchy scratch");
         let mut ok = true;
         'outer: for sp in schedule.super_pairs.iter().rev() {
             if sp.check_bound
-                && aabb_separated::<S, PAD>(
+                && aabb_separated::<S, APART>(
                     h.supers[sp.sa].load(simd),
                     h.supers[sp.sb].load(simd),
                     pad,
@@ -3069,7 +3099,7 @@ impl Lanes {
                 .rev()
             {
                 if mp.check_bound
-                    && aabb_separated::<S, PAD>(
+                    && aabb_separated::<S, APART>(
                         h.mids[mp.ma].load(simd),
                         h.mids[mp.mb].load(simd),
                         pad,
@@ -3082,7 +3112,7 @@ impl Lanes {
                     .rev()
                 {
                     if lp.check_bound
-                        && aabb_separated::<S, PAD>(
+                        && aabb_separated::<S, APART>(
                             h.leaves[lp.ga].load(simd),
                             h.leaves[lp.gb].load(simd),
                             pad,
@@ -3118,16 +3148,28 @@ impl Lanes {
         hier: &PairHierarchy,
         s: &mut LaneState,
     ) -> F<S> {
+        self.update_all_hierarchy_bounds(simd, hier, s);
+        if self.has_clusters {
+            return self.self_clearance_hierarchy_clustered(simd, hier, s);
+        }
         simd.vectorize(
             #[inline(always)]
-            || {
-                self.update_all_hierarchy_bounds::<S, false>(simd, hier, F::splat(simd, 0.0), s);
-                if self.has_clusters {
-                    self.self_clearance_hierarchy_with::<S, true>(simd, hier, s)
-                } else {
-                    self.self_clearance_hierarchy_with::<S, false>(simd, hier, s)
-                }
-            },
+            || self.self_clearance_hierarchy_with::<S, false>(simd, hier, s),
+        )
+    }
+
+    /// Clustered twin of [`Lanes::self_clearance_hierarchy`], kept out of line so unclustered
+    /// clearance stays compact.
+    #[inline(never)]
+    fn self_clearance_hierarchy_clustered<S: Simd>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        s: &mut LaneState,
+    ) -> F<S> {
+        simd.vectorize(
+            #[inline(always)]
+            || self.self_clearance_hierarchy_with::<S, true>(simd, hier, s),
         )
     }
 
@@ -3193,6 +3235,7 @@ impl Lanes {
     /// clusters (`> CLUSTER_MIN` spheres), chosen once on `self.has_clusters`: a robot without
     /// clusters places no cluster bounds and runs its own loop, a twin kept for speed, as
     /// `cpu::self_collision_clustered` says.
+    #[inline(never)]
     fn self_clearance_clustered<S: Simd>(&self, simd: S, s: &mut LaneState) -> F<S> {
         simd.vectorize(
             #[inline(always)]
@@ -3216,6 +3259,7 @@ impl Lanes {
     /// branches or registers.
     // That loop is a twin kept for speed, as `self_clearance_clustered`'s is, but unmeasured here:
     // `cpu::self_collision_clustered`'s figure is of IK, which runs no keep check.
+    #[inline(never)]
     fn self_keeps_clustered<S: Simd, const APART: bool>(
         &self,
         simd: S,
@@ -3548,8 +3592,10 @@ fn outward_bounds<S: Simd>(simd: S, c: V3<S>, r: F<S>) -> (V3<S>, V3<S>) {
 }
 
 /// Recomputes conservative outward-rounded world AABBs for the requested subset of kinematic leaf,
-/// mid and branch (super) groups from their links' already-placed world bounding spheres.
-#[inline(always)]
+/// mid and branch (super) groups from their links' already-placed world bounding spheres. Out of
+/// line so held setup, sparse self checks and cluttered world checks share one instantiation per
+/// SIMD level.
+#[inline(never)]
 fn update_hierarchy_bounds_subset<S: Simd>(
     simd: S,
     hier: &PairHierarchy,
@@ -3558,28 +3604,36 @@ fn update_hierarchy_bounds_subset<S: Simd>(
     supers: &[usize],
     s: &mut LaneState,
 ) {
-    let h = s.hierarchy.as_deref_mut().expect("hierarchy scratch");
-    for &g in leaves {
-        let (start, end) = hier.leaves[g];
-        let l0 = hier.leaf_links[start];
-        let (mut lo, mut hi) = outward_bounds(
-            simd,
-            V3::load(simd, &s.bound[l0]),
-            F::splat(simd, hier.r_pad[l0]),
-        );
-        for &l in &hier.leaf_links[start + 1..end] {
-            let (l_lo, l_hi) = outward_bounds(
-                simd,
-                V3::load(simd, &s.bound[l]),
-                F::splat(simd, hier.r_pad[l]),
-            );
-            lo = lo.min(l_lo);
-            hi = hi.max(l_hi);
-        }
-        h.leaves[g] = LaneAabb::from_v3(lo, hi);
+    if leaves.is_empty() && mids.is_empty() && supers.is_empty() {
+        return;
     }
-    union_aabbs(simd, &h.leaves, &hier.mids, mids, &mut h.mids);
-    union_aabbs(simd, &h.mids, &hier.supers, supers, &mut h.supers);
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let h = s.hierarchy.as_deref_mut().expect("hierarchy scratch");
+            for &g in leaves {
+                let (start, end) = hier.leaves[g];
+                let l0 = hier.leaf_links[start];
+                let (mut lo, mut hi) = outward_bounds(
+                    simd,
+                    V3::load(simd, &s.bound[l0]),
+                    F::splat(simd, hier.r_pad[l0]),
+                );
+                for &l in &hier.leaf_links[start + 1..end] {
+                    let (l_lo, l_hi) = outward_bounds(
+                        simd,
+                        V3::load(simd, &s.bound[l]),
+                        F::splat(simd, hier.r_pad[l]),
+                    );
+                    lo = lo.min(l_lo);
+                    hi = hi.max(l_hi);
+                }
+                h.leaves[g] = LaneAabb::from_v3(lo, hi);
+            }
+            union_aabbs(simd, &h.leaves, &hier.mids, mids, &mut h.mids);
+            union_aabbs(simd, &h.mids, &hier.supers, supers, &mut h.supers);
+        },
+    );
 }
 
 #[inline(always)]
@@ -4054,9 +4108,7 @@ mod tests {
         let lanes_baseline: Vec<[f32; 2]> = (0..items)
             .map(|i| {
                 let (world, q) = (&prepared[item_world[i].0], &q[i * n..(i + 1) * n]);
-                fearless_simd::dispatch!(baseline.level, simd => {
-                    baseline.clearance(simd, world, q, &mut out, &mut scratch)
-                });
+                baseline.clearance_at(baseline.level, world, q, &mut out, &mut scratch);
                 out[0]
             })
             .collect();
@@ -4128,13 +4180,12 @@ mod tests {
                     continue;
                 }
                 let (world, q) = (&prepared[item_world[i].0], &q[i * n..(i + 1) * n]);
-                let (keeps, apart_kept) = fearless_simd::dispatch!(level, simd => {
-                    let margin = [margin; LANES];
-                    let (none, both) = ([0.0; LANES], [apart; LANES]);
-                    let none = lanes.keeps(simd, world, q, margin, none, None, &mut scratch);
-                    let both = lanes.keeps(simd, world, q, margin, both, None, &mut scratch);
-                    (none, both)
-                });
+                let margin_lanes = [margin; LANES];
+                let (none, both) = ([0.0; LANES], [apart; LANES]);
+                let keeps =
+                    lanes.test_keeps(level, world, q, margin_lanes, none, None, &mut scratch);
+                let apart_kept =
+                    lanes.test_keeps(level, world, q, margin_lanes, both, None, &mut scratch);
                 assert_eq!(
                     (keeps, apart_kept),
                     (w > margin && sc > 0.0, w > margin && sc > apart),
@@ -4257,14 +4308,11 @@ mod tests {
                 };
                 let region = Region::new(&robot, &[c]);
                 // Self-collision fails both.
-                let (free, keeps) = fearless_simd::dispatch!(level, simd => {
-                    let world = &prepared[0];
-                    let none = [0.0; LANES];
-                    let free = lanes.keeps(simd, world, &q, none, none, None, &mut scratch);
-                    let region = Some(&region);
-                    let keeps = lanes.keeps(simd, world, &q, none, none, region, &mut scratch);
-                    (free, keeps)
-                });
+                let world = &prepared[0];
+                let none = [0.0; LANES];
+                let free = lanes.test_keeps(level, world, &q, none, none, None, &mut scratch);
+                let keeps =
+                    lanes.test_keeps(level, world, &q, none, none, Some(&region), &mut scratch);
                 if !free {
                     continue;
                 }
@@ -4525,9 +4573,15 @@ mod tests {
                 continue;
             }
             let qi = &q[i * n..(i + 1) * n];
-            let ok = fearless_simd::dispatch!(lane_checker.level, simd => {
-                lane_checker.keeps(simd, &prepared[0], qi, [0.0; LANES], [0.0; LANES], None, &mut scratch)
-            });
+            let ok = lane_checker.test_keeps(
+                lane_checker.level,
+                &prepared[0],
+                qi,
+                [0.0; LANES],
+                [0.0; LANES],
+                None,
+                &mut scratch,
+            );
             assert_eq!(ok, w >= 0.0 && sc >= 0.0, "item {i}: w={w}, sc={sc}");
             if ok {
                 kept += 1;
@@ -4536,9 +4590,15 @@ mod tests {
             }
             // With margin = 0.015: a state that keeps 0.015 on the unguarded world and >= 0 on the
             // guarded world must pass, and any state with w < 0 or sc < 0 must fail.
-            let ok_m = fearless_simd::dispatch!(lane_checker.level, simd => {
-                lane_checker.keeps(simd, &prepared[0], qi, [0.015; LANES], [0.0; LANES], None, &mut scratch)
-            });
+            let ok_m = lane_checker.test_keeps(
+                lane_checker.level,
+                &prepared[0],
+                qi,
+                [0.015; LANES],
+                [0.0; LANES],
+                None,
+                &mut scratch,
+            );
             if w < -1e-4 || sc < -1e-4 {
                 assert!(!ok_m, "item {i}: margin check accepted colliding state");
             } else if w > 0.016 && raw_exact.world_clearance[i] > 0.016 && sc > 1e-4 {
@@ -4674,9 +4734,15 @@ mod tests {
         let q = eight.default_q();
         let mut scratch = lanes.scratch();
         scratch.reset_counts();
-        let ok = fearless_simd::dispatch!(lanes.level(), simd => {
-            lanes.keeps(simd, &empty[0], q, [0.0; LANES], [0.0; LANES], None, &mut scratch)
-        });
+        let ok = lanes.test_keeps(
+            lanes.level(),
+            &empty[0],
+            q,
+            [0.0; LANES],
+            [0.0; LANES],
+            None,
+            &mut scratch,
+        );
         assert!(ok, "8-arm default_q must be clear");
         let total = eight.self_link_pairs.len();
         let checked_keeps = scratch.link_pair_checks();
@@ -4687,9 +4753,7 @@ mod tests {
 
         scratch.reset_counts();
         let mut out = [[0.0; 2]; 1];
-        fearless_simd::dispatch!(lanes.level(), simd => {
-            lanes.clearance(simd, &empty[0], q, &mut out, &mut scratch)
-        });
+        lanes.clearance_at(lanes.level(), &empty[0], q, &mut out, &mut scratch);
         let checked_clear = scratch.link_pair_checks();
         assert!(
             checked_clear < total / 2,
@@ -4794,10 +4858,20 @@ mod tests {
                 let flat_q: Vec<f32> = chunk.iter().flatten().copied().collect();
                 let mut out_h = vec![[0.0; 2]; chunk.len()];
                 let mut out_f = vec![[0.0; 2]; chunk.len()];
-                fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                    lanes_hier.clearance(simd, &worlds[0], &flat_q, &mut out_h, &mut s_hier);
-                    lanes_flat.clearance(simd, &worlds[0], &flat_q, &mut out_f, &mut s_flat);
-                });
+                lanes_hier.clearance_at(
+                    lanes_hier.level(),
+                    &worlds[0],
+                    &flat_q,
+                    &mut out_h,
+                    &mut s_hier,
+                );
+                lanes_flat.clearance_at(
+                    lanes_flat.level(),
+                    &worlds[0],
+                    &flat_q,
+                    &mut out_f,
+                    &mut s_flat,
+                );
                 assert_eq!(
                     out_h,
                     out_f,
@@ -4808,12 +4882,24 @@ mod tests {
                     for (margin_val, apart_val) in [(0.0f32, 0.0f32), (0.02, 0.015)] {
                         let margin = [margin_val; LANES];
                         let apart = [apart_val; LANES];
-                        let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                            lanes_hier.keeps(simd, world, &flat_q, margin, apart, None, &mut s_hier)
-                        });
-                        let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
-                            lanes_flat.keeps(simd, world, &flat_q, margin, apart, None, &mut s_flat)
-                        });
+                        let kh = lanes_hier.test_keeps(
+                            lanes_hier.level(),
+                            world,
+                            &flat_q,
+                            margin,
+                            apart,
+                            None,
+                            &mut s_hier,
+                        );
+                        let kf = lanes_flat.test_keeps(
+                            lanes_flat.level(),
+                            world,
+                            &flat_q,
+                            margin,
+                            apart,
+                            None,
+                            &mut s_flat,
+                        );
                         assert_eq!(
                             kh,
                             kf,
@@ -4860,17 +4946,26 @@ mod tests {
                 } else {
                     [0.01; LANES]
                 };
-                let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                    lanes_hier.prepare_held(simd, Some(step % worlds.len()), &held, &batch[..n], &mut s_hier);
-                    if step % 2 == 0 {
-                        lanes_hier.keeps_held_with::<_, false>(simd, world, &batch, margin, apart, None, &mut s_hier)
-                    } else {
-                        lanes_hier.keeps_held_with::<_, true>(simd, world, &batch, margin, apart, None, &mut s_hier)
-                    }
-                });
-                let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
-                    lanes_flat.keeps(simd, world, &batch, margin, apart, None, &mut s_flat)
-                });
+                let kh = lanes_hier.test_keeps_held(
+                    lanes_hier.level(),
+                    Some(step % worlds.len()),
+                    &held,
+                    world,
+                    &batch,
+                    margin,
+                    apart,
+                    None,
+                    &mut s_hier,
+                );
+                let kf = lanes_flat.test_keeps(
+                    lanes_flat.level(),
+                    world,
+                    &batch,
+                    margin,
+                    apart,
+                    None,
+                    &mut s_flat,
+                );
                 assert_eq!(
                     kh,
                     kf,
@@ -5009,24 +5104,35 @@ mod tests {
                 }
             }
             let apart = [0.0; LANES];
-            let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
-                lanes_flat.keeps(simd, &prepared[0], &batch, margin, apart, None, &mut s_flat)
-            });
-            let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_hier.keeps(simd, &prepared[0], &batch, margin, apart, None, &mut s_hier)
-            });
-            let kh_held = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_hier.prepare_held(simd, Some(0), &held, &batch[..robot.dof()], &mut s_hier);
-                lanes_hier.keeps_held_with::<_, false>(
-                    simd,
-                    &prepared[0],
-                    &batch,
-                    margin,
-                    apart,
-                    None,
-                    &mut s_hier,
-                )
-            });
+            let kf = lanes_flat.test_keeps(
+                lanes_flat.level(),
+                &prepared[0],
+                &batch,
+                margin,
+                apart,
+                None,
+                &mut s_flat,
+            );
+            let kh = lanes_hier.test_keeps(
+                lanes_hier.level(),
+                &prepared[0],
+                &batch,
+                margin,
+                apart,
+                None,
+                &mut s_hier,
+            );
+            let kh_held = lanes_hier.test_keeps_held(
+                lanes_hier.level(),
+                Some(0),
+                &held,
+                &prepared[0],
+                &batch,
+                margin,
+                apart,
+                None,
+                &mut s_hier,
+            );
             assert!(
                 !kf,
                 "lane {hit_lane}: flat narrow phase must reject point inside cylinder"
@@ -5093,24 +5199,35 @@ mod tests {
                 }
             }
             let apart = [0.0; LANES];
-            let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
-                lanes_flat.keeps(simd, &prepared[0], &batch, margin, apart, None, &mut s_flat)
-            });
-            let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_hier.keeps(simd, &prepared[0], &batch, margin, apart, None, &mut s_hier)
-            });
-            let kh_held = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_hier.prepare_held(simd, Some(0), &held, &batch[..robot.dof()], &mut s_hier);
-                lanes_hier.keeps_held_with::<_, false>(
-                    simd,
-                    &prepared[0],
-                    &batch,
-                    margin,
-                    apart,
-                    None,
-                    &mut s_hier,
-                )
-            });
+            let kf = lanes_flat.test_keeps(
+                lanes_flat.level(),
+                &prepared[0],
+                &batch,
+                margin,
+                apart,
+                None,
+                &mut s_flat,
+            );
+            let kh = lanes_hier.test_keeps(
+                lanes_hier.level(),
+                &prepared[0],
+                &batch,
+                margin,
+                apart,
+                None,
+                &mut s_hier,
+            );
+            let kh_held = lanes_hier.test_keeps_held(
+                lanes_hier.level(),
+                Some(0),
+                &held,
+                &prepared[0],
+                &batch,
+                margin,
+                apart,
+                None,
+                &mut s_hier,
+            );
             assert!(
                 !kf,
                 "lane {hit_lane}: flat narrow phase must reject point inside thin cuboid"
@@ -5192,24 +5309,35 @@ mod tests {
                     *slot = 0.01 * (l as f32 + 1.0);
                 }
             }
-            let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
-                lanes_flat.keeps(simd, &prepared[1], &batch_w, margin, [0.0; LANES], None, &mut s_flat)
-            });
-            let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_hier.keeps(simd, &prepared[1], &batch_w, margin, [0.0; LANES], None, &mut s_hier)
-            });
-            let kh_held = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_hier.prepare_held(simd, Some(1), &held, &batch_w[..robot.dof()], &mut s_hier);
-                lanes_hier.keeps_held_with::<_, false>(
-                    simd,
-                    &prepared[1],
-                    &batch_w,
-                    margin,
-                    [0.0; LANES],
-                    None,
-                    &mut s_hier,
-                )
-            });
+            let kf = lanes_flat.test_keeps(
+                lanes_flat.level(),
+                &prepared[1],
+                &batch_w,
+                margin,
+                [0.0; LANES],
+                None,
+                &mut s_flat,
+            );
+            let kh = lanes_hier.test_keeps(
+                lanes_hier.level(),
+                &prepared[1],
+                &batch_w,
+                margin,
+                [0.0; LANES],
+                None,
+                &mut s_hier,
+            );
+            let kh_held = lanes_hier.test_keeps_held(
+                lanes_hier.level(),
+                Some(1),
+                &held,
+                &prepared[1],
+                &batch_w,
+                margin,
+                [0.0; LANES],
+                None,
+                &mut s_hier,
+            );
             assert!(
                 !kf,
                 "lane {hit_lane}: flat must reject large-X world margin breach"
@@ -5243,25 +5371,36 @@ mod tests {
                     *slot = 0.01 * (l as f32 + 1.0);
                 }
             }
-            for (label, w_idx) in [("baked", 0usize), ("unbaked", 2usize)] {
-                let kf_s = fearless_simd::dispatch!(lanes_flat.level(), simd => {
-                    lanes_flat.keeps(simd, &prepared[w_idx], &batch_s, [0.0; LANES], apart, None, &mut s_flat)
-                });
-                let kh_s = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                    lanes_hier.keeps(simd, &prepared[w_idx], &batch_s, [0.0; LANES], apart, None, &mut s_hier)
-                });
-                let kh_sh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                    lanes_hier.prepare_held(simd, Some(w_idx), &held, &batch_s[..robot.dof()], &mut s_hier);
-                    lanes_hier.keeps_held_with::<_, true>(
-                        simd,
-                        &prepared[w_idx],
-                        &batch_s,
-                        [0.0; LANES],
-                        apart,
-                        None,
-                        &mut s_hier,
-                    )
-                });
+            for (label, w_idx) in [("self-only", 0usize), ("cluttered", 2usize)] {
+                let kf_s = lanes_flat.test_keeps(
+                    lanes_flat.level(),
+                    &prepared[w_idx],
+                    &batch_s,
+                    [0.0; LANES],
+                    apart,
+                    None,
+                    &mut s_flat,
+                );
+                let kh_s = lanes_hier.test_keeps(
+                    lanes_hier.level(),
+                    &prepared[w_idx],
+                    &batch_s,
+                    [0.0; LANES],
+                    apart,
+                    None,
+                    &mut s_hier,
+                );
+                let kh_sh = lanes_hier.test_keeps_held(
+                    lanes_hier.level(),
+                    Some(w_idx),
+                    &held,
+                    &prepared[w_idx],
+                    &batch_s,
+                    [0.0; LANES],
+                    apart,
+                    None,
+                    &mut s_hier,
+                );
                 assert!(
                     !kf_s,
                     "lane {hit_lane} ({label}): flat must reject large-X self apart breach"
@@ -5279,10 +5418,20 @@ mod tests {
             // 3) Clearance (`aabb_beyond`) at large X must match flat bit-for-bit.
             let mut out_f = vec![[0.0; 2]; LANES];
             let mut out_h = vec![[0.0; 2]; LANES];
-            fearless_simd::dispatch!(lanes_hier.level(), simd => {
-                lanes_flat.clearance(simd, &prepared[0], &batch_s, &mut out_f, &mut s_flat);
-                lanes_hier.clearance(simd, &prepared[0], &batch_s, &mut out_h, &mut s_hier);
-            });
+            lanes_flat.clearance_at(
+                lanes_flat.level(),
+                &prepared[0],
+                &batch_s,
+                &mut out_f,
+                &mut s_flat,
+            );
+            lanes_hier.clearance_at(
+                lanes_hier.level(),
+                &prepared[0],
+                &batch_s,
+                &mut out_h,
+                &mut s_hier,
+            );
             assert_eq!(
                 out_h, out_f,
                 "lane {hit_lane}: hierarchy clearance diverged from flat at large X"
@@ -5342,10 +5491,8 @@ mod tests {
         let mut sg = lanes_general.scratch();
         for (wi, w) in prepared.iter().enumerate() {
             let (mut out_f, mut out_g) = (vec![[0.0; 2]; LANES], vec![[0.0; 2]; LANES]);
-            fearless_simd::dispatch!(lanes_fast.level(), simd => {
-                lanes_fast.clearance(simd, w, &batch, &mut out_f, &mut sf);
-                lanes_general.clearance(simd, w, &batch, &mut out_g, &mut sg);
-            });
+            lanes_fast.clearance_at(lanes_fast.level(), w, &batch, &mut out_f, &mut sf);
+            lanes_general.clearance_at(lanes_general.level(), w, &batch, &mut out_g, &mut sg);
             for (l, (a, b)) in out_f.iter().zip(&out_g).enumerate() {
                 assert_eq!(
                     [a[0].to_bits(), a[1].to_bits()],
@@ -5354,10 +5501,24 @@ mod tests {
                 );
             }
             for margin in [[0.0; LANES], [0.02; LANES]] {
-                let (kf, kg) = fearless_simd::dispatch!(lanes_fast.level(), simd => (
-                    lanes_fast.keeps(simd, w, &batch, margin, [0.01; LANES], None, &mut sf),
-                    lanes_general.keeps(simd, w, &batch, margin, [0.01; LANES], None, &mut sg),
-                ));
+                let kf = lanes_fast.test_keeps(
+                    lanes_fast.level(),
+                    w,
+                    &batch,
+                    margin,
+                    [0.01; LANES],
+                    None,
+                    &mut sf,
+                );
+                let kg = lanes_general.test_keeps(
+                    lanes_general.level(),
+                    w,
+                    &batch,
+                    margin,
+                    [0.01; LANES],
+                    None,
+                    &mut sg,
+                );
                 assert_eq!(kf, kg, "world {wi}: FK shortcut keeps differed");
             }
         }
