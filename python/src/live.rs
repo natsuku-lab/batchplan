@@ -111,14 +111,15 @@ mirror_enum! {
     /// What a `Follower` did at a tick.
     #[pyclass(module = "batchplan", frozen)]
     pub(crate) enum FollowStatus {
-        /// The remaining motion is clear. Before takeover this can mean the pending replan is
-        /// still clear, or that it was dropped and the original trajectory is clear.
+        /// The remaining motion is clear. Any pending replan is still scheduled.
         Following(),
         /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the
         /// caller's clock), from the state the old one reaches then. Until then the follower keeps
         /// commanding the old one, and `Follower.trajectory` is still it. A later `Replanned`
         /// replaces this one.
         Replanned { at: f64, trajectory: Out<batchplan::Trajectory> },
+        /// The pending replan collides. Cancel its takeover and continue the original trajectory.
+        ReplanDiscarded(),
         /// No way around in time, or none sought (`Keeps.Path`): stopping on its path, the stop
         /// clear. `contacts` is what the rest of the motion collided with where it was first found
         /// to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in the
@@ -216,6 +217,8 @@ impl Follower {
     /// robot will be in at `now + budget + lead`, or a controlled stop when none is found in time,
     /// the collision comes sooner or it does not replan. A tick that replans takes as long as the
     /// plan does, up to `budget`.
+    /// If a pending replan collides and the original path is clear, this tick reports
+    /// `FollowStatus.ReplanDiscarded` and continues on the original path.
     /// `device` is one for the robot the follower was made with, not holding what it holds.
     /// `now` is on the clock the follower was made with: seconds from a recent origin.
     #[pyo3(signature = (device, worlds, now, measured = None))]

@@ -792,9 +792,7 @@ class FollowStatus:
     def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Following(FollowStatus):
-        """The remaining motion is clear. Before takeover this can mean the pending replan is
-        still clear, or that it was dropped and the original trajectory is clear.
-        """
+        """The remaining motion is clear. Any pending replan is still scheduled."""
 
         __match_args__ = ()
         def __new__(cls) -> Self: ...
@@ -815,6 +813,15 @@ class FollowStatus:
         def at(self) -> float: ...
         @property
         def trajectory(self) -> Trajectory: ...
+
+    @final
+    class ReplanDiscarded(FollowStatus):
+        """The pending replan collides. Cancel its takeover and continue the original trajectory."""
+
+        __match_args__ = ()
+        def __new__(cls) -> Self: ...
+        def __getitem__(self, key: SupportsIndex, /) -> Never: ...
+        def __len__(self) -> int: ...
 
     @final
     class Stopping(FollowStatus):
@@ -941,6 +948,8 @@ class Follower:
         robot will be in at `now + budget + lead`, or a controlled stop when none is found in time,
         the collision comes sooner or it does not replan. A tick that replans takes as long as the
         plan does, up to `budget`.
+        If a pending replan collides and the original path is clear, this tick reports
+        `FollowStatus.ReplanDiscarded` and continues on the original path.
         `device` is one for the robot the follower was made with, not holding what it holds.
         `now` is on the clock the follower was made with: seconds from a recent origin.
         """
@@ -5048,6 +5057,7 @@ class Tick:
     ) -> (
         FollowStatus.Following
         | FollowStatus.Replanned
+        | FollowStatus.ReplanDiscarded
         | FollowStatus.Stopping
         | FollowStatus.Collides
         | FollowStatus.Arrived

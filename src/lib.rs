@@ -367,6 +367,7 @@ mod tests {
                     at: 1.5,
                     trajectory,
                 },
+                FollowStatus::ReplanDiscarded,
                 FollowStatus::Stopping {
                     contacts: contacts.clone(),
                 },

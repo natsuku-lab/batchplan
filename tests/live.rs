@@ -1247,6 +1247,13 @@ fn a_pending_replan_that_collides_is_planned_again() {
         assert!(clear(&device, &worlds, &state_at(&first, s).position));
         s += 0.01;
     }
+    t += DT;
+    let tick = follower.tick(&device, &worlds, t, None).unwrap();
+    assert_eq!(
+        tick.status,
+        FollowStatus::ReplanDiscarded,
+        "cancel the queued takeover"
+    );
     let mut statuses = vec![];
     while t < 2.0 * first.duration() {
         t += DT;
@@ -1444,6 +1451,7 @@ fn a_graze_is_named_on_every_device() {
                 }
                 FollowStatus::Following => {}
                 status @ (FollowStatus::Replanned { .. }
+                | FollowStatus::ReplanDiscarded
                 | FollowStatus::Arrived
                 | FollowStatus::Blocked
                 | FollowStatus::Reanchored { .. }) => panic!("{status:?}"),
