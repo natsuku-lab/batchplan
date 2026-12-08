@@ -3411,7 +3411,7 @@ class PlanSeed:
 
 @final
 class Planned:
-    """A selected path. Execute `trajectory` when present, otherwise time the control points in `path`."""
+    """A selected path. Use `trajectory` when present, otherwise time the control points in `path`."""
     def __new__(cls, _: Never, /) -> Self: ...
     @property
     def path(self) -> NDArray[np.float32]: ...

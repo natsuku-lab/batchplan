@@ -338,7 +338,7 @@ impl PlanResult {
 }
 
 crate::field::data_class! {
-    /// A selected path. Execute `trajectory` when present, otherwise time the control points in `path`.
+    /// A selected path. Use `trajectory` when present, otherwise time the control points in `path`.
     #[pyclass(module = "batchplan", frozen, get_all)]
     pub(crate) struct Planned {
         path: Py<numpy::PyArrayDyn<f32>>,
