@@ -443,7 +443,7 @@ impl Trajectory {
 
     /// Where the time map is at time `t` (clamped to the trajectory): the path parameter `s`, and
     /// its first and second derivatives per second.
-    fn map_at(&self, t: f32) -> (f32, f32, f32) {
+    pub(crate) fn map_at(&self, t: f32) -> (f32, f32, f32) {
         let (h, maps) = (self.knot_interval, self.time_points.len() - 3);
         // t / h at t = duration() can round to just under the last span's end.
         let x = if h <= 0.0 || t <= 0.0 {
@@ -1089,4 +1089,34 @@ fn largest_difference(cp: &[f32], n: usize, j: usize, width: usize, weights: &[f
                 .abs()
         })
         .fold(0.0, f32::max)
+}
+
+#[cfg(feature = "plan")]
+impl Trajectory {
+    pub(crate) fn joint_ranges(&self, out: &mut [(f64, f64)]) {
+        for q in self.control_points.chunks_exact(self.dof) {
+            for (range, &v) in out.iter_mut().zip(q) {
+                range.0 = range.0.min(f64::from(v));
+                range.1 = range.1.max(f64::from(v));
+            }
+        }
+    }
+
+    /// Over a monotone time map the image of a time interval is a single geometric interval.
+    /// On each cubic span the derivative is a convex combination of its three quadratic
+    /// Bezier controls. Integrating their largest magnitude bounds travel, including reversals.
+    pub(crate) fn travel_bounds(&self, lo: f32, hi: f32, out: &mut [f64]) {
+        let (a, b) = (self.map_at(lo).0, self.map_at(hi).0);
+        for span in (a as usize).min(self.spans() - 1)..=(b as usize).min(self.spans() - 1) {
+            let width =
+                (f64::from(b).min(span as f64 + 1.) - f64::from(a).max(span as f64)).max(0.);
+            for (j, v) in out.iter_mut().enumerate() {
+                let p = |k| f64::from(self.control_points[(span + k) * self.dof + j]);
+                *v += width
+                    * (0.5 * (p(2usize) - p(0usize)).abs())
+                        .max((p(2usize) - p(1usize)).abs())
+                        .max(0.5 * (p(3usize) - p(1usize)).abs());
+            }
+        }
+    }
 }

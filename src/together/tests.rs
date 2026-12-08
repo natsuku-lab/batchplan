@@ -1,0 +1,371 @@
+use super::Together;
+use crate::{Contact, Device, Hand, Robot, World, WorldId, common};
+
+fn crossing(count: usize) -> (Robot, Together) {
+    let bases = [(-0.5, 0.0), (0.0, -0.5), (-0.5, 1.0)];
+    let names = (0..count).map(|i| format!("cart{i}")).collect();
+    let robot = common::planar_carts(&bases[..count], names).unwrap();
+    let paths = (0..count)
+        .map(|i| {
+            let j = robot.hand_joints(Hand(i))[usize::from(i == 1)];
+            let mut q = robot.default_q().repeat(7);
+            for (k, v) in [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0].into_iter().enumerate() {
+                q[k * robot.dof() + j] = v;
+            }
+            q
+        })
+        .collect();
+    (robot, Together::new(paths))
+}
+
+fn verify(device: &Device, problem: &Together) -> super::Coordinated {
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let robot = device.robot();
+    let n = robot.dof();
+    let mut midpoint = robot.default_q().to_vec();
+    for (j, value) in midpoint.iter_mut().enumerate() {
+        *value = problem.paths.iter().map(|p| p[0].path[3 * n + j]).sum();
+    }
+    let contacts = device
+        .contacts(&worlds, &[WorldId(0)], &midpoint, 0.0, &[])
+        .unwrap();
+    assert!(
+        !contacts[0].is_empty(),
+        "the simultaneous joint-wise merge intersects"
+    );
+    let out = super::together(device, &worlds, std::slice::from_ref(problem))
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    out.trajectory.check(robot, None).unwrap();
+    let samples = out.trajectory.sample(400.0).unwrap();
+    let gaps = device
+        .clearance(
+            &worlds,
+            &vec![WorldId(0); samples.len()],
+            &samples.positions,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        gaps.iter()
+            .all(|g| g.world >= 0.0 && g.self_collision >= 0.0),
+        "the actual coordinated curve clears the crossing"
+    );
+    for (i, route) in problem.paths.iter().enumerate() {
+        let end = out.trajectory.end();
+        for j in robot.hand_joints(Hand(i)) {
+            assert!(
+                (end[j] - route[0].path[6 * n + j]).abs() < 1e-5,
+                "every cart must finish its route"
+            );
+        }
+    }
+    out
+}
+
+#[test]
+fn crossing_paths_wait() {
+    let (robot, problem) = crossing(2);
+    let result = verify(&Device::cpu(&robot).unwrap(), &problem);
+    assert!(
+        result.starts[1][0] > result.starts[0][0],
+        "the second cart yields at the crossing"
+    );
+}
+
+#[test]
+fn a_third_cart_can_move_while_the_second_waits() {
+    let (robot, problem) = crossing(3);
+    let result = verify(&Device::cpu(&robot).unwrap(), &problem);
+    assert_eq!(
+        result.starts[0], result.starts[2],
+        "the third cart can leave with the first"
+    );
+}
+
+#[test]
+fn intersecting_final_poses_name_the_parts() {
+    let (robot, mut problem) = crossing(2);
+    for step in problem.paths.iter_mut().flatten() {
+        for v in &mut step.path {
+            *v *= 0.5;
+        }
+    }
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let conflict = super::together(&d, &w, &[problem])
+        .unwrap()
+        .remove(0)
+        .unwrap_err();
+    let super::Rejected::Collision(conflict) = conflict else {
+        panic!("expected a contact")
+    };
+    assert!(
+        conflict
+            .contacts
+            .iter()
+            .any(|c| matches!(c, Contact::SelfCollision { .. })
+                && c.to_string().contains("cart0")
+                && c.to_string().contains("cart1")),
+        "the two final cart poses coincide"
+    );
+    assert_eq!(
+        conflict.at,
+        vec![1.0, 1.0],
+        "the shared endpoint cannot be retimed away"
+    );
+}
+
+#[test]
+fn coordination_is_independent_of_the_batch_and_device() {
+    let (robot, problem) = crossing(3);
+    let d = Device::cpu(&robot).unwrap();
+    let mut reversed = problem.clone();
+    reversed.paths.reverse();
+    let w = d.upload(&[World::default()]).unwrap();
+    let alone = verify(&d, &problem);
+    let batch = super::together(&d, &w, &[reversed, problem.clone()]).unwrap();
+    assert_eq!(
+        batch[1].as_ref().unwrap(),
+        &alone,
+        "another priority order cannot change this answer"
+    );
+    for gpu in common::devices(&robot).into_iter().skip(1) {
+        let actual = verify(&gpu, &problem);
+        assert_eq!(
+            actual, alone,
+            "both devices resolve this well-separated crossing alike"
+        );
+    }
+}
+
+fn carts(bases: &[(f32, f32)], radius: f32) -> Robot {
+    let names = (0..bases.len()).map(|i| format!("cart{i}")).collect();
+    common::carts_with_radius(bases, names, radius).unwrap()
+}
+
+fn cart_path(robot: &Robot, arm: usize, points: &[[f32; 2]]) -> Vec<f32> {
+    let joints = robot.hand_joints(Hand(arm));
+    let mut path = Vec::new();
+    let ends = std::iter::repeat_n(&points[0], 2)
+        .chain(points)
+        .chain(std::iter::repeat_n(points.last().unwrap(), 2));
+    for q in ends {
+        let mut row = robot.default_q().to_vec();
+        for (&j, &v) in joints.iter().zip(q) {
+            row[j] = v;
+        }
+        path.extend(row);
+    }
+    path
+}
+
+fn schedule(
+    device: &Device,
+    world: World,
+    p: &Together,
+) -> Result<super::Coordinated, super::Rejected> {
+    let w = device.upload(&[world]).unwrap();
+    super::together(device, &w, std::slice::from_ref(p))
+        .unwrap()
+        .remove(0)
+}
+
+fn between(robot: &Robot, p: &Together, arm: usize) -> glam::Vec3 {
+    let d = Device::cpu(robot).unwrap();
+    let path = schedule(&d, World::default(), p).unwrap().trajectory;
+    let mut q = crate::JointState::new(robot.dof());
+    let span = (path.control_points.len() / robot.dof() - 3) / 2;
+    path.at((span as f32 + 0.25) * path.knot_interval, &mut q);
+    robot.ee_pose(&q.position, Hand(arm)).position
+}
+
+#[test]
+fn thin_obstacle_between_samples_blocks_the_sweep() {
+    let r = carts(&[(0., 0.)], 0.00001);
+    let p = Together::new(vec![cart_path(&r, 0, &[[0., 0.], [0.5, 0.], [1., 0.]])]);
+    let at = between(&r, &p, 0);
+    let w = World::new(vec![crate::Obstacle::sphere(at, 0.00001)]);
+    for d in common::devices(&r) {
+        let c =
+            schedule(&d, w.clone(), &p).expect_err("continuous travel crosses the small sphere");
+        let super::Rejected::Collision(c) = c else {
+            panic!("expected a contact")
+        };
+        assert!(
+            c.contacts.iter().any(|hit| hit.distance() < 0.),
+            "the crossing has a penetrating witness"
+        );
+    }
+}
+
+#[test]
+fn touching_box_face_has_one_decision_on_both_devices() {
+    let r = carts(&[(0., 0.)], 0.);
+    let p = Together::new(vec![cart_path(&r, 0, &[[0., 0.]; 3])]);
+    let w = World::new(vec![crate::Obstacle::cuboid(
+        glam::Vec3::X,
+        glam::Vec3::ONE,
+    )]);
+    for d in common::devices(&r) {
+        assert!(
+            schedule(&d, w.clone(), &p).is_ok(),
+            "a point on the face has zero penetration"
+        );
+    }
+}
+
+#[test]
+fn exact_start_is_tested_before_the_first_blend() {
+    let r = carts(&[(0., 0.)], 0.);
+    let p = Together::new(vec![cart_path(&r, 0, &[[1.2, 0.], [1.25, 0.], [1.3, 0.]])]);
+    let w = World::new(vec![crate::Obstacle::cuboid(
+        glam::Vec3::X * 1.2,
+        glam::Vec3::new(4e-8, 0.1, 0.1),
+    )]);
+    let d = Device::cpu(&r).unwrap();
+    let c = schedule(&d, w, &p).expect_err("the exact actuator start lies inside the wall");
+    let super::Rejected::Collision(c) = c else {
+        panic!("expected a contact")
+    };
+    assert_eq!(c.at, [0.], "the immovable start is the witness");
+}
+
+#[test]
+fn a_curved_route_sweeps_the_attached_object() {
+    let r = carts(&[(0., 0.)], 0.00001);
+    let mut p = Together::new(vec![cart_path(
+        &r,
+        0,
+        &[[0., 0.], [0.2, 0.4], [0.7, 0.1], [1., 0.]],
+    )]);
+    let at = between(&r, &p, 0);
+    let offset = glam::Vec3::Z * 0.3;
+    let obstacle = crate::Obstacle::sphere(at + offset, 0.00002);
+    let d = Device::cpu(&r).unwrap();
+    let w = World::new(vec![obstacle]);
+    assert!(
+        schedule(&d, w.clone(), &p).is_ok(),
+        "the tool itself passes below the obstacle"
+    );
+    p.holding
+        .push(cargo_at(crate::Obstacle::sphere(offset, 0.00002)));
+    let c = schedule(&d, w, &p).expect_err("the carried sphere crosses the obstacle");
+    let super::Rejected::Collision(c) = c else {
+        panic!("expected a contact")
+    };
+    assert!(
+        c.contacts.iter().any(|c| matches!(
+            c,
+            Contact::World {
+                part: crate::RobotPart::Held(Hand(0)),
+                ..
+            }
+        )),
+        "the moving attachment is the witness"
+    );
+}
+
+fn cargo_at(object: crate::Obstacle) -> crate::Held {
+    crate::Held {
+        hand: Hand(0),
+        object,
+        parts: vec![],
+        grasp: crate::Pose::IDENTITY,
+        also: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    }
+}
+
+#[test]
+fn partners_keep_their_grasps_while_an_independent_cart_yields() {
+    let r = carts(&[(-0.5, 0.), (-0.5, 0.4), (0., -0.5)], 0.04);
+    let x = [[0., 0.], [0.5, 0.], [1., 0.]];
+    let y = [[0., 0.], [0., 0.5], [0., 1.]];
+    let mut good = Together::new(vec![
+        cart_path(&r, 0, &x),
+        cart_path(&r, 1, &x),
+        cart_path(&r, 2, &y),
+    ]);
+    let mut bar = cargo_at(crate::Obstacle::cuboid(
+        glam::Vec3::Y * 0.2,
+        glam::Vec3::new(0.01, 0.19, 0.01),
+    ));
+    bar.also.push(crate::Grip {
+        hand: Hand(1),
+        grasp: crate::Pose::new(glam::Vec3::Y * 0.4, glam::Quat::IDENTITY),
+    });
+    good.holding.push(bar);
+    let mut bad = good.clone();
+    bad.paths[1][0].path = cart_path(&r, 1, &[[0., 0.]; 3]);
+    let d = Device::cpu(&r).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let answers = super::together(&d, &w, &[bad, good])
+        .expect("one broken grasp must not discard a neighbour's plan");
+    assert!(
+        answers[0].is_err(),
+        "the bar cannot finish with the hands separated"
+    );
+    let out = answers[1]
+        .as_ref()
+        .expect("the coupled holders can cross together");
+    assert_eq!(out.starts[0], out.starts[1], "holders depart together");
+    assert!(out.starts[2][0] > 0., "the independent cart must yield");
+}
+
+#[test]
+fn a_departure_before_the_first_midpoint_clears_two_crossings() {
+    let r = carts(&[(0., -0.2), (-0.2, 0.)], 0.015);
+    let mut a = vec![];
+    let mut b = vec![];
+    for k in 0..=100 {
+        let u = k as f32 * 0.01;
+        a.push([(u - 0.39).clamp(0., 0.55), u.min(0.4) - (u - 0.80).max(0.)]);
+        b.push([u, if k == 50 { 0.0001 } else { 0. }]);
+    }
+    let mut p = Together::new(vec![cart_path(&r, 0, &a), cart_path(&r, 1, &b)]);
+    let d = Device::cpu(&r).unwrap();
+    let first = schedule(
+        &d,
+        World::default(),
+        &Together::new(vec![p.paths[0][0].path.clone()]),
+    )
+    .unwrap();
+    let duration = first.trajectory.duration();
+    p.paths[1][0].dwell = duration * 0.10;
+    assert!(
+        schedule(&d, World::default(), &p).is_ok(),
+        "a tenth-duration delay clears both crossings"
+    );
+    p.paths[1][0].dwell = 0.;
+    let out = schedule(&d, World::default(), &p)
+        .expect("search the departures between zero and half a route");
+    assert!(
+        out.starts[1][0] > 0. && out.starts[1][0] < duration / 2.,
+        "the feasible window ends before the halfway retry"
+    );
+}
+
+#[test]
+fn another_arm_cannot_pass_through_a_dwelling_tool() {
+    let line = [[0., 0.], [0.5, 0.], [1., 0.]];
+    let r = carts(&[(0., 0.)], 0.00001);
+    let crossing = between(&r, &Together::new(vec![cart_path(&r, 0, &line)]), 0).x;
+    let r = carts(&[(crossing, 0.), (0., 0.)], 0.00001);
+    let mut p = Together::new(vec![
+        cart_path(&r, 0, &[[0., 0.], [0., 0.5], [0., 1.]]),
+        cart_path(&r, 1, &line),
+    ]);
+    p.paths[0][0].dwell = 3.;
+    let d = Device::cpu(&r).unwrap();
+    let out = schedule(&d, World::default(), &p).unwrap();
+    assert!(
+        out.starts[1][0] > 0.,
+        "the first arrival at the crossing would hit the dwelling tool"
+    );
+}

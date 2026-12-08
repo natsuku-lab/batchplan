@@ -1,13 +1,17 @@
 //! Coordinating independent joint paths of one robot in a shared world.
 
+mod sweep;
+#[cfg(test)]
+mod tests;
+
 use crate::error::{Result, ensure_input, input};
 use crate::{
-    Contact, Device, Error, Held, Robot, Trajectory, WorldId, Worlds, held, spline, timing, topp,
+    Contact, Device, Held, Robot, Trajectory, WorldId, Worlds, held, spline, timing, topp,
 };
 
 /// A rest-to-rest motion, released after a dwell at its starting configuration.
 #[derive(Clone, Debug)]
-pub struct PathStep {
+pub(crate) struct PathStep {
     /// Full-robot cubic B-spline control points, as returned by [`crate::plan`].
     pub path: Vec<f32>,
     /// Minimum seconds at rest before this motion, counted from the preceding arrival.
@@ -16,7 +20,7 @@ pub struct PathStep {
 
 /// Independent routes to execute from one start, earlier routes taking priority at conflicts.
 #[derive(Clone, Debug)]
-pub struct Together {
+pub(crate) struct Together {
     /// The uploaded scene.
     pub world: WorldId,
     /// One sequence of steps per participant. Different participants move disjoint joints.
@@ -28,7 +32,7 @@ pub struct Together {
 impl Together {
     /// One step per participant, with no initial dwells, in the first world.
     #[must_use]
-    pub fn new(paths: Vec<Vec<f32>>) -> Self {
+    fn new(paths: Vec<Vec<f32>>) -> Self {
         Self {
             world: WorldId(0),
             paths: paths
@@ -43,7 +47,7 @@ impl Together {
 /// A coordinated trajectory and the event times on its clock.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
-pub struct Coordinated {
+pub(crate) struct Coordinated {
     /// The whole robot's checked, timed path.
     pub trajectory: Trajectory,
     /// Seconds at which each participant departs for each step.
@@ -54,11 +58,17 @@ pub struct Coordinated {
 
 /// A collision encountered trying to fit fixed paths in time.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Conflict {
+pub(crate) struct Conflict {
     /// The parts that meet at the sampled configuration.
     pub contacts: Vec<Contact>,
     /// Per participant, the completed step count plus the fraction through its current step.
     pub at: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Rejected {
+    Collision(Conflict),
+    Uncertified,
 }
 
 impl std::fmt::Display for Conflict {
@@ -76,11 +86,11 @@ impl std::fmt::Display for Conflict {
 /// An earlier route has priority when two moves cannot depart together. Each route keeps the
 /// geometry of its splines and waits at rest between steps. A conflict reports where the fitting
 /// failed; another priority or a different path may succeed.
-pub fn together(
+pub(crate) fn together(
     device: &Device,
     worlds: &Worlds,
     problems: &[Together],
-) -> Result<Vec<Result<Coordinated, Conflict>>> {
+) -> Result<Vec<Result<Coordinated, Rejected>>> {
     device.check_worlds(worlds)?;
     for (i, p) in problems.iter().enumerate() {
         worlds.check(p.world, format_args!("coordination problem {i}"))?;
@@ -128,7 +138,8 @@ struct Job<'a> {
     serial: bool,
     now: usize,
     next: usize,
-    last: Option<Conflict>,
+    groups: Vec<Vec<usize>>,
+    proposed: Vec<usize>,
 }
 
 impl<'a> Job<'a> {
@@ -250,6 +261,31 @@ impl<'a> Job<'a> {
             tracks.push(Track { legs, joints });
             starts.push(ticks);
         }
+        let mut groups: Vec<Vec<usize>> = (0..tracks.len()).map(|i| vec![i]).collect();
+        for held in &problem.holding {
+            if held.also.is_empty() {
+                continue;
+            }
+            let joints: Vec<_> = std::iter::once(held.hand)
+                .chain(held.also.iter().map(|g| g.hand))
+                .flat_map(|h| robot.hand_joints(h))
+                .collect();
+            let mut merged = Vec::new();
+            groups.retain(|g| {
+                if g.iter()
+                    .any(|&i| tracks[i].joints.iter().any(|j| joints.contains(j)))
+                {
+                    merged.extend_from_slice(g);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !merged.is_empty() {
+                groups.push(merged);
+            }
+        }
+        groups.sort_by_key(|g| g[0]);
         Ok(Self {
             problem,
             start: start
@@ -262,7 +298,8 @@ impl<'a> Job<'a> {
             serial: false,
             now: 0,
             next: 0,
-            last: None,
+            groups,
+            proposed: Vec::new(),
         })
     }
 
@@ -287,13 +324,19 @@ impl<'a> Job<'a> {
             return true;
         }
         loop {
-            for i in self.next..self.tracks.len() {
-                let k = self.starts[i].len();
-                if let Some(leg) = self.tracks[i].legs.get(k)
-                    && self.finish(i) + leg.dwell <= self.now
-                {
-                    self.starts[i].push(self.now);
-                    self.next = i + 1;
+            for g in self.next..self.groups.len() {
+                let group = &self.groups[g];
+                if group.iter().all(|&i| {
+                    self.tracks[i]
+                        .legs
+                        .get(self.starts[i].len())
+                        .is_some_and(|leg| self.finish(i) + leg.dwell <= self.now)
+                }) {
+                    self.proposed.clone_from(group);
+                    for &i in group {
+                        self.starts[i].push(self.now);
+                    }
+                    self.next = g + 1;
                     return true;
                 }
             }
@@ -528,7 +571,7 @@ fn solve(
     device: &Device,
     worlds: &Worlds,
     jobs: &mut [Job<'_>],
-) -> Result<Vec<Result<Coordinated, Conflict>>> {
+) -> Result<Vec<Result<Coordinated, Rejected>>> {
     let robot = device.robot();
     let n = robot.dof();
     let mut answers = vec![None; jobs.len()];
@@ -616,6 +659,7 @@ fn solve(
             let endpoints = [samples.start, samples.end - 1];
             let order = endpoints.into_iter().filter(|_| job.direct).chain(samples);
             let mut bad = None;
+            let mut rejected = None;
             for k in order {
                 let gap = &gaps[k];
                 if gap.world.min(gap.self_collision) <= 1e-5 {
@@ -628,13 +672,14 @@ fn solve(
                     }
                 }
                 let q = &states[k * n..(k + 1) * n];
-                if let Some(reason) = job
+                if job
                     .problem
                     .holding
                     .iter()
-                    .find_map(|h| h.off_its_grasps(robot, q))
+                    .any(|h| h.off_its_grasps(robot, q).is_some())
                 {
-                    return Err(Error::Unsafe(reason));
+                    rejected = Some((Rejected::Uncertified, false));
+                    break;
                 }
             }
             if let Some((k, contacts)) = bad {
@@ -646,22 +691,47 @@ fn solve(
                     contacts,
                     at: job.progress((span + first_span) as f32 + u),
                 };
-                if job.serial || (job.direct && endpoints.contains(&k)) {
-                    answers[i] = Some(Err(conflict));
-                    continue;
+                rejected = Some((
+                    Rejected::Collision(conflict),
+                    job.direct && endpoints.contains(&k),
+                ));
+            } else if rejected.is_none() {
+                match sweep::certify(device, worlds, job.problem.world, &curve) {
+                    Ok(()) => {}
+                    Err(sweep::Failure::Collision { time, contacts }) => {
+                        let immutable = job.direct && (time == 0. || time == curve.duration());
+                        let at = job.progress(if curve.knot_interval > 0. {
+                            time / curve.knot_interval
+                        } else {
+                            0.
+                        });
+                        rejected =
+                            Some((Rejected::Collision(Conflict { contacts, at }), immutable));
+                    }
+                    Err(sweep::Failure::Uncertified) => {
+                        rejected = Some((Rejected::Uncertified, false))
+                    }
                 }
-                job.last = Some(conflict);
-                if job.direct {
+            }
+            if let Some((why, immutable)) = rejected {
+                if job.serial || immutable || job.tracks.len() == 1 {
+                    answers[i] = Some(Err(why));
+                } else if job.direct {
                     job.direct = false;
                     for starts in &mut job.starts {
                         starts.clear();
                     }
                 } else {
-                    job.starts[job.next - 1].pop();
+                    for &j in &job.proposed {
+                        job.starts[j].pop();
+                    }
                 }
             } else if job.done() {
-                curve.check(robot, None)?;
-                answers[i] = Some(Ok(job.answer(curve)));
+                answers[i] = Some(if curve.check(robot, None).is_ok() {
+                    Ok(job.answer(curve))
+                } else {
+                    Err(Rejected::Uncertified)
+                });
             }
         }
     }
