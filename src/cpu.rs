@@ -1435,7 +1435,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
 )]
 pub(crate) enum Pair {
     World { link: usize, grid: Option<usize> },
-    Links(usize, usize),
+    Links { index: usize, a: usize, b: usize },
 }
 
 /// Exact signed distances inside each pair's threshold. Link bounding spheres skip only
@@ -1505,9 +1505,9 @@ pub(crate) fn nearby(
             }
         }
     }
-    for lp in &robot.self_link_pairs {
+    for (index, lp) in robot.self_link_pairs.iter().enumerate() {
         let (a, b) = (lp.a as usize, lp.b as usize);
-        let within = limit(Pair::Links(a, b));
+        let within = limit(Pair::Links { index, a, b });
         let reach = robot.link_bounds[a][3] + robot.link_bounds[b][3] + within.max(0.) + 1e-5;
         if bounds[a].distance_squared(bounds[b]) > reach * reach {
             continue;

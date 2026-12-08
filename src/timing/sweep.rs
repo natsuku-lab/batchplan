@@ -2,6 +2,18 @@
 
 use super::Trajectory;
 
+/// On [l, r] the quadratic derivative of a cubic is inside the convex hull of its three
+/// restricted Bezier controls. Restricting matters near a rest where two differences vanish.
+fn derivative_bound(p: [f64; 4], l: f64, r: f64) -> f64 {
+    let a = (p[2] - p[0]) * 0.5;
+    let b = p[2] - p[1];
+    let c = (p[3] - p[1]) * 0.5;
+    let d = |u: f64| (1. - u) * ((1. - u) * a + u * b) + u * ((1. - u) * b + u * c);
+    let first = d(l);
+    let middle = first + (r - l) * ((1. - l) * (b - a) + l * (c - b));
+    first.abs().max(middle.abs()).max(d(r).abs())
+}
+
 impl Trajectory {
     pub(crate) fn joint_ranges(&self, out: &mut [(f64, f64)]) {
         for q in self.control_points.chunks_exact(self.dof) {
@@ -47,9 +59,7 @@ impl Trajectory {
                 + (-3. * u * u * u + 3. * u * u + 3. * u + 1.) * p(2)
                 + u * u * u * p(3))
                 / 6.;
-            let derivative = (0.5 * (p(2) - p(0)).abs())
-                .max((p(2) - p(1)).abs())
-                .max(0.5 * (p(3) - p(1)).abs());
+            let derivative = derivative_bound([p(0), p(1), p(2), p(3)], l, r);
             // Basis evaluation and four f32 products and sums on a unit span.
             let rounding =
                 32. * f64::from(f32::EPSILON) * (0..4).map(|i| p(i).abs()).fold(0., f64::max);
@@ -64,17 +74,18 @@ impl Trajectory {
         let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
         if let Some((a, b)) = self.parameter_range(lo - delay, hi - delay) {
             for span in (a as usize).min(self.spans() - 1)..=(b as usize).min(self.spans() - 1) {
-                let width = (b.min(span as f64 + 1.) - a.max(span as f64)).max(0.);
+                let l = (a - span as f64).clamp(0., 1.);
+                let r = (b - span as f64).clamp(0., 1.);
                 for (j, v) in out.iter_mut().enumerate() {
-                    let p = |k: usize| f64::from(self.control_points[(span + k) * self.dof + j]);
-                    let derivative = (0.5 * (p(2) - p(0)).abs())
-                        .max((p(2) - p(1)).abs())
-                        .max(0.5 * (p(3) - p(1)).abs());
-                    if derivative > 0. {
-                        *v += width * derivative
-                            + 32.
-                                * f64::from(f32::EPSILON)
-                                * (0..4).map(|i| p(i).abs()).fold(0., f64::max);
+                    let p = std::array::from_fn(|k| {
+                        f64::from(self.control_points[(span + k) * self.dof + j])
+                    });
+                    let low = p.into_iter().fold(f64::INFINITY, f64::min);
+                    let high = p.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                    if high > low {
+                        let round = 32. * f64::from(f32::EPSILON) * low.abs().max(high.abs());
+                        // at() clamps the rounded blend to this control hull.
+                        *v += ((r - l) * derivative_bound(p, l, r) + round).min(high - low);
                     }
                 }
             }

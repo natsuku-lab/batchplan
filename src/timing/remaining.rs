@@ -52,7 +52,7 @@ impl Remaining {
 impl Trajectory {
     // Merge the time-map knots on the common clock. Sampling each resulting interval keeps
     // the rate of the fastest active clock without oversampling a long wait.
-    pub(super) fn clock_knots(&self) -> Vec<f32> {
+    pub(crate) fn clock_knots(&self) -> Vec<f32> {
         let end = self.duration();
         let mut knots = vec![0., end];
         let mut source = self;

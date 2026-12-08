@@ -1,11 +1,12 @@
 //! Clearance certificates for intervals on the executed spline clock.
 
-use crate::robot::JointKind;
+use crate::robot::{Fk, JointKind};
 use crate::{Contact, Device, JointState, Robot, Trajectory, WorldId, Worlds, cpu, pairs};
 
 #[derive(Debug)]
 pub(super) enum Failure {
     Collision { time: f32, contacts: Vec<Contact> },
+    Precision { time: f32, pair: Contact },
     Uncertified,
 }
 
@@ -13,16 +14,23 @@ struct Lever {
     link: usize,
     joint: usize,
     slope: f64,
+    rounding: f64,
     radius: Option<f64>,
 }
 
 /// Bounds for the sphere centers on each link, including the device's attached shapes.
-struct Sweep<'a> {
+pub(super) struct Sweep<'a> {
     robot: &'a Robot,
     scene: &'a cpu::CpuWorld,
     chains: Vec<Vec<Lever>>,
     grid_slopes: &'a [f64],
-    scale: f64,
+    pad: f64,
+    // Indices into each chain's cumulative travel, below the pair's shared ancestor.
+    relative: Vec<[usize; 2]>,
+    prefix: Vec<Vec<f64>>,
+    travel: Vec<f64>,
+    state: JointState,
+    fk: Fk,
     region: Option<&'a crate::constraint::Region>,
 }
 
@@ -39,6 +47,10 @@ impl<'a> Sweep<'a> {
         let mut scale = 1.0_f64;
         for (i, &[first, count]) in robot.sphere_ranges.iter().enumerate() {
             let spheres = &robot.spheres[first as usize..(first + count) as usize];
+            if spheres.is_empty() {
+                chains.push(vec![]);
+                continue;
+            }
             let mut reach = spheres
                 .iter()
                 .map(|s| s.center.as_dvec3().length())
@@ -52,6 +64,14 @@ impl<'a> Sweep<'a> {
                     let c = curve.0.map(f64::from);
                     let slope = ((4. * c[4].abs() * x + 3. * c[3].abs()) * x + 2. * c[2].abs()) * x
                         + c[1].abs();
+                    let rounding = if curve == crate::description::Curve::IDENTITY {
+                        0.
+                    } else {
+                        // Absolute Horner roundoff at both poses, including cancellation in a
+                        // polynomial mimic joint.
+                        let magnitude = c.iter().rev().fold(0., |y: f64, &k| y * x + k.abs());
+                        16. * f64::from(f32::EPSILON) * magnitude
+                    };
                     let radius = match link.joint {
                         JointKind::Prismatic { .. } => {
                             let ((a, b), _) = pairs::joint_values(robot, k, |j| ranges[j])?;
@@ -65,6 +85,7 @@ impl<'a> Sweep<'a> {
                         link: k,
                         joint,
                         slope,
+                        rounding,
                         radius,
                     });
                 }
@@ -106,85 +127,92 @@ impl<'a> Sweep<'a> {
                 })
                 .collect()
         });
+        let relative = robot
+            .self_link_pairs
+            .iter()
+            .map(|lp| {
+                let a = &chains[lp.a as usize];
+                let b = &chains[lp.b as usize];
+                let common = a
+                    .iter()
+                    .rev()
+                    .zip(b.iter().rev())
+                    .take_while(|(x, y)| x.link == y.link)
+                    .count();
+                [a.len() - common, b.len() - common]
+            })
+            .collect();
+        let prefix = chains.iter().map(|c| vec![0.; c.len() + 1]).collect();
+        // Roundoff in the f32 FK and basis at both ends of a moving interval.
+        let depth = robot.links.iter().map(|l| l.chain.len()).max().unwrap_or(0);
+        let pad = 32. * f64::from(f32::EPSILON) * scale * (1. + depth as f64);
         Some(Self {
             robot,
             scene,
             chains,
             grid_slopes,
-            scale,
+            pad,
+            relative,
+            prefix,
+            travel: vec![0.; robot.dof()],
+            state: JointState::new(robot.dof()),
+            fk: Fk::new(robot.links.len()),
             region,
         })
     }
 
-    fn interval(&self, curve: &Trajectory, lo: f32, hi: f32, depth: u32) -> Result<(), Failure> {
+    fn interval(
+        &mut self,
+        curve: &Trajectory,
+        lo: f32,
+        hi: f32,
+        depth: u32,
+    ) -> Result<(), Failure> {
         let mid = lo.midpoint(hi);
-        let mut travel = vec![0.; self.robot.dof()];
-        curve.travel_bounds(lo, hi, &mut travel);
-        let prefix: Vec<Vec<f64>> = self
-            .chains
-            .iter()
-            .map(|chain| {
-                let mut sum = 0.;
-                let mut prefix = vec![0.];
-                for lever in chain {
-                    let travel = travel[lever.joint] * lever.slope;
-                    sum += lever
-                        .radius
-                        .map_or(travel, |r| pairs::revolute_displacement(r, travel));
-                    prefix.push(sum);
-                }
-                prefix
-            })
-            .collect();
-        let motion: Vec<_> = prefix
-            .iter()
-            .map(|b| *b.last().expect("zero prefix"))
-            .collect();
-        let largest = motion.iter().copied().fold(0., f64::max);
-        let mut q = JointState::new(self.robot.dof());
-        curve.at(mid, &mut q);
-        // Leave room for the evaluated f32 FK and basis at both ends of a moving interval.
-        let pad = 32.
-            * f64::from(f32::EPSILON)
-            * self.scale
-            * (1.
-                + self
-                    .robot
-                    .links
-                    .iter()
-                    .map(|l| l.chain.len())
-                    .max()
-                    .unwrap_or(0) as f64);
-
-        let fk = self.robot.fk(&q.position);
-        if self.region.is_some_and(|region| !region.contains(&fk)) {
+        self.travel.fill(0.);
+        curve.travel_bounds(lo, hi, &mut self.travel);
+        let mut largest = 0_f64;
+        for (prefix, chain) in self.prefix.iter_mut().zip(&self.chains) {
+            let mut sum = 0.;
+            for (value, lever) in prefix[1..].iter_mut().zip(chain) {
+                let q = self.travel[lever.joint];
+                let travel = if q == 0. {
+                    0.
+                } else {
+                    q * lever.slope + lever.rounding
+                };
+                sum += lever
+                    .radius
+                    .map_or(travel, |r| pairs::revolute_displacement(r, travel));
+                *value = sum;
+            }
+            largest = largest.max(sum);
+        }
+        let motion = |j: usize| *self.prefix[j].last().expect("zero prefix");
+        let pad = self.pad;
+        curve.at(mid, &mut self.state);
+        self.robot.fk_into(&self.state.position, &mut self.fk);
+        let fk = &self.fk;
+        if self.region.is_some_and(|region| !region.contains(fk)) {
             return Err(Failure::Uncertified);
         }
         let check_pins =
-            self.region.is_some() && (hi - lo > 0.005 || travel.iter().any(|&v| v > 0.02));
-        let mut near = cpu::nearby(self.robot, self.scene, &fk, |pair| {
+            self.region.is_some() && (hi - lo > 0.005 || self.travel.iter().any(|&v| v > 0.02));
+        let mut near = cpu::nearby(self.robot, self.scene, fk, |pair| {
             let bound = match pair {
                 cpu::Pair::World { link, grid } => {
-                    if motion[link] == 0. {
+                    if motion(link) == 0. {
                         0.
                     } else {
-                        (motion[link] + pad) * grid.map_or(1., |j| self.grid_slopes[j])
+                        (motion(link) + pad) * grid.map_or(1., |j| self.grid_slopes[j])
                     }
                 }
-                cpu::Pair::Links(a, b) => {
-                    if motion[a] + motion[b] == 0. {
+                cpu::Pair::Links { index, a, b } => {
+                    if motion(a) + motion(b) == 0. {
                         0.
                     } else {
-                        // Rigid motion above the common ancestor cancels from pair distance.
-                        let common = self.chains[a]
-                            .iter()
-                            .rev()
-                            .zip(self.chains[b].iter().rev())
-                            .take_while(|(x, y)| x.link == y.link)
-                            .count();
-                        prefix[a][self.chains[a].len() - common]
-                            + prefix[b][self.chains[b].len() - common]
-                            + pad
+                        let [i, j] = self.relative[index];
+                        self.prefix[a][i] + self.prefix[b][j] + pad
                     }
                 }
             };
@@ -205,14 +233,16 @@ impl<'a> Sweep<'a> {
             return Ok(());
         }
         if (largest <= pad && !check_pins) || mid == lo || mid == hi || depth == 32 {
-            return Err(Failure::Uncertified);
+            return Err(near
+                .into_iter()
+                .next()
+                .map_or(Failure::Uncertified, |pair| Failure::Precision {
+                    time: mid,
+                    pair,
+                }));
         }
-        let left = self.interval(curve, lo, mid, depth + 1);
-        if matches!(left, Err(Failure::Collision { .. })) {
-            return left;
-        }
-        self.interval(curve, mid, hi, depth + 1)?;
-        left
+        self.interval(curve, lo, mid, depth + 1)?;
+        self.interval(curve, mid, hi, depth + 1)
     }
 }
 
@@ -231,18 +261,69 @@ pub(super) fn certify_region(
     curve: &Trajectory,
     region: Option<&crate::constraint::Region>,
 ) -> Result<(), Failure> {
-    let mut ranges = vec![(f64::INFINITY, f64::NEG_INFINITY); curve.dof];
-    curve.joint_ranges(&mut ranges);
-    let sweep = Sweep::new(d, w, id, &ranges, region).ok_or(Failure::Uncertified)?;
-    for (time, q) in [(0., curve.start()), (curve.duration(), curve.end())] {
-        let fk = d.robot().fk(&q);
-        if region.is_some_and(|r| !r.contains(&fk)) {
-            return Err(Failure::Uncertified);
-        }
-        let contacts = cpu::contacts(d.robot(), sweep.scene, &fk, 0.);
-        if !contacts.is_empty() {
-            return Err(Failure::Collision { time, contacts });
-        }
+    Sweep::for_curve(d, w, id, curve, region)?.check(curve)
+}
+
+impl<'a> Sweep<'a> {
+    pub(super) fn for_curve(
+        d: &'a Device,
+        w: &'a Worlds,
+        id: WorldId,
+        curve: &Trajectory,
+        region: Option<&'a crate::constraint::Region>,
+    ) -> Result<Self, Failure> {
+        let mut ranges = vec![(f64::INFINITY, f64::NEG_INFINITY); curve.dof];
+        curve.joint_ranges(&mut ranges);
+        Self::new(d, w, id, &ranges, region).ok_or(Failure::Uncertified)
     }
-    sweep.interval(curve, 0., curve.duration(), 0)
+    pub(super) fn check(&mut self, curve: &Trajectory) -> Result<(), Failure> {
+        for (time, q) in [(0., curve.start()), (curve.duration(), curve.end())] {
+            let fk = self.robot.fk(&q);
+            if self.region.is_some_and(|r| !r.contains(&fk)) {
+                return Err(Failure::Uncertified);
+            }
+            let contacts = cpu::contacts(self.robot, self.scene, &fk, 0.);
+            if !contacts.is_empty() {
+                return Err(Failure::Collision { time, contacts });
+            }
+        }
+        let result = self.interval(curve, 0., curve.duration(), 0);
+        if matches!(result, Err(Failure::Precision { .. })) {
+            // A near-tangent interval can reach floating-point resolution. Once that happens no
+            // other interval can certify the path. Look for a named contact on the remaining
+            // clock, but never accept a path on these probes.
+            let mut q = JointState::new(curve.dof);
+            if let Err(Failure::Precision { time, .. }) = &result {
+                // Search both sides of the unresolved time for a penetrating witness, from one
+                // representable time step out to the ends of the command.
+                let mut delta = time.next_up() - time;
+                while delta.is_finite() && delta <= curve.duration() {
+                    for at in [time - delta, time + delta] {
+                        if !(0. ..=curve.duration()).contains(&at) {
+                            continue;
+                        }
+                        curve.at(at, &mut q);
+                        let contacts =
+                            cpu::contacts(self.robot, self.scene, &self.robot.fk(&q.position), 0.);
+                        if !contacts.is_empty() {
+                            return Err(Failure::Collision { time: at, contacts });
+                        }
+                    }
+                    delta *= 2.;
+                }
+            }
+            for span in curve.clock_knots().windows(2) {
+                for k in 0..4 {
+                    let time = span[0] + (span[1] - span[0]) * (k as f32 * 0.25);
+                    curve.at(time, &mut q);
+                    let contacts =
+                        cpu::contacts(self.robot, self.scene, &self.robot.fk(&q.position), 0.);
+                    if !contacts.is_empty() {
+                        return Err(Failure::Collision { time, contacts });
+                    }
+                }
+            }
+        }
+        result
+    }
 }

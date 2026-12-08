@@ -738,7 +738,7 @@ pub(super) fn solve(
                         rejected =
                             Some((Rejected::Collision(Conflict { contacts, at }), immutable));
                     }
-                    Err(sweep::Failure::Uncertified) => {
+                    Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
                         rejected = Some((Rejected::Uncertified, false))
                     }
                 }

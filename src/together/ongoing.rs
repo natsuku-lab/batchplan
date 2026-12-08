@@ -140,6 +140,12 @@ fn fit(
                     .all(|(_, j)| p.hold.contains(&j) == busy)
             })
     };
+    let invariant = |c: &Contact| {
+        [false, true].into_iter().any(|busy| match c {
+            Contact::World { part, .. } => one_clock(part, busy),
+            Contact::SelfCollision { parts, .. } => parts.iter().all(|p| one_clock(p, busy)),
+        })
+    };
     if let Goal::Poses(goals) = &p.goal {
         let fk = on.robot().fk(&t.end());
         let ik = PlanOptions::default().settings().goal_ik;
@@ -163,32 +169,41 @@ fn fit(
     }
     let pins = held::pinned(&p.holding, &p.constraints);
     let region = (!pins.is_empty()).then(|| crate::constraint::Region::new(on.robot(), &pins));
+    let mut checker = sweep::Sweep::for_curve(on, worlds, p.world, &t, region.as_ref())
+        .map_err(|e| failure(on.robot(), p, e))?;
     let mut witness = None;
-    let mut last_time = None;
+    let mut last_time: Option<(f32, f32)> = None;
     for k in 0..=ticks {
         if k > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(PlanFailure::OutOfTime);
         }
-        t.remaining.as_mut().expect("retained clock").delay = (k as f32 * 0.005).min(end);
-        if let Some(at) = last_time {
-            let mut state = JointState::new(t.dof);
-            t.at(at, &mut state);
-            if !crate::cpu::contacts(
-                on.robot(),
-                on.contact_world(worlds, p.world),
-                &on.robot().fk(&state.position),
-                0.,
-            )
-            .is_empty()
-            {
-                if t.remaining.as_ref().expect("retained clock").delay >= at {
-                    // Any later release leaves the free joints at this same start at the witness.
+        let delay = (k as f32 * 0.005).min(end);
+        t.remaining.as_mut().expect("retained clock").delay = delay;
+        if let Some((at, old_delay)) = last_time {
+            let collides = |time| {
+                let mut pose = JointState::new(t.dof);
+                t.at(time, &mut pose);
+                !crate::cpu::contacts(
+                    on.robot(),
+                    on.contact_world(worlds, p.world),
+                    &on.robot().fk(&pose.position),
+                    0.,
+                )
+                .is_empty()
+            };
+            // Keep each side of the last contact fixed in turn. A witnessed penetration
+            // excludes this departure without another proof over the whole spline.
+            if collides(at) {
+                if delay >= at {
                     break;
                 }
                 continue;
             }
+            if collides(at + (delay - old_delay)) {
+                continue;
+            }
         }
-        match sweep::certify_region(on, worlds, p.world, &t, region.as_ref()) {
+        match checker.check(&t) {
             Ok(()) if t.check(on.robot(), Some(&state)).is_ok() => return Ok(t),
             Err(sweep::Failure::Collision { time, contacts }) => {
                 // Once the source rests, shifting the active arm later reproduces its contact
@@ -196,15 +211,8 @@ fn fit(
                 let immutable = time == 0.
                     || time >= end
                     || time == t.duration()
-                    || contacts.iter().any(|c| {
-                        [false, true].into_iter().any(|busy| match c {
-                            Contact::World { part, .. } => one_clock(part, busy),
-                            Contact::SelfCollision { parts, .. } => {
-                                parts.iter().all(|p| one_clock(p, busy))
-                            }
-                        })
-                    });
-                last_time = Some(time);
+                    || contacts.iter().any(invariant);
+                last_time = Some((time, delay));
                 witness = Some(failure(
                     on.robot(),
                     p,
@@ -213,6 +221,11 @@ fn fit(
                 if immutable {
                     break;
                 }
+            }
+            Err(sweep::Failure::Precision { pair, .. }) if invariant(&pair) => {
+                // Translating a whole link-world or same-clock link pair in time cannot
+                // separate its geometry. Try the next route if this one cannot be certified.
+                return Err(PlanFailure::NoSpline);
             }
             _ => {}
         }
