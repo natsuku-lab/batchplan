@@ -587,6 +587,8 @@ pub struct Robot {
     pub(crate) ee_links: Vec<usize>,
     #[cfg(feature = "plan")]
     pub(crate) independent_arms: Option<Arc<[Vec<usize>]>>,
+    #[cfg(feature = "plan")]
+    pub(crate) sweep_model: std::sync::OnceLock<Arc<crate::together::SweepModel>>,
     /// Per hand, the finger links `RobotOptions::finger_links` names, if it names any.
     fingers: Vec<Option<Vec<usize>>>,
     pub(crate) default_q: Vec<f32>,
@@ -1191,6 +1193,10 @@ impl Robot {
         self.self_pairs = self_pairs;
         self.self_link_pairs = self_link_pairs;
         self.collision_model = model;
+        #[cfg(feature = "plan")]
+        {
+            self.sweep_model = std::sync::OnceLock::new();
+        }
         Ok(())
     }
 
@@ -1299,6 +1305,10 @@ impl Robot {
             .set_collision_model(model)
             .map_err(|e| input!("{e:#}"))?;
         robot.refresh_dynamics();
+        #[cfg(feature = "plan")]
+        {
+            robot.sweep_model = std::sync::OnceLock::new();
+        }
         Ok(robot)
     }
 
@@ -1327,6 +1337,10 @@ impl Robot {
             .set_collision_model(model)
             .map_err(|e| input!("{e:#}"))?;
         robot.refresh_dynamics();
+        #[cfg(feature = "plan")]
+        {
+            robot.sweep_model = std::sync::OnceLock::new();
+        }
         Ok(robot)
     }
 
@@ -1353,6 +1367,10 @@ impl Robot {
             }
         }
         robot.refresh_dynamics();
+        #[cfg(feature = "plan")]
+        {
+            robot.sweep_model = std::sync::OnceLock::new();
+        }
         Ok(robot)
     }
 
@@ -2309,6 +2327,40 @@ impl Robot {
     // Hot in the CPU backend's inner loops: `#[inline]` keeps it inlinable whichever codegen unit
     // the caller lands in (a 20% swing on the CPU benchmark otherwise).
     #[inline]
+    /// Forward kinematics for `links` (in topological parent-before-child order), assuming all
+    /// ancestor links not in `links` already hold their transforms in `fk`.
+    #[cfg(feature = "plan")]
+    pub(crate) fn fk_subset(&self, q: &[f32], links: &[usize], fk: &mut Fk) {
+        let (rot, pos, axes) = (&mut fk.rot[..], &mut fk.pos[..], &mut fk.axis[..]);
+        let (slides, rates) = (&mut fk.slides[..], &mut fk.rate[..]);
+        for &i in links {
+            let link = &self.links[i];
+            let (prot, ppos) = link
+                .parent
+                .map_or((Mat3::IDENTITY, Vec3::ZERO), |p| (rot[p], pos[p]));
+            let jrot = prot * link.origin.rot;
+            let jpos = prot * link.origin.trans + ppos;
+            (rot[i], pos[i], axes[i], slides[i], rates[i]) = match link.joint {
+                JointKind::Fixed => (jrot, jpos, Vec3::ZERO, false, 0.0),
+                JointKind::Revolute { dof, axis, curve } => {
+                    let (angle, rate) = curve.value_and_slope(q[dof]);
+                    (
+                        jrot * Mat3::from_axis_angle(axis, angle),
+                        jpos,
+                        jrot * axis,
+                        false,
+                        rate,
+                    )
+                }
+                JointKind::Prismatic { dof, axis, curve } => {
+                    let a = jrot * axis;
+                    let (offset, rate) = curve.value_and_slope(q[dof]);
+                    (jrot, jpos + a * offset, a, true, rate)
+                }
+            };
+        }
+    }
+
     pub(crate) fn fk_into(&self, q: &[f32], fk: &mut Fk) {
         let (rot, pos, axes) = (&mut fk.rot[..], &mut fk.pos[..], &mut fk.axis[..]);
         let (slides, rates) = (&mut fk.slides[..], &mut fk.rate[..]);
@@ -2914,6 +2966,8 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         ee_links,
         #[cfg(feature = "plan")]
         independent_arms: None,
+        #[cfg(feature = "plan")]
+        sweep_model: std::sync::OnceLock::new(),
         fingers,
         default_q,
         collision_model: CollisionModel::default(),

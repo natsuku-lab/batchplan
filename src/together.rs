@@ -10,6 +10,7 @@ mod tests;
 use std::time::Instant;
 
 pub(crate) use ongoing::check_ongoing;
+pub(crate) use sweep::SweepModel;
 
 use crate::error::Result;
 use crate::{Device, PlanOptions, PlanProblem, PlanResult, Worlds, trajopt};

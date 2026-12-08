@@ -659,7 +659,7 @@ struct Stack {
 // Ryzen lost 75% to 89% wherever the function read the point's y and z in one load from the
 // caller's two stores of it, which it cannot forward.
 #[inline(always)]
-fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
+pub(crate) fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
     let p = *p;
     match *o {
         Prepared::Cuboid {
@@ -692,6 +692,13 @@ pub(crate) fn grid_gap(grid: &GridBox, p: Vec3, radius: f32) -> f32 {
         .max(0.0)
         - radius
         + grid.sunk
+}
+
+/// Signed distance from `p` to a placed distance grid.
+#[cfg(feature = "plan")]
+#[inline]
+pub(crate) fn grid_distance(g: &PlacedGrid, p: Vec3) -> f32 {
+    sdf::grid_value(&g.grid, g.rot.transpose() * (p - g.center))
 }
 
 /// Sphere `$s`'s part, at distance `$dist` from an obstacle along `$g`, of `collision`'s world
@@ -1421,29 +1428,6 @@ fn grid_run_guarded<const GRADIENT: bool>(
 /// come nearer than `within` at the configuration behind `fk` in `world`, nearest first
 /// (`Device::contacts`): `collision`'s distances, without its gates, skipping what it skips.
 pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) -> Vec<Contact> {
-    nearby(robot, world, fk, None, |_| within, |_| {})
-}
-
-#[derive(Clone, Copy)]
-#[cfg_attr(
-    not(feature = "plan"),
-    expect(dead_code, reason = "only swept checks vary the threshold by pair")
-)]
-pub(crate) enum Pair {
-    World { link: usize, grid: Option<usize> },
-    Links { index: usize, a: usize, b: usize },
-}
-
-/// Exact signed distances inside each pair's threshold. Link bounding spheres skip only
-/// pairs whose exact spheres cannot enter the requested band.
-pub(crate) fn nearby(
-    robot: &Robot,
-    world: &CpuWorld,
-    fk: &Fk,
-    pairs: Option<&[usize]>,
-    limit: impl Fn(Pair) -> f32,
-    mut unresolved: impl FnMut(usize),
-) -> Vec<Contact> {
     let centers: Vec<_> = robot
         .spheres
         .iter()
@@ -1469,10 +1453,6 @@ pub(crate) fn nearby(
                     continue;
                 }
                 let shift = world.touch.guard(k, link).unwrap_or(0.0);
-                let within = limit(Pair::World {
-                    link,
-                    grid: run.grids.then_some(j),
-                });
                 let radius = robot.link_bounds[link][3];
                 let gap = if run.grids {
                     grid_gap(&world.grids[j].bounds, bounds[link], radius)
@@ -1504,11 +1484,8 @@ pub(crate) fn nearby(
             }
         }
     }
-    for i in 0..pairs.map_or(robot.self_link_pairs.len(), <[_]>::len) {
-        let index = pairs.map_or(i, |p| p[i]);
-        let lp = &robot.self_link_pairs[index];
+    for lp in &robot.self_link_pairs {
         let (a, b) = (lp.a as usize, lp.b as usize);
-        let within = limit(Pair::Links { index, a, b });
         let reach = robot.link_bounds[a][3] + robot.link_bounds[b][3] + within.max(0.) + 1e-5;
         if bounds[a].distance_squared(bounds[b]) > reach * reach {
             continue;
@@ -1521,7 +1498,6 @@ pub(crate) fn nearby(
                 distance.min(apart - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer));
         }
         if distance < within {
-            unresolved(index);
             out.push(Contact::SelfCollision {
                 parts: [part(lp.a as usize), part(lp.b as usize)],
                 distance,

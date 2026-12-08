@@ -938,3 +938,64 @@ fn ongoing_chain_stays_flat_and_prunes_finished_tracks() {
         current = t;
     }
 }
+
+#[test]
+fn tightened_sweep_catches_grazing_mid_interval_collision() {
+    use crate::{Obstacle, Trajectory};
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let start = robot.default_q().to_vec();
+    let mut goal = start.clone();
+    goal[0] += 1.0;
+    goal[1] += 0.35;
+    let mid_q: Vec<f32> = start
+        .iter()
+        .zip(&goal)
+        .map(|(a, b)| a.midpoint(*b))
+        .collect();
+    let mut cp = start.repeat(3);
+    cp.extend_from_slice(&mid_q);
+    cp.extend(goal.repeat(3));
+    let curve = Trajectory::time(&robot, &cp, &Default::default()).unwrap();
+    // Place a small obstacle right on the hand's swept path at t = 0.3 * duration so both
+    // endpoints and t = 0.5 * duration are clear, while the continuous motion clips it by ~2 mm.
+    let hit_t = curve.duration() * 0.3;
+    let mut q_hit = vec![0.; robot.dof()];
+    curve.position_into(hit_t, &mut q_hit);
+    let fk_hit = robot.fk(&q_hit);
+    // Pick the farthest moving link that actually carries collision spheres (Panda's `ee_link`
+    // is a virtual tool site with zero spheres; its parent hand/finger links carry the spheres).
+    let link = (0..robot.links.len())
+        .rev()
+        .find(|&l| robot.sphere_ranges[l][1] > 0 && !robot.links[l].chain.is_empty())
+        .expect("moving sphere link");
+    let first_sphere = robot.sphere_ranges[link][0] as usize;
+    let sp = robot.spheres[first_sphere];
+    let center = fk_hit.rot[link] * sp.center + fk_hit.pos[link];
+    let mut world = World::default();
+    let half = 0.005;
+    // Offset radially from the base along the horizontal plane so it grazes by ~2 mm.
+    let dir = glam::Vec3::new(center.x, center.y, 0.).normalize_or_zero();
+    let box_center = center + dir * (sp.radius + half - 0.002);
+    world.add(Obstacle::cuboid(box_center, glam::Vec3::splat(half)));
+    let worlds = device.upload(&[world]).unwrap();
+    let scene = device.contact_world(&worlds, WorldId(0));
+    assert!(
+        !crate::cpu::contacts(&robot, scene, &fk_hit, 0.).is_empty(),
+        "witness at hit_t={hit_t} must genuinely collide"
+    );
+    // Verify start, end, and exact midpoint are all collision-free.
+    for t in [0., curve.duration() * 0.5, curve.duration()] {
+        let mut q = vec![0.; robot.dof()];
+        curve.position_into(t, &mut q);
+        assert!(
+            crate::cpu::contacts(&robot, scene, &robot.fk(&q), 0.).is_empty(),
+            "probe at t={t} must be clear so only continuous sweep catches the graze"
+        );
+    }
+    let result = super::sweep::certify_region(&device, &worlds, WorldId(0), &curve, None);
+    assert!(
+        matches!(result, Err(super::sweep::Failure::Collision { .. })),
+        "tightened continuous sweep must still catch the mid-interval graze, got {result:?}"
+    );
+}

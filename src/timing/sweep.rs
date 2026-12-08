@@ -127,6 +127,25 @@ impl Trajectory {
         }
     }
 
+    /// Upper bound on `|q_j(t) - q_j(mid)|` for every `t` in `[lo, hi]`, computed as
+    /// `max(travel(lo, mid), travel(mid, hi))` without heap allocations.
+    pub(crate) fn travel_from_mid(
+        &self,
+        lo: f32,
+        mid: f32,
+        hi: f32,
+        out: &mut [f64],
+        scratch: &mut [f64],
+    ) {
+        out.fill(0.);
+        scratch.fill(0.);
+        self.travel_bounds(lo, mid, out);
+        self.travel_bounds(mid, hi, scratch);
+        for (a, &b) in out.iter_mut().zip(scratch.iter()) {
+            *a = a.max(b);
+        }
+    }
+
     pub(crate) fn travel_bounds(&self, lo: f32, hi: f32, out: &mut [f64]) {
         let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
         self.native_travel_bounds_all(lo - delay, hi - delay, out);
