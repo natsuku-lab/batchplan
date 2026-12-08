@@ -141,6 +141,15 @@ pub fn scratch(name: &str) -> PathBuf {
 
 /// Independent XY carriages, each with an 11 cm collision sphere at its tool centre.
 pub fn planar_carts(bases: &[(f32, f32)], hands: Vec<String>) -> Result<Robot, batchplan::Error> {
+    carts_with_radius(bases, hands, 0.11)
+}
+
+/// Independent carriages with a supplied tool sphere radius.
+pub fn carts_with_radius(
+    bases: &[(f32, f32)],
+    hands: Vec<String>,
+    radius: f32,
+) -> Result<Robot, batchplan::Error> {
     use std::fmt::Write;
 
     let mut urdf = String::from(r#"<robot name="exchange"><link name="base"/>"#);
@@ -159,7 +168,7 @@ pub fn planar_carts(bases: &[(f32, f32)], hands: Vec<String>) -> Result<Robot, b
         .expect("writing XML to a string cannot fail");
         model
             .spheres
-            .insert(format!("cart{i}"), vec![[0.0, 0.0, 0.0, 0.11]]);
+            .insert(format!("cart{i}"), vec![[0.0, 0.0, 0.0, radius]]);
     }
     urdf.push_str("</robot>");
     Robot::from_urdf(

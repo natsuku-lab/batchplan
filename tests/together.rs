@@ -139,3 +139,224 @@ fn coordination_is_independent_of_the_batch_and_device() {
         );
     }
 }
+
+fn carts(bases: &[(f32, f32)], radius: f32) -> Robot {
+    let names = (0..bases.len()).map(|i| format!("cart{i}")).collect();
+    common::carts_with_radius(bases, names, radius).unwrap()
+}
+
+fn cart_path(robot: &Robot, arm: usize, points: &[[f32; 2]]) -> Vec<f32> {
+    let joints = robot.hand_joints(Hand(arm));
+    let mut path = Vec::new();
+    let ends = std::iter::repeat_n(&points[0], 2)
+        .chain(points)
+        .chain(std::iter::repeat_n(points.last().unwrap(), 2));
+    for q in ends {
+        let mut row = robot.default_q().to_vec();
+        for (&j, &v) in joints.iter().zip(q) {
+            row[j] = v;
+        }
+        path.extend(row);
+    }
+    path
+}
+
+fn schedule(
+    device: &Device,
+    world: World,
+    p: &Together,
+) -> Result<batchplan::Coordinated, batchplan::Conflict> {
+    let w = device.upload(&[world]).unwrap();
+    batchplan::together(device, &w, std::slice::from_ref(p))
+        .unwrap()
+        .remove(0)
+}
+
+fn between(robot: &Robot, p: &Together, arm: usize) -> glam::Vec3 {
+    let d = Device::cpu(robot).unwrap();
+    let path = schedule(&d, World::default(), p).unwrap().trajectory;
+    let mut q = batchplan::JointState::new(robot.dof());
+    let span = (path.control_points.len() / robot.dof() - 3) / 2;
+    path.at((span as f32 + 0.25) * path.knot_interval, &mut q);
+    robot.ee_pose(&q.position, Hand(arm)).position
+}
+
+#[test]
+fn thin_obstacle_between_samples_blocks_the_sweep() {
+    let r = carts(&[(0., 0.)], 0.00001);
+    let p = Together::new(vec![cart_path(&r, 0, &[[0., 0.], [0.5, 0.], [1., 0.]])]);
+    let at = between(&r, &p, 0);
+    let w = World::new(vec![batchplan::Obstacle::sphere(at, 0.00001)]);
+    for d in common::devices(&r) {
+        let c =
+            schedule(&d, w.clone(), &p).expect_err("continuous travel crosses the small sphere");
+        assert!(
+            c.contacts.iter().any(|hit| hit.distance() < 0.),
+            "the crossing has a penetrating witness"
+        );
+    }
+}
+
+#[test]
+fn touching_box_face_has_one_decision_on_both_devices() {
+    let r = carts(&[(0., 0.)], 0.);
+    let p = Together::new(vec![cart_path(&r, 0, &[[0., 0.]; 3])]);
+    let w = World::new(vec![batchplan::Obstacle::cuboid(
+        glam::Vec3::X,
+        glam::Vec3::ONE,
+    )]);
+    for d in common::devices(&r) {
+        assert!(
+            schedule(&d, w.clone(), &p).is_ok(),
+            "a point on the face has zero penetration"
+        );
+    }
+}
+
+#[test]
+fn exact_start_is_tested_before_the_first_blend() {
+    let r = carts(&[(0., 0.)], 0.);
+    let p = Together::new(vec![cart_path(&r, 0, &[[1.2, 0.], [1.25, 0.], [1.3, 0.]])]);
+    let w = World::new(vec![batchplan::Obstacle::cuboid(
+        glam::Vec3::X * 1.2,
+        glam::Vec3::new(4e-8, 0.1, 0.1),
+    )]);
+    let d = Device::cpu(&r).unwrap();
+    let c = schedule(&d, w, &p).expect_err("the exact actuator start lies inside the wall");
+    assert_eq!(c.at, [0.], "the immovable start is the witness");
+}
+
+#[test]
+fn a_curved_route_sweeps_the_attached_object() {
+    let r = carts(&[(0., 0.)], 0.00001);
+    let mut p = Together::new(vec![cart_path(
+        &r,
+        0,
+        &[[0., 0.], [0.2, 0.4], [0.7, 0.1], [1., 0.]],
+    )]);
+    let at = between(&r, &p, 0);
+    let offset = glam::Vec3::Z * 0.3;
+    let obstacle = batchplan::Obstacle::sphere(at + offset, 0.00002);
+    let d = Device::cpu(&r).unwrap();
+    let w = World::new(vec![obstacle]);
+    assert!(
+        schedule(&d, w.clone(), &p).is_ok(),
+        "the tool itself passes below the obstacle"
+    );
+    p.holding
+        .push(cargo_at(batchplan::Obstacle::sphere(offset, 0.00002)));
+    let c = schedule(&d, w, &p).expect_err("the carried sphere crosses the obstacle");
+    assert!(
+        c.contacts.iter().any(|c| matches!(
+            c,
+            Contact::World {
+                part: batchplan::RobotPart::Held(Hand(0)),
+                ..
+            }
+        )),
+        "the moving attachment is the witness"
+    );
+}
+
+fn cargo_at(object: batchplan::Obstacle) -> batchplan::Held {
+    batchplan::Held {
+        hand: Hand(0),
+        object,
+        parts: vec![],
+        grasp: batchplan::Pose::IDENTITY,
+        also: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    }
+}
+
+#[test]
+fn partners_keep_their_grasps_while_an_independent_cart_yields() {
+    let r = carts(&[(-0.5, 0.), (-0.5, 0.4), (0., -0.5)], 0.04);
+    let x = [[0., 0.], [0.5, 0.], [1., 0.]];
+    let y = [[0., 0.], [0., 0.5], [0., 1.]];
+    let mut good = Together::new(vec![
+        cart_path(&r, 0, &x),
+        cart_path(&r, 1, &x),
+        cart_path(&r, 2, &y),
+    ]);
+    let mut bar = cargo_at(batchplan::Obstacle::cuboid(
+        glam::Vec3::Y * 0.2,
+        glam::Vec3::new(0.01, 0.19, 0.01),
+    ));
+    bar.also.push(batchplan::Grip {
+        hand: Hand(1),
+        grasp: batchplan::Pose::new(glam::Vec3::Y * 0.4, glam::Quat::IDENTITY),
+    });
+    good.holding.push(bar);
+    let mut bad = good.clone();
+    bad.paths[1][0].path = cart_path(&r, 1, &[[0., 0.]; 3]);
+    let d = Device::cpu(&r).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let answers = batchplan::together(&d, &w, &[bad, good])
+        .expect("one broken grasp must not discard a neighbour's plan");
+    assert!(
+        answers[0].is_err(),
+        "the bar cannot finish with the hands separated"
+    );
+    let out = answers[1]
+        .as_ref()
+        .expect("the coupled holders can cross together");
+    assert_eq!(out.starts[0], out.starts[1], "holders depart together");
+    assert!(out.starts[2][0] > 0., "the independent cart must yield");
+}
+
+#[test]
+fn a_departure_before_the_first_midpoint_clears_two_crossings() {
+    let r = carts(&[(0., -0.2), (-0.2, 0.)], 0.015);
+    let mut a = vec![];
+    let mut b = vec![];
+    for k in 0..=100 {
+        let u = k as f32 * 0.01;
+        a.push([(u - 0.39).clamp(0., 0.55), u.min(0.4) - (u - 0.80).max(0.)]);
+        b.push([u, if k == 50 { 0.0001 } else { 0. }]);
+    }
+    let mut p = Together::new(vec![cart_path(&r, 0, &a), cart_path(&r, 1, &b)]);
+    let d = Device::cpu(&r).unwrap();
+    let first = schedule(
+        &d,
+        World::default(),
+        &Together::new(vec![p.paths[0][0].path.clone()]),
+    )
+    .unwrap();
+    let duration = first.trajectory.duration();
+    p.paths[1][0].dwell = duration * 0.10;
+    assert!(
+        schedule(&d, World::default(), &p).is_ok(),
+        "a tenth-duration delay clears both crossings"
+    );
+    p.paths[1][0].dwell = 0.;
+    let out = schedule(&d, World::default(), &p)
+        .expect("search the departures between zero and half a route");
+    assert!(
+        out.starts[1][0] > 0. && out.starts[1][0] < duration / 2.,
+        "the feasible window ends before the halfway retry"
+    );
+}
+
+#[test]
+fn another_arm_cannot_pass_through_a_dwelling_tool() {
+    let line = [[0., 0.], [0.5, 0.], [1., 0.]];
+    let r = carts(&[(0., 0.)], 0.00001);
+    let crossing = between(&r, &Together::new(vec![cart_path(&r, 0, &line)]), 0).x;
+    let r = carts(&[(crossing, 0.), (0., 0.)], 0.00001);
+    let mut p = Together::new(vec![
+        cart_path(&r, 0, &[[0., 0.], [0., 0.5], [0., 1.]]),
+        cart_path(&r, 1, &line),
+    ]);
+    p.paths[0][0].dwell = 3.;
+    let d = Device::cpu(&r).unwrap();
+    let out = schedule(&d, World::default(), &p).unwrap();
+    assert!(
+        out.starts[1][0] > 0.,
+        "the first arrival at the crossing would hit the dwelling tool"
+    );
+}
