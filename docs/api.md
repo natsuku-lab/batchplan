@@ -412,7 +412,7 @@ Guide: [live.md](live.md#live-motion).
 |---|---|
 | `FollowerOptions` | How a `Follower` checks and replans. Fields: `budget`, `lead`, `check_every`, `constraints`, `holding`, `tolerance`, `keeps`. |
 | `Keeps` | What a `Follower` keeps where the rest of its motion collides, or the robot is measured past `FollowerOptions::tolerance`: the trajectory's path, or only its goal. Variants: `Path`, `Goal`. |
-| `FollowStatus` | What a `Follower` did at a tick. Variants: `Following`, `Replanned`, `Stopping`, `Collides`, `Arrived`, `Blocked`, `Reanchored`. |
+| `FollowStatus` | What a `Follower` did at a tick. Variants: `Following`, `Replanned`, `ReplanDiscarded`, `Stopping`, `Collides`, `Arrived`, `Blocked`, `Reanchored`. |
 | `Tick` | The state to command at a tick, and what the follower did. Fields: `state`, `status`. |
 | `Follower` | Follows a trajectory as the world changes, stopping on its path, or replanning it, where the rest collides. |
 | `Follower::try_new(robot, world, trajectory, now, o)` | Follows `trajectory` in world `world` of the worlds each tick is given, from time `now` (seconds, on the caller's clock), toward where it ends. |

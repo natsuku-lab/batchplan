@@ -17,6 +17,7 @@ Pass the hand constraints and held objects in `FollowerOptions`. [Timing a path]
 |---|---|
 | `Following`, `Arrived` | Command the returned state. At arrival the robot is at rest. |
 | `Replanned { at, trajectory }` | Keep the old trajectory until the replacement takes over at `at`. Set `lead` to allow for transmission to a remote controller. |
+| `ReplanDiscarded` | Cancel the queued takeover and continue the original trajectory. |
 | `Reanchored` | Switch immediately to the trajectory from the measured state. |
 | `Stopping`, `Blocked` | Discard any pending replan. Follow the stop, or hold where blocked. A separate controller must stop locally. |
 | `Collides { at, contacts }` | The follower cannot brake clear within the limits. Invoke the controller's independent stop and inspect the contacts. |
@@ -24,9 +25,8 @@ Pass the hand constraints and held objects in `FollowerOptions`. [Timing a path]
 Resolve stopping contacts against the worlds from the tick where the stop began. A replan
 starts from the state predicted at `now + budget + lead`. A later replan supersedes an earlier one.
 An off-path measurement cancels the pending takeover even if reanchoring returns an error.
-Before takeover, `Following` can mean the detour is still pending or has been dropped.
-Stream `tick.state` to a remote controller that needs to follow that decision. The [control-loop example](../examples/control_loop.rs)
-shows a separate planning worker feeding a fixed-rate joint controller.
+The [control-loop example](../examples/control_loop.rs) shows a planning worker feeding a
+fixed-rate joint controller.
 
 ## Servoing to a moving target
 

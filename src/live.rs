@@ -113,8 +113,7 @@ impl Default for FollowerOptions {
 /// What a [`Follower`] did at a tick.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FollowStatus {
-    /// The remaining motion is clear. Before takeover this can mean the pending replan is
-    /// still clear, or that it was dropped and the original trajectory is clear.
+    /// The remaining motion is clear. Any pending replan is still scheduled.
     Following,
     /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
     /// clock), from the state the old one reaches then. Until then the follower keeps commanding
@@ -125,6 +124,8 @@ pub enum FollowStatus {
         /// The new trajectory, which begins at `at`.
         trajectory: Trajectory,
     },
+    /// The pending replan now collides. Cancel its takeover and continue the original trajectory.
+    ReplanDiscarded,
     /// No way around in time, or none sought ([`Keeps::Path`]): stopping on its path, the stop
     /// clear.
     Stopping {
@@ -165,6 +166,9 @@ impl fmt::Display for FollowStatus {
             FollowStatus::Following => write!(f, "following"),
             FollowStatus::Replanned { at, .. } => {
                 write!(f, "replanned: a new trajectory takes over at {at:.3} s")
+            }
+            FollowStatus::ReplanDiscarded => {
+                write!(f, "replan discarded, following the original trajectory")
             }
             FollowStatus::Stopping { contacts } => {
                 write!(f, "stopping on its path{}", Nearest(contacts))
@@ -338,6 +342,8 @@ impl Follower {
     /// robot will be in at `now + budget + lead`, or a controlled stop when none is found in time,
     /// the collision comes sooner or it does not replan. A tick that replans takes as long as the
     /// plan does, up to `budget`.
+    /// If a pending replan collides and the original path is clear, this tick reports
+    /// [`FollowStatus::ReplanDiscarded`] and continues on the original path.
     /// `now` is on the clock [`Follower::try_new`] was given: single precision, so count it from a
     /// recent origin.
     pub fn tick(
@@ -448,7 +454,7 @@ impl Follower {
                 None => {
                     return Ok(Tick {
                         state,
-                        status: FollowStatus::Following,
+                        status: FollowStatus::ReplanDiscarded,
                     });
                 }
             }

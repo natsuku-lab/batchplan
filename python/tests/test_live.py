@@ -95,6 +95,31 @@ def test_a_box_moved_into_its_way_is_replanned_around(tasks_robot):
     np.testing.assert_allclose(was.velocity, now.velocity, atol=1e-2)
 
 
+def test_tick_discards_a_pending_replan_when_the_original_path_clears(tasks_robot):
+    robot = tasks_robot
+    device = bp.Device.cpu(robot)
+    first = sweep(robot, device)
+    boxed = device.upload([bp.World([box_at(robot, first, 0.6 * first.duration)])])
+    follower = bp.Follower(robot, 0, first, 0.0, REPLAN.replace(budget=0.3, lead=0.1))
+    t = 0.1 * first.duration
+    replan = follower.tick(device, boxed, t).status
+    assert isinstance(replan, bp.FollowStatus.Replanned), replan
+
+    # Move the obstacle onto a fingertip on the detour, clear of the original sweep.
+    for s in np.linspace(0.0, replan.trajectory.duration, 21):
+        tip = robot.spheres(replan.trajectory.at(s).position)[-1, :3]
+        moved = device.upload([bp.World([bp.Obstacle.sphere(tip, 0.002)])])
+        if clear_along(device, moved, first):
+            break
+    else:
+        pytest.fail("the detour must leave the original sweep")
+    tick = follower.tick(device, moved, t + DT)
+    assert isinstance(tick.status, bp.FollowStatus.ReplanDiscarded), tick.status
+    assert tick.state == first.at(t + DT)
+    assert isinstance(follower.tick(device, moved, replan.at).status, bp.FollowStatus.Following)
+    assert follower.began == 0.0
+
+
 def test_a_wall_over_the_goal_stops_it_at_rest_naming_the_wall(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     first = sweep(tasks_robot, device)
