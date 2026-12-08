@@ -482,6 +482,44 @@ fn subdivide(cp: &[f32], n: usize, joints: &[usize], factor: usize) -> (Vec<f32>
     (out, count)
 }
 
+/// Times of the jerk ramp, constant acceleration and cruise of a unit rest-to-rest move.
+fn phases(v: f64, a: f64, j: f64) -> [f64; 3] {
+    let transition = a * a / j;
+    let peak = if 2.0 * transition * a / j >= 1.0 {
+        (0.5 * j.sqrt()).powf(2.0 / 3.0)
+    } else {
+        2.0 * a / ((transition * transition + 4.0 * a).sqrt() + transition)
+    };
+    let peak = peak.min(v);
+    let ramp = (peak / j).sqrt().min(a / j);
+    let steady = (peak / a - ramp).max(0.0);
+    let cruise = (1.0 / peak - 2.0 * ramp - steady).max(0.0);
+    [ramp, steady, cruise]
+}
+
+/// If every arm needs the entire synchronized duration even when its joints run alone at
+/// their limits, no arm can arrive any earlier on a representable clock.
+pub(super) fn all_at_minimum(robot: &Robot, paths: &[Vec<PathStep>], duration: f32) -> bool {
+    let n = robot.dof();
+    paths.iter().all(|steps| {
+        let path = &steps[0].path;
+        let (start, end) = (&path[..n], &path[path.len() - n..]);
+        (0..n).any(|i| {
+            let distance = (f64::from(end[i]) - f64::from(start[i])).abs();
+            if distance == 0. {
+                return false;
+            }
+            let [r, s, c] = phases(
+                f64::from(robot.max_velocity()[i]) / distance,
+                f64::from(robot.max_acceleration()[i]) / distance,
+                f64::from(robot.max_jerk()[i]) / distance,
+            );
+            let lower = 4. * r + 2. * s + c;
+            lower * (1. - 32. * f64::EPSILON) > f64::from(duration.next_down())
+        })
+    })
+}
+
 // A monotone straight path has one scalar progress coordinate. Its limits are the tightest
 // projected joint limits. Round the seven S-curve phases up to whole knots, then scale the
 // jerk so the final displacement is exactly one. Third control-point differences are jerk
@@ -523,16 +561,7 @@ fn straight(robot: &Robot, cp: &[f32], joints: &[usize], h: f32) -> Option<(Vec<
         limit(robot.max_acceleration()),
         limit(robot.max_jerk()),
     );
-    let transition = a * a / j;
-    let peak = if 2.0 * transition * a / j >= 1.0 {
-        (0.5 * j.sqrt()).powf(2.0 / 3.0)
-    } else {
-        2.0 * a / ((transition * transition + 4.0 * a).sqrt() + transition)
-    };
-    let peak = peak.min(v);
-    let ramp = (peak / j).sqrt().min(a / j);
-    let steady = (peak / a - ramp).max(0.0);
-    let cruise = (1.0 / peak - 2.0 * ramp - steady).max(0.0);
+    let [ramp, steady, cruise] = phases(v, a, j);
     let ticks = |t: f64| (t / f64::from(h)).ceil() as usize;
     let (r, s, c) = (ticks(ramp).max(1), ticks(steady), ticks(cruise));
     let mut phase = vec![0.0; 3];
@@ -569,204 +598,111 @@ fn straight(robot: &Robot, cp: &[f32], joints: &[usize], h: f32) -> Option<(Vec<
     Some((points, spans))
 }
 
-struct Trial {
-    job: usize,
-    curve: Trajectory,
-    samples: std::ops::Range<usize>,
-    first_span: usize,
-    knots: Vec<usize>,
-}
-
 pub(super) fn solve(
     device: &Device,
     worlds: &Worlds,
     jobs: &mut [Job<'_>],
     deadline: Option<Instant>,
 ) -> Result<Vec<Result<Coordinated, Rejected>>> {
+    if let [job] = jobs {
+        return Ok(vec![fit_job(device, worlds, job, deadline)]);
+    }
+    device.in_turns(jobs, |_, job| Ok(fit_job(device, worlds, job, deadline)))
+}
+
+fn fit_job(
+    device: &Device,
+    worlds: &Worlds,
+    job: &mut Job<'_>,
+    deadline: Option<Instant>,
+) -> Result<Coordinated, Rejected> {
     let robot = device.robot();
-    let n = robot.dof();
-    let mut answers = vec![None; jobs.len()];
+    let pins = crate::held::pinned(&job.problem.holding, &[]);
+    let region = (!pins.is_empty()).then(|| crate::constraint::Region::new(robot, &pins));
     loop {
-        let mut trials = Vec::new();
-        let mut states = Vec::new();
-        let mut ids = Vec::new();
-        for (i, job) in jobs.iter_mut().enumerate() {
-            if answers[i].is_some() {
-                continue;
-            }
-            if !job.direct && deadline.is_some_and(|d| Instant::now() >= d) {
-                answers[i] = Some(Err(Rejected::Uncertified));
-                continue;
-            }
-            if !job.propose() {
-                // Partial commitments can deadlock even when each entire route can run with the
-                // others parked. Check that ordering once before reporting a conflict.
-                let mut finish = 0usize;
-                for (row, track) in job.starts.iter_mut().zip(&job.tracks) {
-                    row.clear();
-                    for leg in &track.legs {
-                        let begin = finish.saturating_add(leg.dwell);
-                        row.push(begin);
-                        finish = begin.saturating_add(leg.spans);
-                    }
-                }
-                if finish >= 1 << 23 || finish as f32 * job.knot * 200. >= 1e8 {
-                    answers[i] = Some(Err(Rejected::Uncertified));
-                    continue;
-                }
-                job.serial = true;
-            }
-            let too_late = job.tracks.iter().enumerate().any(|(i, track)| {
-                let rest = &track.legs[job.starts[i].len()..];
-                let mut end = job.finish(i);
-                for leg in rest {
-                    end = (end + leg.dwell).max(job.now) + leg.spans;
-                }
-                end as f32 * job.knot > job.incumbent
-            });
-            if too_late {
-                answers[i] = Some(Err(Rejected::Uncertified));
-                continue;
-            }
-            let mut curve = job.compose();
-            // Recompute the interval on the assembled curve: subdivision rounds in f32, and
-            // several moving joints can load a torque-limited link together.
-            if job.done() {
-                let h = timing::uniform_knot(robot, &curve.control_points);
-                curve.knot_interval = curve.knot_interval.max(h);
-                match topp::Torques::held(robot, &curve.control_points, None) {
-                    Ok(Some(load)) => {
-                        curve.knot_interval = curve.knot_interval.max(load.uniform_knot())
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        answers[i] = Some(Err(Rejected::Uncertified));
-                        continue;
-                    }
-                }
-            }
-            let mut knots = Vec::new();
-            let lo = ids.len();
-            let spans = curve.time_points.len() - 3;
-            let first_span = if job.direct || job.done() { 0 } else { job.now };
-            spline::checked_spans(
-                &curve.control_points,
-                n,
-                first_span..spans,
-                (curve.knot_interval * 200.0).ceil().max(1.0) as usize,
-                0.02,
-                &mut states,
-                &mut knots,
-            );
-            if first_span == 0 {
-                states[lo * n..(lo + 1) * n].copy_from_slice(&job.start);
-            }
-            knots.push(states.len() / n);
-            states.extend_from_slice(&curve.control_points[curve.control_points.len() - n..]);
-            ids.resize(states.len() / n, job.problem.world);
-            trials.push(Trial {
-                job: i,
-                curve,
-                samples: lo..ids.len(),
-                first_span,
-                knots,
-            });
+        if !job.direct && deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Rejected::Uncertified);
         }
-        if trials.is_empty() {
-            break;
+        if !job.propose() {
+            // Partial commitments can deadlock even when each entire route can run with the
+            // others parked. Check that ordering once before reporting a conflict.
+            let mut finish = 0usize;
+            for (row, track) in job.starts.iter_mut().zip(&job.tracks) {
+                row.clear();
+                for leg in &track.legs {
+                    let begin = finish.saturating_add(leg.dwell);
+                    row.push(begin);
+                    finish = begin.saturating_add(leg.spans);
+                }
+            }
+            if finish >= 1 << 23 || finish as f32 * job.knot * 200. >= 1e8 {
+                return Err(Rejected::Uncertified);
+            }
+            job.serial = true;
         }
-        let gaps = device.clearance(worlds, &ids, &states, &[])?;
-        for Trial {
-            job: i,
-            curve,
-            samples,
-            first_span,
-            knots,
-        } in trials
-        {
-            let job = &mut jobs[i];
-            // The two endpoints are immutable only on the complete, simultaneous first trial.
-            let endpoints = [samples.start, samples.end - 1];
-            let order = endpoints.into_iter().filter(|_| job.direct).chain(samples);
-            let mut bad = None;
-            let mut rejected = None;
-            for k in order {
-                let gap = &gaps[k];
-                if gap.world.min(gap.self_collision) <= 1e-5 {
-                    let contacts = device
-                        .contacts(worlds, &ids[k..=k], &states[k * n..(k + 1) * n], 0.0, &[])?
-                        .remove(0);
-                    if !contacts.is_empty() {
-                        bad = Some((k, contacts));
-                        break;
-                    }
+        let too_late = job.tracks.iter().enumerate().any(|(i, track)| {
+            let rest = &track.legs[job.starts[i].len()..];
+            let mut end = job.finish(i);
+            for leg in rest {
+                end = (end + leg.dwell).max(job.now) + leg.spans;
+            }
+            end as f32 * job.knot > job.incumbent
+        });
+        if too_late {
+            return Err(Rejected::Uncertified);
+        }
+        let mut curve = job.compose();
+        // Recompute the interval on the assembled curve: subdivision rounds in f32, and
+        // several moving joints can load a torque-limited link together.
+        if job.done() {
+            let h = timing::uniform_knot(robot, &curve.control_points);
+            curve.knot_interval = curve.knot_interval.max(h);
+            match topp::Torques::held(robot, &curve.control_points, None) {
+                Ok(Some(load)) => {
+                    curve.knot_interval = curve.knot_interval.max(load.uniform_knot())
                 }
-                let q = &states[k * n..(k + 1) * n];
-                if job
-                    .problem
-                    .holding
-                    .iter()
-                    .any(|h| h.off_its_grasps(robot, q).is_some())
-                {
-                    rejected = Some((Rejected::Uncertified, false));
-                    break;
+                Ok(None) => {}
+                Err(_) => {
+                    return Err(Rejected::Uncertified);
                 }
             }
-            if let Some((k, contacts)) = bad {
-                let span = knots.partition_point(|&first| first <= k) - 1;
-                let u = knots.get(span + 1).map_or(0.0, |&end| {
-                    (k - knots[span]) as f32 / (end - knots[span]) as f32
-                });
-                let conflict = Conflict {
-                    contacts,
-                    at: job.progress((span + first_span) as f32 + u),
-                };
-                rejected = Some((
-                    Rejected::Collision(conflict),
-                    job.direct && endpoints.contains(&k),
-                ));
-            } else if rejected.is_none() {
-                match sweep::certify(device, worlds, job.problem.world, &curve) {
-                    Ok(()) => {}
-                    Err(sweep::Failure::Collision { time, contacts }) => {
-                        let immutable = job.direct && (time == 0. || time == curve.duration());
-                        let at = job.progress(if curve.knot_interval > 0. {
-                            time / curve.knot_interval
-                        } else {
-                            0.
-                        });
-                        rejected =
-                            Some((Rejected::Collision(Conflict { contacts, at }), immutable));
-                    }
-                    Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
-                        rejected = Some((Rejected::Uncertified, false))
-                    }
+        }
+
+        let (why, immutable) =
+            match sweep::certify_region(device, worlds, job.problem.world, &curve, region.as_ref())
+            {
+                Ok(()) if job.done() => {
+                    return curve
+                        .check(robot, None)
+                        .map(|()| job.answer(curve))
+                        .map_err(|_| Rejected::Uncertified);
                 }
+                Ok(()) => continue,
+                Err(sweep::Failure::Collision { time, contacts }) => {
+                    let immutable = job.direct && (time == 0. || time == curve.duration());
+                    let at = job.progress(if curve.knot_interval > 0. {
+                        time / curve.knot_interval
+                    } else {
+                        0.
+                    });
+                    (Rejected::Collision(Conflict { contacts, at }), immutable)
+                }
+                Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
+                    (Rejected::Uncertified, false)
+                }
+            };
+        if job.serial || immutable || job.tracks.len() == 1 {
+            return Err(why);
+        }
+        if job.direct {
+            job.direct = false;
+            for starts in &mut job.starts {
+                starts.clear();
             }
-            if let Some((why, immutable)) = rejected {
-                if job.serial || immutable || job.tracks.len() == 1 {
-                    answers[i] = Some(Err(why));
-                } else if job.direct {
-                    job.direct = false;
-                    for starts in &mut job.starts {
-                        starts.clear();
-                    }
-                } else {
-                    for &j in &job.proposed {
-                        job.starts[j].pop();
-                    }
-                }
-            } else if job.done() {
-                answers[i] = Some(if curve.check(robot, None).is_ok() {
-                    Ok(job.answer(curve))
-                } else {
-                    Err(Rejected::Uncertified)
-                });
+        } else {
+            for &j in &job.proposed {
+                job.starts[j].pop();
             }
         }
     }
-    Ok(answers
-        .into_iter()
-        .map(|a| a.expect("each finished search has an answer"))
-        .collect())
 }

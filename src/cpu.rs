@@ -431,10 +431,6 @@ pub(crate) struct CpuWorld {
         expect(dead_code, reason = "read by SIMD lanes under `plan`")
     )]
     pub(crate) bounds: Vec<BoundingSphere>,
-    #[cfg_attr(
-        not(feature = "plan"),
-        expect(dead_code, reason = "read by SIMD lanes under `plan`")
-    )]
     pub(crate) aabbs: Vec<(Vec3, Vec3)>,
     pub(crate) grids: Vec<PlacedGrid>,
     pub(crate) runs: Vec<Run>,
@@ -1425,7 +1421,7 @@ fn grid_run_guarded<const GRADIENT: bool>(
 /// come nearer than `within` at the configuration behind `fk` in `world`, nearest first
 /// (`Device::contacts`): `collision`'s distances, without its gates, skipping what it skips.
 pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) -> Vec<Contact> {
-    nearby(robot, world, fk, |_| within)
+    nearby(robot, world, fk, None, |_| within, |_| {})
 }
 
 #[derive(Clone, Copy)]
@@ -1444,7 +1440,9 @@ pub(crate) fn nearby(
     robot: &Robot,
     world: &CpuWorld,
     fk: &Fk,
+    pairs: Option<&[usize]>,
     limit: impl Fn(Pair) -> f32,
+    mut unresolved: impl FnMut(usize),
 ) -> Vec<Contact> {
     let centers: Vec<_> = robot
         .spheres
@@ -1479,7 +1477,8 @@ pub(crate) fn nearby(
                 let gap = if run.grids {
                     grid_gap(&world.grids[j].bounds, bounds[link], radius)
                 } else {
-                    obstacle_distance(&world.primitives[j], &bounds[link]).0 - radius
+                    let (lo, hi) = world.aabbs[j];
+                    (lo - bounds[link]).max(bounds[link] - hi).max_element() - radius
                 };
                 if gap - shift > within.max(0.) + 1e-5 {
                     continue;
@@ -1505,7 +1504,9 @@ pub(crate) fn nearby(
             }
         }
     }
-    for (index, lp) in robot.self_link_pairs.iter().enumerate() {
+    for i in 0..pairs.map_or(robot.self_link_pairs.len(), <[_]>::len) {
+        let index = pairs.map_or(i, |p| p[i]);
+        let lp = &robot.self_link_pairs[index];
         let (a, b) = (lp.a as usize, lp.b as usize);
         let within = limit(Pair::Links { index, a, b });
         let reach = robot.link_bounds[a][3] + robot.link_bounds[b][3] + within.max(0.) + 1e-5;
@@ -1520,6 +1521,7 @@ pub(crate) fn nearby(
                 distance.min(apart - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer));
         }
         if distance < within {
+            unresolved(index);
             out.push(Contact::SelfCollision {
                 parts: [part(lp.a as usize), part(lp.b as usize)],
                 distance,

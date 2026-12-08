@@ -172,6 +172,7 @@ impl<'a> Sweep<'a> {
         lo: f32,
         hi: f32,
         depth: u32,
+        pairs: Option<&[usize]>,
     ) -> Result<(), Failure> {
         let mid = lo.midpoint(hi);
         self.travel.fill(0.);
@@ -203,31 +204,39 @@ impl<'a> Sweep<'a> {
         }
         let check_pins =
             self.region.is_some() && (hi - lo > 0.005 || self.travel.iter().any(|&v| v > 0.02));
-        let mut near = cpu::nearby(self.robot, self.scene, fk, |pair| {
-            let bound = match pair {
-                cpu::Pair::World { link, grid } => {
-                    if motion(link) == 0. {
-                        0.
-                    } else {
-                        let (slope, rounding) = grid.map_or((1., 0.), |j| self.grid_slopes[j]);
-                        (motion(link) + pad) * slope + rounding
+        let mut remaining = Vec::new();
+        let mut near = cpu::nearby(
+            self.robot,
+            self.scene,
+            fk,
+            pairs,
+            |pair| {
+                let bound = match pair {
+                    cpu::Pair::World { link, grid } => {
+                        if motion(link) == 0. {
+                            0.
+                        } else {
+                            let (slope, rounding) = grid.map_or((1., 0.), |j| self.grid_slopes[j]);
+                            (motion(link) + pad) * slope + rounding
+                        }
                     }
-                }
-                cpu::Pair::Links { index, a, b } => {
-                    if motion(a) + motion(b) == 0. {
-                        0.
-                    } else {
-                        let [i, j] = self.relative[index];
-                        self.prefix[a][i] + self.prefix[b][j] + pad
+                    cpu::Pair::Links { index, a, b } => {
+                        if motion(a) + motion(b) == 0. {
+                            0.
+                        } else {
+                            let [i, j] = self.relative[index];
+                            self.prefix[a][i] + self.prefix[b][j] + pad
+                        }
                     }
+                };
+                if bound == 0. {
+                    0.
+                } else {
+                    (bound as f32).next_up()
                 }
-            };
-            if bound == 0. {
-                0.
-            } else {
-                (bound as f32).next_up()
-            }
-        });
+            },
+            |index| remaining.push(index),
+        );
         if near.first().is_some_and(|c| c.distance() < 0.) {
             near.retain(|c| c.distance() < 0.);
             return Err(Failure::Collision {
@@ -247,19 +256,12 @@ impl<'a> Sweep<'a> {
                     pair,
                 }));
         }
-        self.interval(curve, lo, mid, depth + 1)?;
-        self.interval(curve, mid, hi, depth + 1)
+        // A pair ruled out anywhere on the parent interval stays ruled out on both halves.
+        self.interval(curve, lo, mid, depth + 1, Some(&remaining))?;
+        self.interval(curve, mid, hi, depth + 1, Some(&remaining))
     }
 }
 
-pub(super) fn certify(
-    d: &Device,
-    w: &Worlds,
-    id: WorldId,
-    curve: &Trajectory,
-) -> Result<(), Failure> {
-    certify_region(d, w, id, curve, None)
-}
 pub(super) fn certify_region(
     d: &Device,
     w: &Worlds,
@@ -293,7 +295,7 @@ impl<'a> Sweep<'a> {
                 return Err(Failure::Collision { time, contacts });
             }
         }
-        let result = self.interval(curve, 0., curve.duration(), 0);
+        let result = self.interval(curve, 0., curve.duration(), 0, None);
         if matches!(result, Err(Failure::Precision { .. })) {
             // A near-tangent interval can reach floating-point resolution. Once that happens no
             // other interval can certify the path. Look for a named contact on the remaining

@@ -534,7 +534,7 @@ fn a_free_arm_can_yield_to_another_retained_clock() {
         ..crate::PlanProblem::new(start, outer.end())
     };
     assert!(
-        super::sweep::certify(&d, &w, WorldId(0), &outer).is_err(),
+        super::sweep::certify_region(&d, &w, WorldId(0), &outer, None).is_err(),
         "the two free carts initially cross together"
     );
     let mut plans = crate::PlanResult {
@@ -555,7 +555,7 @@ fn a_free_arm_can_yield_to_another_retained_clock() {
         t.remaining.as_ref().unwrap().delay > 0.,
         "the second cart yields"
     );
-    super::sweep::certify(&d, &w, WorldId(0), t).unwrap();
+    super::sweep::certify_region(&d, &w, WorldId(0), t, None).unwrap();
 }
 
 #[test]

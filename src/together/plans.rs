@@ -204,10 +204,21 @@ pub(crate) fn time_plans(
             .iter()
             .map(|&k| Trajectory::time(on.robot(), &result.paths[indexes[k]], &Timing::default()))
             .collect();
+        let at_minimum: Vec<_> = items
+            .iter()
+            .zip(&original)
+            .map(|(&k, t)| {
+                t.as_ref().is_ok_and(|t| {
+                    fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration())
+                })
+            })
+            .collect();
         let mut jobs = vec![];
         let mut rows = vec![];
         for (row, &k) in items.iter().enumerate() {
-            if let Ok(mut job) = Job::new(on.robot(), &requests[k]) {
+            if !at_minimum[row]
+                && let Ok(mut job) = Job::new(on.robot(), &requests[k])
+            {
                 if let Ok(t) = &original[row] {
                     job.incumbent = t.duration();
                 }
@@ -226,7 +237,8 @@ pub(crate) fn time_plans(
             .iter()
             .zip(answers)
             .zip(original)
-            .map(|((&k, answer), original)| {
+            .zip(at_minimum)
+            .map(|(((&k, answer), original), at_minimum)| {
                 let ix = indexes[k];
                 let p = &problems[ix / result.seeds];
                 let pins = held::pinned(&p.holding, &p.constraints);
@@ -241,7 +253,7 @@ pub(crate) fn time_plans(
                 });
                 let chosen = match (answer, original) {
                     (Ok(c), Ok(t)) if c.trajectory.duration() <= t.duration() => Ok(c.trajectory),
-                    (_, Ok(t)) if p.ongoing.is_none() => separate_clocks(
+                    (_, Ok(t)) if !at_minimum && p.ongoing.is_none() => separate_clocks(
                         on,
                         worlds,
                         p,
