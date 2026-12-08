@@ -8,6 +8,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Changed
+
+- Planning skips trajectory optimization when contacts confirm a blocked start or every equivalent
+  goal. `PlanResult::seeds` retains every slot, with an empty path, false validity and infinite
+  length where optimized seeds previously could contain invalid paths with measured lengths.
+
 ## [0.19.1] - 2026-12-08
 
 ### Changed
