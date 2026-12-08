@@ -15,8 +15,6 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "plan")]
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "plan")]
-use fearless_simd::dispatch;
 use glam::{DMat3, DVec3, Mat3, Vec2, Vec3};
 #[cfg(feature = "plan")]
 use rayon::Yield;
@@ -116,9 +114,7 @@ impl CpuBackend {
                 let w = worlds[start];
                 let end = start + worlds[start..].iter().take_while(|&&x| x == w).count();
                 let (world, q, c) = (&prepared[w.0], &q[start * n..end * n], &mut c[start..end]);
-                dispatch!(level, simd => {
-                    self.lanes.clearance(simd, world, q, c, scratch)
-                });
+                self.lanes.clearance_at(level, world, q, c, scratch);
                 start = end;
             }
         };
@@ -4831,9 +4827,7 @@ mod tests {
                     let mut out = vec![[0.0f32; 2]; items];
                     for (chunk_q, chunk_out) in q_batch.chunks(n * LANES).zip(out.chunks_mut(LANES))
                     {
-                        fearless_simd::dispatch!(level, simd => {
-                            lanes.clearance(simd, world, chunk_q, chunk_out, &mut lscratch)
-                        });
+                        lanes.clearance_at(level, world, chunk_q, chunk_out, &mut lscratch);
                     }
                     for (i, (&got, &expected)) in out.iter().zip(&none_smins).enumerate() {
                         assert!(
@@ -4856,14 +4850,10 @@ mod tests {
                         {
                             continue;
                         }
-                        let (k0, ka) = fearless_simd::dispatch!(level, simd => {
-                            let z = [0.0; LANES];
-                            let a = [apart; LANES];
-                            (
-                                lanes.keeps(simd, world, chunk_q, z, z, None, &mut lscratch),
-                                lanes.keeps(simd, world, chunk_q, z, a, None, &mut lscratch),
-                            )
-                        });
+                        let z = [0.0; LANES];
+                        let a = [apart; LANES];
+                        let k0 = lanes.test_keeps(level, world, chunk_q, z, z, None, &mut lscratch);
+                        let ka = lanes.test_keeps(level, world, chunk_q, z, a, None, &mut lscratch);
                         let exp0 = chunk_ref.iter().all(|&s| s > 0.0);
                         let expa = chunk_ref.iter().all(|&s| s > apart);
                         assert_eq!((k0, ka), (exp0, expa), "{label}: lanes keeps mismatch");
