@@ -39,6 +39,7 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 cargo add batchplan
 cargo add batchplan --features usd              # robots and scenes from OpenUSD
 cargo add batchplan-miru --rename miru          # objects in depth images
+cargo add batchplan-data --features lerobot     # LeRobot training datasets
 pip install batches                             # Python: `import batchplan`
 ```
 

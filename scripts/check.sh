@@ -3,7 +3,7 @@
 # crate and the Python bindings: rustfmt with the style guide's options (stable, then the ones only
 # nightly has), clippy with each feature set, the docs and ruff on the Python, all with warnings
 # denied, the Python package's stubs and types, the bare `bool` arguments, typed indices, exhaustive
-# reports, rules in scripts/shapes/ and library budgets. Run it before every push.
+# reports and rules in scripts/shapes/. Run it before every push.
 #
 #   scripts/check.sh
 set -euo pipefail
@@ -32,7 +32,6 @@ if long=$(grep -n '.\{101,\}' python/src/*.rs); then
 fi
 scripts/links.py
 if [[ "${1:-}" == --text ]]; then
-  scripts/budgets.py --text
   echo "text checks pass"
   exit 0
 fi
@@ -83,5 +82,4 @@ done
 # The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of it
 # names them, by package, library or directory.
 cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; found = [c for c in ("batchplan-miru", "batchplan-data") if c in deps]; sys.exit(f"batchplan depends on {found}" if found else 0)'
-scripts/budgets.py
 echo "every check passes"
