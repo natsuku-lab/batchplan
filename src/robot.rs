@@ -585,6 +585,8 @@ pub struct Robot {
     pub(crate) has_clusters: bool,
     /// Links whose frames are the IK target frames, one per hand.
     pub(crate) ee_links: Vec<usize>,
+    #[cfg(feature = "plan")]
+    pub(crate) independent_arms: Option<Arc<[Vec<usize>]>>,
     /// Per hand, the finger links `RobotOptions::finger_links` names, if it names any.
     fingers: Vec<Option<Vec<usize>>>,
     pub(crate) default_q: Vec<f32>,
@@ -886,6 +888,13 @@ impl Robot {
         robot.refresh_dynamics();
         #[cfg(feature = "plan")]
         {
+            if robot.hands() > 2 && !robot.hands_share_joints() {
+                robot.independent_arms = Some(
+                    (0..robot.hands())
+                        .map(|h| robot.hand_joints(Hand(h)))
+                        .collect(),
+                );
+            }
             robot.reach = (0..robot.hands()).map(|h| robot.chain_reach(h)).collect();
         }
         Ok(robot)
@@ -1727,13 +1736,11 @@ impl Robot {
     /// solves their targets as one system.
     #[cfg(feature = "plan")]
     pub(crate) fn hands_share_joints(&self) -> bool {
-        let joints: Vec<Vec<usize>> = (0..self.hands())
-            .map(|h| self.hand_joints(Hand(h)))
-            .collect();
-        joints.iter().enumerate().any(|(h, a)| {
-            joints[h + 1..]
-                .iter()
-                .any(|b| a.iter().any(|j| b.contains(j)))
+        self.ee_links.iter().enumerate().any(|(h, &a)| {
+            self.ee_links[h + 1..].iter().any(|&b| {
+                self.chain(a)
+                    .any(|(_, j)| self.chain(b).any(|(_, k)| k == j))
+            })
         })
     }
 
@@ -2905,6 +2912,8 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         cluster_ranges: vec![],
         has_clusters: false,
         ee_links,
+        #[cfg(feature = "plan")]
+        independent_arms: None,
         fingers,
         default_q,
         collision_model: CollisionModel::default(),

@@ -72,7 +72,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-A robot has one hand per `ee_links` entry, `Hand(0)` first; with none given, its one hand is the link with the most actuated joints above it. Joints are numbered breadth first, so two arms' joints interleave: `robot.hand_joints(hand)` tells them apart. IK gives each hand a target or none, and a plan moves every joint at once, so two arms arrive together.
+A robot has one hand per `ee_links` entry, `Hand(0)` first; with none given, its one hand is the link with the most actuated joints above it. Joints are numbered breadth first, so two arms' joints interleave: `robot.hand_joints(hand)` tells them apart. IK takes a target or none for each hand. A [plan](planning.md) gives one path for the whole robot, including arms that wait.
 
 **A hand's frame** has z out of the hand, along the fingers, which close along y. `grasps`, `pick`, `place`, `handover` and `tip` rely on it; `solve_ik`, `plan` and `follow` take any pose. Where a description's tool frame points another way, as an MJCF site with x along the fingers, add a frame rather than edit the file: `RobotOptions::frames` takes `Frame { name, parent, pose }`, fixed to a link, a site or another frame, and `ee_links` names it. `qualify` says which way each hand's fingers point ([qualifying a robot](#qualifying-a-robot)).
 

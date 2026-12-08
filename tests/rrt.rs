@@ -559,3 +559,82 @@ fn optimized_seeds_keep_their_links_apart() {
         );
     }
 }
+
+/// Three carriages exchange corners of a triangle. Every individual destination is occupied
+/// until its neighbour leaves, and a post across each side blocks their straight-line motion.
+/// A fourth carriage has a clear first move which leaves the exchange blocked.
+#[test]
+fn occupied_goals_require_arms_to_move_together() {
+    let corners = [(-0.5, -0.3), (0.5, -0.3), (0.0, 0.55)];
+    let bases = [corners[0], corners[1], corners[2], (4.0, 0.0)];
+    let hands = (0..bases.len()).map(|i| format!("cart{i}")).collect();
+    let robot = common::planar_carts(&bases, hands).unwrap();
+    let mut posts = vec![];
+    for (i, &(x, y)) in corners.iter().enumerate() {
+        let (nx, ny) = corners[(i + 1) % corners.len()];
+        posts.push(Obstacle::sphere(
+            Vec3::new((x + nx) / 2.0, (y + ny) / 2.0, 0.0),
+            0.13,
+        ));
+    }
+    let device = Device::cpu_threads(&robot, 1).unwrap();
+    let worlds = device.upload(&[World::new(posts)]).unwrap();
+    let start = robot.default_q();
+    let mut goal = start.to_vec();
+    for (i, &(x, y)) in corners.iter().enumerate() {
+        let (nx, ny) = corners[(i + 1) % corners.len()];
+        let mut alone = start.to_vec();
+        for (j, v) in robot.hand_joints(Hand(i)).into_iter().zip([nx - x, ny - y]) {
+            alone[j] = v;
+            goal[j] = v;
+        }
+        assert!(
+            !device
+                .contacts(&worlds, &[WorldId(0)], &alone, 0.0, &[])
+                .unwrap()[0]
+                .is_empty(),
+            "the waiting neighbour must occupy carriage {i}'s goal"
+        );
+    }
+    let fourth = robot.hand_joints(Hand(3));
+    let mut opening = start.to_vec();
+    opening[fourth[0]] += 0.15;
+    goal[fourth[0]] = opening[fourth[0]];
+    assert!(
+        device
+            .contacts(&worlds, &[WorldId(0)], &opening, 0.0, &[])
+            .unwrap()[0]
+            .is_empty(),
+        "the fourth carriage has room on its own rail"
+    );
+    let problem = PlanProblem {
+        hold: vec![fourth[1]],
+        ..PlanProblem::new(start, &goal)
+    };
+    let bends = PlanOptions {
+        max_samples: 0,
+        ..Default::default()
+    };
+    let direct = batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &bends).unwrap();
+    assert!(
+        matches!(direct.at(0), Err(batchplan::PlanFailure::NoPath)),
+        "straight lines and bends must leave the coupled exchange blocked"
+    );
+    let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
+    let path = result
+        .at(0)
+        .expect("a coupled motion can exchange the corners")
+        .path;
+    let trajectory = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+    assert_eq!(trajectory.end(), goal, "every cart must reach its corner");
+    let states = trajectory
+        .sample(64.0 / trajectory.knot_interval)
+        .unwrap()
+        .positions;
+    let ids = vec![WorldId(0); states.len() / robot.dof()];
+    let contacts = device.contacts(&worlds, &ids, &states, 0.0, &[]).unwrap();
+    assert!(
+        contacts.iter().all(Vec::is_empty),
+        "the carts must pass each other and the posts"
+    );
+}

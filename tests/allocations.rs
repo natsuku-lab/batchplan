@@ -206,3 +206,42 @@ fn torque_into_does_not_allocate_and_tracks_robot_mutations() {
         );
     }
 }
+
+/// Additional hand frames on a blocked shared chain leave the composite search and all of its
+/// allocations intact. Count on the one thread that actually runs the search.
+#[cfg(feature = "plan")]
+#[test]
+fn declining_arm_order_on_shared_joints_allocates_nothing() {
+    let count = |names: &[&str]| {
+        let robot = common::planar_carts(
+            &[(0.0, 0.0)],
+            names.iter().map(|s| (*s).to_owned()).collect(),
+        )
+        .unwrap();
+        let device = Device::cpu_threads(&robot, 1).unwrap();
+        let world = World::new(vec![Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.1, 2.0, 0.2))]);
+        let worlds = device.upload(&[world]).unwrap();
+        let problems = [batchplan::PlanProblem::new(vec![-0.5, 0.0], vec![0.5, 0.0])];
+        let options = PlanOptions {
+            max_samples: 12,
+            ..Default::default()
+        };
+        let solve = || {
+            let plans = batchplan::plan(&device, &worlds, &problems, &options).unwrap();
+            assert!(
+                matches!(plans.at(0), Err(batchplan::PlanFailure::NoPath)),
+                "the wall spans the rail"
+            );
+        };
+        device.install(solve);
+        device.install(|| allocations(solve))
+    };
+    let one = count(&["cart0"]);
+    for frames in [&["cart0", "rail0"][..], &["cart0", "rail0", "base"]] {
+        assert_eq!(
+            count(frames),
+            one,
+            "a shared hand frame must not allocate in the search"
+        );
+    }
+}

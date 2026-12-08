@@ -18,6 +18,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 ### Changed
 
 - **Breaking:** Match `FollowStatus::ReplanDiscarded` to cancel a queued replan and continue the original trajectory.
+- **Breaking:** `plan` rejects nonzero start velocity or acceleration on a held joint.
+
+- `plan` can find a whole-robot path by moving three or more independent arms in turn.
 - Tool paths that carry an object with several hands reuse forward kinematics when checking each
   hand’s grasp along the path.
 - **Breaking:** input errors have new wording, and callers matching their text must update.

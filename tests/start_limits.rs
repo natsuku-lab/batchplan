@@ -164,6 +164,21 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         .zip(common::devices(&strict))
     {
         let worlds = device.upload(&[World::default()]).unwrap();
+        for (velocity, acceleration) in [(0.1, 0.0), (0.0, -0.1)] {
+            let mut moving = motion.clone();
+            moving.velocity[hinge] = velocity;
+            moving.acceleration[hinge] = acceleration;
+            let still = PlanProblem {
+                hold: vec![hinge],
+                start_motion: Some(moving),
+                ..PlanProblem::new(corrected.as_slice(), corrected.as_slice())
+            };
+            let result = batchplan::plan(&device, &worlds, &[still], &o);
+            assert!(
+                matches!(result, Err(Error::Input(ref message)) if message.contains("hinge")),
+                "holding a moving hinge must identify it as invalid input"
+            );
+        }
         let strict_worlds = strict.upload(&[World::default()]).unwrap();
         let strict_result = batchplan::plan(&strict, &strict_worlds, &problems, &o);
         let detail = format!(

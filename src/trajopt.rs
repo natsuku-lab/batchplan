@@ -26,7 +26,7 @@ use crate::held::{self, Held};
 use crate::ik::{self, HandResidual, IkProblem, IkResult, IkSettings, Missing, Seeds, Verdict};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
-use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
+use crate::rrt::{self, Ahead, Connect, End, Priority, RrtOptions, RrtProblem, Sampling};
 use crate::shortcut::{self, ShortcutOptions, Simplify};
 use crate::spline;
 use crate::timing::{JointState, Trajectory};
@@ -44,8 +44,8 @@ pub struct PlanOptions {
     pub seeds: usize,
     /// B-spline control points per path, including the three pinned at each end (at least 7). A
     /// searched path that no spline this size follows, fitted or repaired, is fitted again with
-    /// twice as many (one found near the straight line is searched again first), while fewer are
-    /// free than the path has waypoints. Optimized seeds keep this count.
+    /// twice as many while fewer are free than the path has waypoints. A search near the straight
+    /// line can also retry over the joint ranges. Optimized seeds keep this count.
     pub control_points: usize,
     /// Requested distance from world obstacles (meters), 1 cm by default. The search first tries
     /// 1.5 times this distance and shortcuts try the requested distance. If a spline cannot keep
@@ -54,9 +54,11 @@ pub struct PlanOptions {
     /// On cuRobo's Panda spheres, which leave up to 18 mm of mesh uncovered, 1 cm clears the
     /// meshes on 93% of the benchmark paths and zero on 57% (see the benchmarks).
     pub clearance: f32,
-    /// Samples drawn from the joint ranges without clearance, 10,000 by default. The initial
-    /// clearance search gets up to `min(max_samples, 500)` additional samples. Samples near the
-    /// straight line are extra. Zero tries only straight lines and their bends.
+    /// Samples per search without clearance, 10,000 by default. An arm order and its composite
+    /// continuation share the allowance. Each joint-range sample costs one, and each arm probe or
+    /// move costs at least one. The initial clearance search gets up to `min(max_samples, 500)`
+    /// additional samples. Samples near the straight line are extra. Zero tries only straight lines
+    /// and bends. A joint-range retry after failed fitting starts a fresh search.
     pub max_samples: usize,
     /// Seed of the plan's random choices: where the search's samples start in their Halton
     /// sequence, the optimization seeds' random via points, and the starting configurations of
@@ -259,6 +261,7 @@ pub struct PlanProblem {
     /// Where the path ends: a configuration, or poses of the hands, which `plan` solves IK for.
     pub goal: Goal,
     /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at rest.
+    /// Held joints must have zero velocity and acceleration.
     /// The path's first three control points then continue that motion, and
     /// [`crate::Trajectory::time`] times it from there ([`crate::Timing::start`]).
     pub start_motion: Option<StartMotion>,
@@ -461,8 +464,8 @@ pub enum PlanFailure {
         /// measured at the reaching seed nearest the poses in that solve and all read `converged`.
         hands: Vec<HandResidual>,
     },
-    /// The search drew every sample it may ([`PlanOptions::max_samples`]) without joining the
-    /// start to the goal: the way is blocked, or too narrow for the samples given.
+    /// The search exhausted its samples or the arm orders it could connect without finding a
+    /// collision-free route from start to goal (see [`PlanOptions::max_samples`]).
     NoPath,
     /// A path was found, but no spline along it (fitted, repaired, or with more control points)
     /// checked collision-free, or followed the start's motion.
@@ -931,6 +934,15 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
                 m.velocity.len() == n && m.acceleration.len() == n,
                 "problem {pi}: the start motion needs {n} velocities and accelerations"
             );
+            for &j in &p.hold {
+                ensure_input!(
+                    m.velocity[j] == 0.0 && m.acceleration[j] == 0.0,
+                    "problem {pi}: held joint {j} ({}) has start velocity {} and acceleration {}",
+                    robot.joint_names()[j],
+                    m.velocity[j],
+                    m.acceleration[j]
+                );
+            }
             let within = |v: &[f32], limits: &[f32]| {
                 v.iter()
                     .zip(limits)
@@ -1128,12 +1140,15 @@ const KEEP_ITERATIONS: usize = 500;
 /// a corner into an obstacle, or cannot follow the start motion), the first is optimized for
 /// `REPAIR_ITERATIONS` steps on the same thread and checked again. If that fails too, a path found
 /// near the straight line is searched again without the tube, and the last path's splines get
-/// twice the control points, both running again (`Fitting::grow`).
+/// twice the control points, both running again (`Fitting::grow`). For an ordered path at full
+/// density, the joint-range retry can supply a different route before the last repair.
 struct Planning<'call> {
     robot: &'call Robot,
     problem: &'call PlanProblem,
     o: &'call PlanSettings,
     phase: Phase<'call>,
+    /// The last ordered fit and its optimizer seed, resumed if the joint-range search also fails.
+    deferred: Option<(Box<Fitting<'call>>, Option<Vec<f32>>)>,
     /// The shortest valid spline and its length.
     chosen: Option<(Vec<f32>, f32)>,
     /// The spline optimization starts from, with its seeds' control points: the chosen one if it
@@ -1142,6 +1157,10 @@ struct Planning<'call> {
     /// Whether the search found its path after sampling the tube around the straight line; if no
     /// spline follows that path, the problem is searched again without the tube.
     near_line: bool,
+    /// Whether the waypoints came from the disjoint arms moving in turn.
+    ordered: bool,
+    /// Probe count when the robot-only interference probe already cleared every move.
+    interference_clear: Option<usize>,
     /// Whether the straight line between the path's ends, if simplification leaves only that, has
     /// been checked keeping what a spline along it must; that spline then needs no check.
     line_checked: bool,
@@ -1158,10 +1177,18 @@ struct Planning<'call> {
 enum Phase<'call> {
     /// RRT-Connect keeping the clearance first (if any), then without it.
     Search(Box<Connect<'call>>, bool),
+    /// Disjoint arms moved in turn, keeping the interrupted search to resume if no order works.
+    Order(Box<Order<'call>>),
     Simplify(Box<Simplify<'call>>),
     Fitting(Box<Fitting<'call>>),
     Repair(Box<Repair<'call>>),
     Done,
+}
+
+struct Order<'call> {
+    connect: Box<Connect<'call>>,
+    priority: Box<Priority<'call>>,
+    keeping: bool,
 }
 
 /// A stuck spline under repair: optimized a round at a time, its held joints put back and checked
@@ -1193,9 +1220,12 @@ impl<'call> Planning<'call> {
             problem,
             o,
             phase,
+            deferred: None,
             chosen: None,
             start: None,
             near_line: false,
+            ordered: false,
+            interference_clear: None,
             line_checked: false,
             ahead,
             region: (!problem.constraints.is_empty())
@@ -1203,6 +1233,54 @@ impl<'call> Planning<'call> {
             found: false,
             blocked: None,
         }
+    }
+
+    fn repair(&mut self, fit: Box<Fitting<'call>>) {
+        let points = fit.first.len() / self.robot.dof();
+        self.phase = Phase::Repair(Box::new(Repair {
+            optimizer: PathOptimizer::new(
+                self.robot,
+                points,
+                &repairing(self.o),
+                self.region
+                    .as_ref()
+                    .map(|_| Arc::new(Region::inset(self.robot, &self.problem.constraints))),
+            ),
+            spline: fit.first.clone(),
+            rounds: 0,
+            keep: fit.keeps.last().expect("splines keep a clearance").clone(),
+            optimized: false,
+            checking: None,
+            fit,
+        }));
+    }
+
+    fn finish_search(&mut self, path: Option<Vec<f32>>, keeping: bool, blocked: Option<End>) {
+        // Simplification cuts a path down to the straight line between its ends only once that
+        // line is free keeping the shortcuts' clearance, which splines keep first. A straight line
+        // the search found covers it while keeping a clearance that covers the shortcuts', from
+        // the same ends (a single goal).
+        self.line_checked = path.as_ref().is_some_and(|path| {
+            path.len() > 2 * self.robot.dof()
+                || (keeping
+                    && covers_splines(&self.o.rrt, &self.o.shortcut)
+                    && search_goals(self.robot, self.problem).len() == 1)
+        });
+        self.ahead.finish();
+        self.found |= path.is_some();
+        self.blocked = blocked;
+        self.phase = match path {
+            Some(path) => Phase::Simplify(Box::new(Simplify::new(
+                self.problem.world.0,
+                self.robot.dof(),
+                path,
+                &self.o.shortcut,
+                self.region.is_some().then(|| {
+                    Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
+                }),
+            ))),
+            None => Phase::Done,
+        };
     }
 
     /// Where planning stopped, for a problem left without a valid spline: still running when the
@@ -1243,16 +1321,11 @@ fn searching<'call>(
         ..o.rrt
     };
     let options = if keeping { &first } else { &o.rrt };
-    Phase::Search(
-        Box::new(Connect::new(
-            robot,
-            &search,
-            options,
-            sampling,
-            ahead.clone(),
-        )),
-        keeping,
-    )
+    let mut connect = Connect::new(robot, &search, options, sampling, ahead.clone());
+    if robot.independent_arms.is_some() {
+        connect.pause_before_sample();
+    }
+    Phase::Search(Box::new(connect), keeping)
 }
 
 /// Whether an edge the search checks keeping its clearance also keeps what the shortcuts' does: at
@@ -1328,11 +1401,12 @@ fn next_fit(
                 continue;
             }
         }
+        let resolution = fit.spacing(o, Some(&fit.keeps[fit.round]));
         spline::checked(
             &fit.spline,
             n,
             k,
-            o.shortcut.resolution,
+            resolution,
             &mut fit.dense,
             &mut fit.starts,
         );
@@ -1446,12 +1520,24 @@ struct Fitting<'call> {
     /// The first spline at the current count, the smoothed path spread out, which a repair starts
     /// from.
     first: Vec<f32>,
+    /// An ordered path can bring waiting arms into motion together during smoothing. With zero
+    /// inter-link margin the fourfold density catches a 23 µm graze on the eight-Panda rig.
+    ordered: bool,
     /// Each spline a moving start's fit has timed, with whether that timing was thorough and
     /// whether the spline runs from the start (`runs_from_start_once`).
     timed: Vec<(Vec<u32>, bool, bool)>,
 }
 
 impl Fitting<'_> {
+    /// With no inter-link margin the fit and its repair need the same dense collision check.
+    fn spacing(&self, o: &PlanSettings, keep: Option<&Keep>) -> f32 {
+        if self.ordered && keep.is_none_or(|k| k.apart == 0.0) {
+            o.shortcut.resolution / 4.0
+        } else {
+            o.shortcut.resolution
+        }
+    }
+
     /// The smoothed path spread out at the current count, continuing `problem`'s start motion if it
     /// has one, as the spline under check and `first`, no waypoint pinned.
     fn spread(&mut self, robot: &Robot, problem: &PlanProblem) {
@@ -1473,11 +1559,15 @@ impl Fitting<'_> {
         self.first.clone_from(&self.spline);
     }
 
+    fn can_grow(&self, n: usize) -> bool {
+        self.at.len() - 6 < self.paths[0].len().max(self.paths[1].len()) / n
+    }
+
     /// Twice the control points, from the first round and path on, while fewer are free (between
     /// the three at each end) than the longer path has waypoints; false once as many are.
     fn grow(&mut self, robot: &Robot, problem: &PlanProblem) -> bool {
         let (n, points) = (robot.dof(), self.at.len());
-        if points - 6 >= self.paths[0].len().max(self.paths[1].len()) / n {
+        if !self.can_grow(n) {
             return false;
         }
         self.spline = vec![0.0; 2 * points * n];
@@ -1566,41 +1656,68 @@ impl Search for Planning<'_> {
                     if let Some(query) = connect.request(buffer) {
                         return Some(query);
                     }
+                    if connect.awaiting_order() {
+                        if let Some(count) = self.interference_clear {
+                            let budget = connect.remaining_iterations();
+                            let spent = if budget < 2 {
+                                0
+                            } else {
+                                count.min(budget - budget.div_ceil(3))
+                            };
+                            connect.resume_sampling(spent);
+                            continue;
+                        }
+                        if let Some(priority) =
+                            Priority::new(self.robot, connect, self.o.rrt.rng_seed)
+                        {
+                            let Phase::Search(connect, keeping) =
+                                std::mem::replace(&mut self.phase, Phase::Done)
+                            else {
+                                unreachable!()
+                            };
+                            self.phase = Phase::Order(Box::new(Order {
+                                connect,
+                                priority,
+                                keeping,
+                            }));
+                            continue;
+                        }
+                        connect.resume_sampling(0);
+                        continue;
+                    }
                     if connect.path.is_none() && *keeping {
                         connect.relax(self.o.rrt.max_iterations);
                         *keeping = false;
                         continue;
                     }
+                    self.ordered = false;
                     self.near_line = connect.path.is_some() && connect.sampled_tube();
-                    // Simplification cuts a path down to the straight line between its ends only
-                    // once that line is free keeping the shortcuts' clearance, which splines keep
-                    // first. A straight line the search found covers it while keeping a clearance
-                    // that covers the shortcuts', from the same ends (a single goal).
-                    self.line_checked = connect.path.as_ref().is_some_and(|path| {
-                        path.len() > 2 * self.robot.dof()
-                            || (*keeping
-                                && covers_splines(&self.o.rrt, &self.o.shortcut)
-                                && search_goals(self.robot, self.problem).len() == 1)
-                    });
-                    self.ahead.finish();
-                    self.found |= connect.path.is_some();
-                    self.blocked = connect.blocked();
-                    self.phase = match connect.path.take() {
-                        Some(path) => Phase::Simplify(Box::new(Simplify::new(
-                            self.problem.world.0,
-                            self.robot.dof(),
-                            path,
-                            &self.o.shortcut,
-                            self.region.is_some().then(|| {
-                                Projector::new(
-                                    self.robot,
-                                    &self.problem.constraints,
-                                    &self.problem.hold,
-                                )
-                            }),
-                        ))),
-                        None => Phase::Done,
+                    let keeping = *keeping;
+                    let path = connect.path.take();
+                    let blocked = connect.blocked();
+                    self.finish_search(path, keeping, blocked);
+                }
+                Phase::Order(order) => {
+                    if let Some(query) = order.priority.request(buffer) {
+                        return Some(query);
+                    }
+                    let Phase::Order(mut order) = std::mem::replace(&mut self.phase, Phase::Done)
+                    else {
+                        unreachable!()
                     };
+                    if let Some(path) = order.priority.take_path() {
+                        self.ordered = true;
+                        self.near_line =
+                            order.connect.sampled_tube() || order.priority.sampled_tube();
+                        let blocked = order.connect.blocked();
+                        self.finish_search(Some(path), order.keeping, blocked);
+                    } else {
+                        if order.keeping {
+                            self.interference_clear = order.priority.interference_clear();
+                        }
+                        order.connect.resume_sampling(order.priority.spent());
+                        self.phase = Phase::Search(order.connect, order.keeping);
+                    }
                 }
                 Phase::Simplify(simplify) => {
                     if let Some(query) = simplify.request(buffer) {
@@ -1619,6 +1736,7 @@ impl Search for Planning<'_> {
                         .collect();
                     let mut fit = Fitting {
                         paths: [smooth, short],
+                        ordered: self.ordered,
                         keeps,
                         round: 0,
                         path: 0,
@@ -1665,23 +1783,11 @@ impl Search for Planning<'_> {
                     else {
                         unreachable!()
                     };
-                    let points = fit.first.len() / self.robot.dof();
-                    self.phase = Phase::Repair(Box::new(Repair {
-                        optimizer: PathOptimizer::new(
-                            self.robot,
-                            points,
-                            &repairing(self.o),
-                            self.region.as_ref().map(|_| {
-                                Arc::new(Region::inset(self.robot, &self.problem.constraints))
-                            }),
-                        ),
-                        spline: fit.first.clone(),
-                        rounds: 0,
-                        keep: fit.keeps.last().expect("splines keep a clearance").clone(),
-                        optimized: false,
-                        checking: None,
-                        fit,
-                    }));
+                    if fit.ordered && self.near_line && !fit.can_grow(self.robot.dof()) {
+                        self.deferred = Some((fit, self.start.take()));
+                        continue;
+                    }
+                    self.repair(fit);
                 }
                 // Not yet optimized: `optimize` hands the spline over first.
                 Phase::Repair(repair) if !repair.optimized => return None,
@@ -1698,7 +1804,7 @@ impl Search for Planning<'_> {
                         &spline,
                         n,
                         k,
-                        self.o.shortcut.resolution,
+                        repair.fit.spacing(self.o, keep.as_deref()),
                         &mut dense,
                         &mut starts,
                     );
@@ -1715,6 +1821,7 @@ impl Search for Planning<'_> {
                 // without the tube would run.
                 Phase::Done if self.chosen.is_none() && self.near_line => {
                     self.near_line = false;
+                    self.interference_clear = None;
                     self.phase = searching(
                         self.robot,
                         self.problem,
@@ -1722,6 +1829,11 @@ impl Search for Planning<'_> {
                         Sampling::JointRanges,
                         &self.ahead,
                     );
+                }
+                Phase::Done if self.chosen.is_none() => {
+                    let (fit, start) = self.deferred.take()?;
+                    self.start = start;
+                    self.repair(fit);
                 }
                 Phase::Done => return None,
             }
@@ -1731,6 +1843,7 @@ impl Search for Planning<'_> {
     fn answer(&mut self, answer: usize) {
         match &mut self.phase {
             Phase::Search(connect, _) => connect.answer(answer),
+            Phase::Order(order) => order.priority.answer(answer),
             Phase::Simplify(simplify) => simplify.answer(answer),
             Phase::Fitting(fit) => {
                 let n = self.robot.dof();
@@ -1766,9 +1879,9 @@ impl Search for Planning<'_> {
                     else {
                         unreachable!()
                     };
-                    // A path found near the straight line is searched again first (`Phase::Done`).
+                    // An ordered path may need extra controls for the turns between arms.
                     let mut fit = repair.fit;
-                    if !self.near_line && fit.grow(self.robot, self.problem) {
+                    if (!self.near_line || fit.ordered) && fit.grow(self.robot, self.problem) {
                         self.phase = Phase::Fitting(fit);
                     }
                 }
@@ -2630,6 +2743,7 @@ mod tests {
         });
         let points = o.control_points;
         let mut fit = Fitting {
+            ordered: false,
             paths: [path.clone(), path],
             keeps: vec![keep],
             round: 0,
@@ -2678,6 +2792,47 @@ mod tests {
                 "pin {pin} at {w}: the check stops short"
             );
         }
+        fit.ordered = true;
+        fit.spread(&robot, &problem);
+        let expected = next_fit(&robot, &problem, &o, &mut fit, &mut buffer)
+            .unwrap()
+            .edges;
+        let mut coarse = vec![];
+        spline::checked(
+            &fit.first,
+            n,
+            o.validate_substeps,
+            o.shortcut.resolution,
+            &mut coarse,
+            &mut vec![],
+        );
+        assert!(
+            expected.len() > coarse.len(),
+            "the fit must test points between ordinary samples"
+        );
+        let mut planning = Planning::new(&robot, &problem, &o, Arc::default());
+        planning.near_line = true;
+        planning.phase = Phase::Fitting(Box::new(fit));
+        let mut retried = false;
+        while planning.request(&mut buffer).is_some() {
+            retried |= matches!(planning.phase, Phase::Search(..));
+            planning.answer(0);
+        }
+        assert!(
+            retried,
+            "the sampled path must try joint ranges before its last repair"
+        );
+        assert!(
+            planning.optimize().is_some(),
+            "failed fits must reach repair"
+        );
+        let repaired = planning
+            .request(&mut buffer)
+            .expect("repair checks the optimizer's spline");
+        assert!(
+            repaired.edges == expected,
+            "repair of the same spline lost margin-free samples"
+        );
     }
 
     /// The splines double their control points while fewer are free than the longer of the two
@@ -2697,6 +2852,7 @@ mod tests {
             let problem =
                 PlanProblem::new(smooth[..n].to_vec(), smooth[smooth.len() - n..].to_vec());
             let mut fit = Fitting {
+                ordered: false,
                 paths: [smooth.clone(), short],
                 keeps: vec![],
                 round: 1,
