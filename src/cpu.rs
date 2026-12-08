@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "plan")]
 use fearless_simd::dispatch;
-use glam::{Mat3, Vec2, Vec3};
+use glam::{DMat3, DVec3, Mat3, Vec2, Vec3};
 #[cfg(feature = "plan")]
 use rayon::Yield;
 use rayon::prelude::*;
@@ -165,10 +165,6 @@ pub(crate) enum Prepared {
         rot: Mat3,
         center: Vec3,
         half: Vec3,
-        #[cfg_attr(
-            not(feature = "plan"),
-            expect(dead_code, reason = "read by SIMD lanes under `plan`")
-        )]
         upright: bool,
     },
     Sphere {
@@ -246,6 +242,159 @@ impl Prepared {
             radius: radius * 1.0001 + 1e-6,
         }
     }
+
+    /// A conservative world-frame axis-aligned bounding box around the obstacle (`(min, max)`),
+    /// bounding the exact `f32` transpose-based membership test (`rot^T * (p - center)`) in `f64`
+    /// and rounding endpoints outward to `f32`. Any shape whose transform is too ill-conditioned for
+    /// the broad-phase padding factor to bound safely returns `(-inf, +inf)` so it is never pruned.
+    fn aabb(&self) -> (Vec3, Vec3) {
+        const UNPRUNABLE: (Vec3, Vec3) = (Vec3::NEG_INFINITY, Vec3::INFINITY);
+        // `into_frame` evaluates `rot^T * (p - center)` in `f32` (3 multiplies + 2 adds plus the
+        // initial subtraction); `32 * f32::EPSILON` generously bounds that rounding error relative
+        // to the shape's characteristic size while adding < 4 um on a 1 m obstacle.
+        let dot_err = 32.0 * f64::from(f32::EPSILON);
+        let (center, ext) = match *self {
+            Prepared::Cuboid {
+                rot,
+                center,
+                half,
+                upright,
+            } => {
+                let eff = if upright {
+                    Mat3::from_cols(
+                        Vec3::new(rot.x_axis.x, rot.x_axis.y, 0.0),
+                        Vec3::new(rot.y_axis.x, rot.y_axis.y, 0.0),
+                        Vec3::Z,
+                    )
+                } else {
+                    rot
+                };
+                let Some(inv) = inverse_transpose_f64(eff) else {
+                    return UNPRUNABLE;
+                };
+                let h = half.as_dvec3();
+                let slack = dot_err * h.length();
+                let axis = |i: usize| {
+                    inv.x_axis[i].abs() * h.x
+                        + inv.y_axis[i].abs() * h.y
+                        + inv.z_axis[i].abs() * h.z
+                        + slack
+                };
+                (center, DVec3::new(axis(0), axis(1), axis(2)))
+            }
+            Prepared::Sphere { center, radius } => {
+                let r = f64::from(radius);
+                (center, DVec3::splat(r + 8.0 * f64::from(f32::EPSILON) * r))
+            }
+            Prepared::Cylinder {
+                rot,
+                center,
+                radius,
+                half_height,
+            } => {
+                let Some(inv) = inverse_transpose_f64(rot) else {
+                    return UNPRUNABLE;
+                };
+                let (r, hh) = (f64::from(radius), f64::from(half_height));
+                let slack = dot_err * r.hypot(hh);
+                // Uses both radial axes `(inv.x_axis, inv.y_axis)`, matching `world::Obstacle::bounds`,
+                // evaluated on `(rot^T)^{-1}` so slight non-orthogonality from `world::unit` is also
+                // enclosed without losing digits on nearly upright thin cylinders.
+                let axis = |i: usize| {
+                    inv.x_axis[i].hypot(inv.y_axis[i]) * r + inv.z_axis[i].abs() * hh + slack
+                };
+                (center, DVec3::new(axis(0), axis(1), axis(2)))
+            }
+            Prepared::Capsule {
+                rot,
+                center,
+                radius,
+                half_length,
+            } => {
+                let Some(inv) = inverse_transpose_f64(rot) else {
+                    return UNPRUNABLE;
+                };
+                let (r, hl) = (f64::from(radius), f64::from(half_length));
+                let slack = dot_err * (r + hl);
+                let axis = |i: usize| {
+                    let row = DVec3::new(inv.x_axis[i], inv.y_axis[i], inv.z_axis[i]);
+                    inv.z_axis[i].abs() * hl + row.length() * r + slack
+                };
+                (center, DVec3::new(axis(0), axis(1), axis(2)))
+            }
+        };
+        if !center.is_finite() || !ext.is_finite() {
+            return UNPRUNABLE;
+        }
+        let min = Vec3::new(
+            f64_to_f32_down(f64::from(center.x) - ext.x),
+            f64_to_f32_down(f64::from(center.y) - ext.y),
+            f64_to_f32_down(f64::from(center.z) - ext.z),
+        );
+        let max = Vec3::new(
+            f64_to_f32_up(f64::from(center.x) + ext.x),
+            f64_to_f32_up(f64::from(center.y) + ext.y),
+            f64_to_f32_up(f64::from(center.z) + ext.z),
+        );
+        (min, max)
+    }
+}
+
+/// Exact `f64` inverse of `rot^T` (the linear map `into_frame` applies to `p - center`), returning
+/// `None` if `rot^T` is singular or any row of its inverse exceeds `1.00005` in norm (above what
+/// the broad-phase `1.0001` margin scale dominates once `f32` dot-product rounding is included).
+fn inverse_transpose_f64(rot: Mat3) -> Option<DMat3> {
+    let m = DMat3::from_cols(
+        rot.x_axis.as_dvec3(),
+        rot.y_axis.as_dvec3(),
+        rot.z_axis.as_dvec3(),
+    )
+    .transpose();
+    let det = m.determinant();
+    if !det.is_finite() || det.abs() <= 0.5 {
+        return None;
+    }
+    let inv = m.inverse();
+    for i in 0..3 {
+        let row = DVec3::new(inv.x_axis[i], inv.y_axis[i], inv.z_axis[i]);
+        let norm = row.length();
+        if !norm.is_finite() || norm > 1.00005 {
+            return None;
+        }
+    }
+    Some(inv)
+}
+
+/// Largest `f32` `<= x` (rounds toward `-inf`; `-inf` on non-finite input).
+fn f64_to_f32_down(x: f64) -> f32 {
+    if !x.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let f = x as f32;
+    if !f.is_finite() {
+        return if f.is_sign_positive() {
+            f32::MAX
+        } else {
+            f32::NEG_INFINITY
+        };
+    }
+    if f64::from(f) > x { f.next_down() } else { f }
+}
+
+/// Smallest `f32` `>= x` (rounds toward `+inf`; `+inf` on non-finite input).
+fn f64_to_f32_up(x: f64) -> f32 {
+    if !x.is_finite() {
+        return f32::INFINITY;
+    }
+    let f = x as f32;
+    if !f.is_finite() {
+        return if f.is_sign_negative() {
+            f32::MIN
+        } else {
+            f32::INFINITY
+        };
+    }
+    if f64::from(f) < x { f.next_up() } else { f }
 }
 
 /// A sphere around an obstacle (`Prepared::bounding_sphere`).
@@ -284,6 +433,11 @@ pub(crate) struct CpuWorld {
         expect(dead_code, reason = "read by SIMD lanes under `plan`")
     )]
     pub(crate) bounds: Vec<BoundingSphere>,
+    #[cfg_attr(
+        not(feature = "plan"),
+        expect(dead_code, reason = "read by SIMD lanes under `plan`")
+    )]
+    pub(crate) aabbs: Vec<(Vec3, Vec3)>,
     pub(crate) grids: Vec<PlacedGrid>,
     pub(crate) runs: Vec<Run>,
     pub(crate) primitive_touch: LinkSets,
@@ -379,12 +533,14 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                 }
             }
             let bounds = primitives.iter().map(Prepared::bounding_sphere).collect();
+            let aabbs = primitives.iter().map(Prepared::aabb).collect();
             let touch = s
                 .touch_sets(robot, &held)
                 .map_err(|e| input!("world {i}: {e}"))?;
             Ok(CpuWorld {
                 primitives,
                 bounds,
+                aabbs,
                 grids,
                 runs,
                 primitive_touch: touch.of(&primitive_obstacles),

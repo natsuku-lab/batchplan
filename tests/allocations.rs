@@ -245,3 +245,69 @@ fn declining_arm_order_on_shared_joints_allocates_nothing() {
         );
     }
 }
+
+/// Switching held-joint masks across consecutive queries on a hierarchy-active multi-arm robot
+/// must not allocate temporary group-move vectors in `HeldCache::partition` after warm-up.
+#[cfg(feature = "plan")]
+#[test]
+fn changing_held_masks_on_hierarchy_robot_does_not_allocate_in_partition() {
+    let robot = common::two_pandas().unwrap();
+    let device = Device::cpu_threads(&robot, 1).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let start = robot.default_q().to_vec();
+    let arm0 = robot.hand_joints(Hand(0));
+    let arm1 = robot.hand_joints(Hand(1));
+    let mut goal_move0 = start.clone();
+    goal_move0[arm0[0]] += 0.25;
+    let mut goal_move1 = start.clone();
+    goal_move1[arm1[0]] += 0.25;
+    let move0 = batchplan::PlanProblem {
+        hold: arm1,
+        ..batchplan::PlanProblem::new(start.clone(), goal_move0)
+    };
+    let move1 = batchplan::PlanProblem {
+        hold: arm0,
+        ..batchplan::PlanProblem::new(start, goal_move1)
+    };
+    let options = PlanOptions::default();
+
+    let run = |problems: &[batchplan::PlanProblem]| {
+        let solve = || {
+            let plans = batchplan::plan(&device, &worlds, problems, &options).unwrap();
+            assert!(
+                plans.iter().all(|p| p.is_ok()),
+                "every straight one-arm move must solve"
+            );
+        };
+        device.install(solve);
+        device.install(|| allocations(solve))
+    };
+
+    let same_4: Vec<_> = std::iter::repeat_n(move0.clone(), 4).collect();
+    let same_12: Vec<_> = std::iter::repeat_n(move0.clone(), 12).collect();
+    let alt_4: Vec<_> = (0..4)
+        .map(|i| {
+            if i % 2 == 0 {
+                move0.clone()
+            } else {
+                move1.clone()
+            }
+        })
+        .collect();
+    let alt_12: Vec<_> = (0..12)
+        .map(|i| {
+            if i % 2 == 0 {
+                move0.clone()
+            } else {
+                move1.clone()
+            }
+        })
+        .collect();
+
+    let same_delta = run(&same_12).saturating_sub(run(&same_4));
+    let alt_delta = run(&alt_12).saturating_sub(run(&alt_4));
+    assert_eq!(
+        alt_delta, same_delta,
+        "switching held masks allocated extra memory per switch: alt_delta={alt_delta} vs same_delta={same_delta}"
+    );
+}
