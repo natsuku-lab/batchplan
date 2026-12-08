@@ -2,8 +2,9 @@
 use std::collections::HashMap;
 
 use batchplan::{
-    Articulate, CandidateStop, Device, Grasp, Gripper, Held, Hold, Obstacle, ObstacleId, Pick,
-    Pose, Screw, Stroke, TaskFailure, TaskOptions, TaskPlan, TaskStep, Touch, WorldId, Worlds,
+    Articulate, CandidateStop, Device, Grasp, Gripper, Hand, Held, Hold, Obstacle, ObstacleId,
+    Pick, Pose, Screw, Stroke, TaskFailure, TaskOptions, TaskPlan, TaskStep, Touch, WorldId,
+    Worlds,
 };
 use glam::Vec3;
 
@@ -84,6 +85,13 @@ impl GripCandidate<'_> {
     /// where that is the loaded gap ([`Hold::new`]), at cost 0.
     fn hold(&self) -> Hold {
         Hold::new(self.split.grasp, self.candidate.opening, self.gripper)
+    }
+
+    fn same_grip(&self, world: WorldId, hand: Hand, object: ObstacleId, grasps: &[Hold]) -> bool {
+        world == self.world
+            && hand == self.gripper.hand()
+            && object == self.split.part
+            && matches!(grasps, [g] if g.pose == self.split.grasp)
     }
 
     /// A split pick in the candidate's world, with the whole movable body selected.
@@ -285,11 +293,7 @@ mod sealed {
             &self.grasps
         }
         fn matches(&self, c: &GripCandidate<'_>) -> bool {
-            self.world == c.world
-                && self.hand == c.gripper.hand()
-                && self.object == c.split.part
-                && self.grasps.len() == 1
-                && self.grasps[0].pose == c.split.grasp
+            c.same_grip(self.world, self.hand, self.object, &self.grasps)
                 && self.transit_world.is_none()
                 && self.depart_world.is_none()
                 && self.body == c.split.body
@@ -320,11 +324,7 @@ mod sealed {
                 Stroke::Turn { stays, .. } => stays,
                 Stroke::Pull { .. } => true,
             };
-            self.world == c.world
-                && self.hand == c.gripper.hand()
-                && self.object == c.split.part
-                && self.grasps.len() == 1
-                && self.grasps[0].pose == c.split.grasp
+            c.same_grip(self.world, self.hand, self.object, &self.grasps)
                 && self.transit_world.is_none()
                 && fixed
         }

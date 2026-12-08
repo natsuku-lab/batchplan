@@ -1355,12 +1355,9 @@ fn next_fit(
         let mut edges = edges::reuse(buffer);
         edges.extend_from_slice(&fit.dense[fit.from * n..]);
         return Some(EdgeQuery {
-            world: problem.world.0,
-            edges,
-            wanted: None,
-            spacing: 0.0,
             keep,
             region: fit.region.clone(),
+            ..EdgeQuery::states(problem.world.0, edges)
         });
     }
 }
@@ -1709,12 +1706,9 @@ impl Search for Planning<'_> {
                     edges.extend_from_slice(&dense);
                     repair.checking = Some((spline, dense));
                     return Some(EdgeQuery {
-                        world: self.problem.world.0,
-                        edges,
-                        wanted: None,
-                        spacing: 0.0,
                         keep,
                         region: self.region.clone(),
+                        ..EdgeQuery::states(self.problem.world.0, edges)
                     });
                 }
                 // A path found near the straight line that no spline follows: the search a planner
@@ -2000,12 +1994,8 @@ fn validate(
                     raw_min,
                     GuardCheck {
                         query: Some(EdgeQuery {
-                            world: item_world[i].0,
-                            edges: q.to_vec(),
-                            wanted: None,
-                            spacing: 0.0,
                             keep: Some(Arc::new(keep)),
-                            region: None,
+                            ..EdgeQuery::states(item_world[i].0, q.to_vec())
                         }),
                         total: from[i + 1] - from[i],
                         ok: false,

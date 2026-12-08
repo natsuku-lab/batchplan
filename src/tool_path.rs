@@ -477,52 +477,61 @@ pub(crate) fn followed(
         held.any(|held| held.partners(path.hand).next().is_some())
     };
     if !paths.iter().any(is_general) {
-        let with_others = |path| Partners::of(robot, path);
+        let plain = |path| Follow::new(robot, path, o, ());
+        let together_search = |path| Follow::new(robot, path, o, Partners::of(robot, path));
         if !paths.iter().any(together) {
-            return searched(device, worlds, paths, o, |_| ());
+            return searched(device, worlds, paths, plain);
         }
         if paths.iter().all(together) {
-            return searched(device, worlds, paths, o, with_others);
+            return searched(device, worlds, paths, together_search);
         }
         let (holding, alone): (Vec<usize>, Vec<usize>) =
             (0..paths.len()).partition(|&i| together(&paths[i]));
-        let lone = searched(device, worlds, &held::subset(paths, &alone), o, |_| ())?;
+        let lone = searched(device, worlds, &held::subset(paths, &alone), plain)?;
         let held = searched(
             device,
             worlds,
             &held::subset(paths, &holding),
-            o,
-            with_others,
+            together_search,
         )?;
         let parts = vec![(alone, lone), (holding, held)];
         return Ok(gather(paths.len(), parts));
     }
+    let general_search = |path| FollowGeneral::new(robot, path, o);
     if paths.iter().all(is_general) {
-        return searched_general(device, worlds, paths, o);
+        return searched(device, worlds, paths, general_search);
     }
     let (general, plain): (Vec<usize>, Vec<usize>) =
         (0..paths.len()).partition(|&i| is_general(&paths[i]));
     let plain_res = followed(device, worlds, &held::subset(paths, &plain), o)?;
-    let general_res = searched_general(device, worlds, &held::subset(paths, &general), o)?;
+    let general_res = searched(
+        device,
+        worlds,
+        &held::subset(paths, &general),
+        general_search,
+    )?;
     Ok(gather(
         paths.len(),
         vec![(plain, plain_res), (general, general_res)],
     ))
 }
 
-/// [`followed`] for paths of one kind, `others` giving each its search's.
-fn searched<'a, O: Others>(
+/// A finished search yields its path and the samples that may name its first collision.
+trait PathSearch: Search {
+    fn into_path(self) -> (Followed, Vec<f32>);
+}
+
+/// Run one kind of path search and name its collisions in one contact query.
+fn searched<'a, S: PathSearch>(
     device: &'a Device,
     worlds: &Worlds,
     paths: &'a [ToolPath],
-    o: &'a ToolPathOptions,
-    others: impl Fn(&'a ToolPath) -> O + Copy + Send,
+    build: impl Fn(&'a ToolPath) -> S + Copy + Send,
 ) -> Result<Vec<Followed>> {
-    let robot = device.robot();
-    let n = robot.dof();
+    let n = device.robot().dof();
     let mut searches: Vec<_> = paths
         .iter()
-        .map(|path| Deferred::new(None, move || Follow::new(robot, path, o, others(path))))
+        .map(|path| Deferred::new(None, move || build(path)))
         .collect();
     let mut running: Vec<&mut dyn Search> =
         searches.iter_mut().map(|s| s as &mut dyn Search).collect();
@@ -531,18 +540,14 @@ fn searched<'a, O: Others>(
     // Each collided path's group of samples, checked whole: its first contacts are the collision's.
     let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
     for (i, search) in searches.into_iter().enumerate() {
-        let done = search.into_inner();
-        if matches!(done.stop, Some(ToolPathStop::Collision { .. })) {
-            let samples = done.collided.len() / n;
-            collided.push((i, item_world.len()..item_world.len() + samples));
-            item_world.extend(std::iter::repeat_n(paths[i].world, samples));
-            q.extend_from_slice(&done.collided);
+        let (done, samples) = search.into_inner().into_path();
+        if matches!(done.stopped, Some(ToolPathStop::Collision { .. })) {
+            let count = samples.len() / n;
+            collided.push((i, item_world.len()..item_world.len() + count));
+            item_world.extend(std::iter::repeat_n(paths[i].world, count));
+            q.extend(samples);
         }
-        result.push(Followed {
-            path: done.control,
-            fraction: done.covered,
-            stopped: done.stop,
-        });
+        result.push(done);
     }
     let mut contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
     for (i, group) in collided {
@@ -865,13 +870,9 @@ impl<'a, O: Others> Follow<'a, O> {
                         .error(self.robot, self.hand, &halfway.target(), &self.between);
                 let on_path = position <= self.o.precision
                     && rotation <= self.o.rotation_precision
-                    && self.others.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    );
+                    && self
+                        .others
+                        .kept(self.robot, self.reach.last_fk(), self.hand, self.o);
                 if on_path {
                     self.pending.pop();
                     self.q.extend_from_slice(&self.next);
@@ -1039,13 +1040,9 @@ impl<'a, O: Others> Follow<'a, O> {
                 };
                 if position <= self.o.precision
                     && rotation <= self.o.rotation_precision
-                    && self.others.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    )
+                    && self
+                        .others
+                        .kept(self.robot, self.reach.last_fk(), self.hand, self.o)
                 {
                     continue;
                 }
@@ -1252,6 +1249,19 @@ fn points(start: Pose, waypoints: &[Pose], o: &ToolPathOptions) -> Vec<Point> {
     points
 }
 
+impl<O: Others> PathSearch for Follow<'_, O> {
+    fn into_path(self) -> (Followed, Vec<f32>) {
+        (
+            Followed {
+                path: self.control,
+                fraction: self.covered,
+                stopped: self.stop,
+            },
+            self.collided,
+        )
+    }
+}
+
 impl<O: Others> Search for Follow<'_, O> {
     fn request(&mut self, buffer: &mut Vec<f32>) -> Option<EdgeQuery> {
         if self.stage == Stage::Steps {
@@ -1274,14 +1284,7 @@ impl<O: Others> Search for Follow<'_, O> {
                 let mut samples = edges::reuse(buffer);
                 samples.extend_from_slice(&self.q[..self.n]);
                 self.stage = Stage::Start;
-                return Some(EdgeQuery {
-                    world: self.world,
-                    edges: samples,
-                    wanted: None,
-                    spacing: 0.0,
-                    keep: None,
-                    region: None,
-                });
+                return Some(EdgeQuery::states(self.world, samples));
             }
             self.finish();
             return None;
@@ -1299,14 +1302,7 @@ impl<O: Others> Search for Follow<'_, O> {
             &mut self.starts,
         );
         self.stage = Stage::Checking;
-        Some(EdgeQuery {
-            world: self.world,
-            edges: samples,
-            wanted: None,
-            spacing: 0.0,
-            keep: None,
-            region: None,
-        })
+        Some(EdgeQuery::states(self.world, samples))
     }
 
     fn answer(&mut self, answer: usize) {
@@ -1378,15 +1374,8 @@ trait Others: Send {
         within: bool,
     ) -> bool;
 
-    /// Whether each other hand keeps its grasp at `q`, within the path's precisions.
-    fn kept(
-        &self,
-        robot: &Robot,
-        reach: &mut Reach,
-        hand: usize,
-        q: &[f32],
-        o: &ToolPathOptions,
-    ) -> bool;
+    /// Whether the other hands keep their grasps in the FK already used to check the path.
+    fn kept(&self, robot: &Robot, fk: &Fk, hand: usize, o: &ToolPathOptions) -> bool;
 }
 
 // Its methods pinned in line, as `Point::deviation` says.
@@ -1405,7 +1394,7 @@ impl Others for () {
     }
 
     #[inline(always)]
-    fn kept(&self, _: &Robot, _: &mut Reach, _: usize, _: &[f32], _: &ToolPathOptions) -> bool {
+    fn kept(&self, _: &Robot, _: &Fk, _: usize, _: &ToolPathOptions) -> bool {
         true
     }
 }
@@ -1450,16 +1439,12 @@ impl Partners {
         }
         Self(partners)
     }
+}
 
-    /// Where `partner` keeps its grasp with hand `hand` where `q` has it.
-    fn target(
-        robot: &Robot,
-        reach: &mut Reach,
-        hand: usize,
-        partner: &Partner,
-        q: &[f32],
-    ) -> (Vec3, Mat3) {
-        let there = reach.pose(robot, hand, q).mul_pose(partner.place);
+impl Partner {
+    /// Where this hand keeps its grasp when the primary hand is at `primary`.
+    fn target(&self, primary: Pose) -> (Vec3, Mat3) {
+        let there = primary.mul_pose(self.place);
         (there.position, Mat3::from_quat(there.rotation))
     }
 }
@@ -1504,7 +1489,7 @@ impl Others for Partners {
         within: bool,
     ) -> bool {
         self.0.iter().all(|partner| {
-            let target = Self::target(robot, reach, hand, partner, q);
+            let target = partner.target(robot.pose_of(reach.last_fk(), robot.ee_links[hand]));
             reach.reach(
                 robot,
                 partner.hand,
@@ -1517,66 +1502,15 @@ impl Others for Partners {
         })
     }
 
-    fn kept(
-        &self,
-        robot: &Robot,
-        reach: &mut Reach,
-        hand: usize,
-        q: &[f32],
-        o: &ToolPathOptions,
-    ) -> bool {
+    fn kept(&self, robot: &Robot, fk: &Fk, hand: usize, o: &ToolPathOptions) -> bool {
+        let primary = robot.pose_of(fk, robot.ee_links[hand]);
         self.0.iter().all(|partner| {
-            let target = Self::target(robot, reach, hand, partner, q);
-            let [position, rotation] = reach.error(robot, partner.hand, &target, q);
+            let target = partner.target(primary);
+            let (_, position, rotation) =
+                cpu::pose_error(fk, robot.ee_links[partner.hand], &target, 1.0);
             position <= o.precision && rotation <= o.rotation_precision
         })
     }
-}
-
-/// [`followed`] for paths with multiple independent hands (`also`), a custom `tool_offset` or
-/// per-axis `tolerance`.
-fn searched_general(
-    device: &Device,
-    worlds: &Worlds,
-    paths: &[ToolPath],
-    o: &ToolPathOptions,
-) -> Result<Vec<Followed>> {
-    let robot = device.robot();
-    let n = robot.dof();
-    let mut searches: Vec<_> = paths
-        .iter()
-        .map(|path| Deferred::new(None, move || FollowGeneral::new(robot, path, o)))
-        .collect();
-    let mut running: Vec<&mut dyn Search> =
-        searches.iter_mut().map(|s| s as &mut dyn Search).collect();
-    device.search(worlds, &mut running, None)?;
-    let mut result = Vec::with_capacity(paths.len());
-    let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
-    for (i, search) in searches.into_iter().enumerate() {
-        let done = search.into_inner();
-        if matches!(done.stop, Some(ToolPathStop::Collision { .. })) {
-            let samples = done.collided.len() / n;
-            collided.push((i, item_world.len()..item_world.len() + samples));
-            item_world.extend(std::iter::repeat_n(paths[i].world, samples));
-            q.extend_from_slice(&done.collided);
-        }
-        result.push(Followed {
-            path: done.control,
-            fraction: done.covered,
-            stopped: done.stop,
-        });
-    }
-    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
-    for (i, group) in collided {
-        if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
-            && let Some(ToolPathStop::Collision {
-                contacts: named, ..
-            }) = &mut result[i].stopped
-        {
-            *named = std::mem::take(first);
-        }
-    }
-    Ok(result)
 }
 
 /// How an axis's tolerance splits into a free deadband and an IK convergence tolerance.
@@ -2408,13 +2342,7 @@ impl<'a> FollowGeneral<'a> {
                     })
                 });
                 let on_partners = self.partners.as_ref().is_none_or(|partners| {
-                    partners.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    )
+                    partners.kept(self.robot, self.reach.last_fk(), self.hand, self.o)
                 });
                 if on_tracks && on_partners {
                     self.pending.pop();
@@ -2703,13 +2631,7 @@ impl<'a> FollowGeneral<'a> {
                     })
                 });
                 let on_partners = self.partners.as_ref().is_none_or(|partners| {
-                    partners.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    )
+                    partners.kept(self.robot, self.reach.last_fk(), self.hand, self.o)
                 });
                 if on_tracks && on_partners {
                     continue;
@@ -2789,6 +2711,19 @@ fn multi_points(
     out
 }
 
+impl PathSearch for FollowGeneral<'_> {
+    fn into_path(self) -> (Followed, Vec<f32>) {
+        (
+            Followed {
+                path: self.control,
+                fraction: self.covered,
+                stopped: self.stop,
+            },
+            self.collided,
+        )
+    }
+}
+
 impl Search for FollowGeneral<'_> {
     fn request(&mut self, buffer: &mut Vec<f32>) -> Option<EdgeQuery> {
         if self.stage == Stage::Steps {
@@ -2809,14 +2744,7 @@ impl Search for FollowGeneral<'_> {
                 let mut samples = edges::reuse(buffer);
                 samples.extend_from_slice(&self.q[..self.n]);
                 self.stage = Stage::Start;
-                return Some(EdgeQuery {
-                    world: self.world,
-                    edges: samples,
-                    wanted: None,
-                    spacing: 0.0,
-                    keep: None,
-                    region: None,
-                });
+                return Some(EdgeQuery::states(self.world, samples));
             }
             self.finish();
             return None;
@@ -2834,14 +2762,7 @@ impl Search for FollowGeneral<'_> {
             &mut self.starts,
         );
         self.stage = Stage::Checking;
-        Some(EdgeQuery {
-            world: self.world,
-            edges: samples,
-            wanted: None,
-            spacing: 0.0,
-            keep: None,
-            region: None,
-        })
+        Some(EdgeQuery::states(self.world, samples))
     }
 
     fn answer(&mut self, answer: usize) {

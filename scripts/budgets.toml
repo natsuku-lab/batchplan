@@ -13,10 +13,10 @@ public_fields = 377
 options_fields = 78
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43598
+code_lines = 43511
 
 # `if`s, match arms, `while` and `for` loops
-branches = 4471
+branches = 4467
 
 # functions over 70 lines (clippy::too_many_lines)
 too_many_lines = 107
@@ -25,7 +25,7 @@ too_many_lines = 107
 excessive_nesting = 537
 
 # functions of more than 5 arguments (clippy::too_many_arguments)
-too_many_arguments = 123
+too_many_arguments = 122
 
 # functions of a cognitive complexity over 15 (clippy's lint of it)
 cognitive_complexity = 28

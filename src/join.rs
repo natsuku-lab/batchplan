@@ -582,12 +582,8 @@ impl Search for Joining<'_> {
         );
         self.samples = samples.len() / n;
         Some(EdgeQuery {
-            world: self.world,
-            edges: samples,
-            wanted: None,
-            spacing: 0.0,
-            keep: None,
             region: self.region.clone(),
+            ..EdgeQuery::states(self.world, samples)
         })
     }
 

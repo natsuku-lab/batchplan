@@ -311,12 +311,9 @@ impl Search for Simplify<'_> {
                     }
                     self.step = Step::Joint(j);
                     return Some(EdgeQuery {
-                        world: self.world,
-                        edges: moved,
-                        wanted: None,
-                        spacing: 0.0,
                         keep: self.keep.clone(),
                         region: self.region.clone(),
+                        ..EdgeQuery::states(self.world, moved)
                     });
                 }
                 &Step::Walk { from, to, straight } => {
