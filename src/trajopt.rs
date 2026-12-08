@@ -534,7 +534,7 @@ pub struct Planned<'a> {
     pub path: &'a [f32],
     /// Whether it passed validation, collision-free along it: always, for a problem's answer.
     pub valid: bool,
-    /// Its joint-space length.
+    /// Its joint-space length, or infinity for a seed without a path.
     pub length: f32,
 }
 
@@ -563,6 +563,9 @@ impl PlanResult {
     }
 
     /// Every seed of problem `problem`, in order: the searched path, then the optimized ones.
+    /// If the start or every equivalent goal is in collision, optimization is skipped. All
+    /// slots remain present with an empty path, `valid == false` and infinite length. Through
+    /// 0.19.1, optimization could return invalid paths with measured lengths for these ends.
     /// Panics past the last problem.
     pub fn seeds(&self, problem: usize) -> impl ExactSizeIterator<Item = Planned<'_>> {
         assert!(
@@ -1031,6 +1034,7 @@ fn planned(
         }
         searched.push(planning.start);
     }
+    confirm_blocked_ends(device, worlds, problems, &stopped, &mut result)?;
     if o.seeds > 0 && deadline.is_none_or(|d| Instant::now() < d) {
         optimize(
             device,
@@ -1064,39 +1068,64 @@ fn planned(
         result.valid[item] = false;
         result.length[item] = f32::INFINITY;
     }
-    // Why the problems left without a valid seed failed, and what a colliding end collides with.
-    let unsolved: Vec<usize> = (0..problems.len())
-        .filter(|&pi| result.best(pi).is_none())
-        .collect();
-    let mut ends = vec![];
-    for pi in unsolved {
-        result.failures[pi] = Some(match stopped[pi] {
-            Stopped::Blocked(end) => {
-                ends.push((pi, end));
-                continue;
-            }
-            Stopped::NoPath => PlanFailure::NoPath,
-            Stopped::NoSpline => PlanFailure::NoSpline,
-            Stopped::OutOfTime => PlanFailure::OutOfTime,
-        });
-    }
-    let item_world: Vec<WorldId> = ends.iter().map(|&(pi, _)| problems[pi].world).collect();
-    let q: Vec<f32> = ends
-        .iter()
-        .flat_map(|&(pi, end)| match end {
-            End::Start => &problems[pi].start,
-            End::Goal => problems[pi].goal.joints().expect(RESOLVED),
-        })
-        .copied()
-        .collect();
-    let contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
-    for ((pi, end), contacts) in ends.into_iter().zip(contacts) {
-        result.failures[pi] = Some(match end {
-            End::Start => PlanFailure::StartCollides { contacts },
-            End::Goal => PlanFailure::GoalCollides { contacts },
-        });
+    for (pi, stop) in stopped.into_iter().enumerate() {
+        if result.failures[pi].is_none() && result.best(pi).is_none() {
+            result.failures[pi] = Some(match stop {
+                Stopped::Blocked(_) | Stopped::NoPath => PlanFailure::NoPath,
+                Stopped::NoSpline => PlanFailure::NoSpline,
+                Stopped::OutOfTime => PlanFailure::OutOfTime,
+            });
+        }
     }
     Ok(result)
+}
+
+/// An empty search tree alone does not prove a collision. Confirm the start or every retained
+/// goal turn before skipping optimization, and report the contacts at the requested endpoint.
+fn confirm_blocked_ends(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    stopped: &[Stopped],
+    result: &mut PlanResult,
+) -> Result<()> {
+    let (mut ends, mut q, mut item_world) = (vec![], vec![], vec![]);
+    for (pi, stop) in stopped.iter().enumerate() {
+        let Stopped::Blocked(end) = *stop else {
+            continue;
+        };
+        let p = &problems[pi];
+        let first = item_world.len();
+        let requested = match end {
+            End::Start => &p.start,
+            End::Goal => p.goal.joints().expect(RESOLVED),
+        };
+        q.extend_from_slice(requested);
+        item_world.push(p.world);
+        if end == End::Goal {
+            for goal in search_goals(device.robot(), p) {
+                if goal != requested {
+                    q.extend_from_slice(&goal);
+                    item_world.push(p.world);
+                }
+            }
+        }
+        ends.push((pi, end, first..item_world.len()));
+    }
+    if ends.is_empty() {
+        return Ok(());
+    }
+    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
+    for (pi, end, range) in ends {
+        if contacts[range.clone()].iter().all(|hits| !hits.is_empty()) {
+            let contacts = std::mem::take(&mut contacts[range.start]);
+            result.failures[pi] = Some(match end {
+                End::Start => PlanFailure::StartCollides { contacts },
+                End::Goal => PlanFailure::GoalCollides { contacts },
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Where a problem's planning stopped without a valid spline.
@@ -1945,7 +1974,9 @@ const OPTIMIZE_SLACK: f32 = 0.02;
 /// Trajectory optimization of `o.seeds` seeds per problem into seeds 1 onward: the searched
 /// spline where there is one, straight lines to the goal and its equivalents, and bends through
 /// random via points. Problems whose searched spline is within `OPTIMIZE_SLACK` of straight keep
-/// it, unless it grew: they were optimized before it could.
+/// it, unless it grew: they were optimized before it could. Problems whose start or goal is
+/// confirmed in collision are skipped: their endpoints stay pinned, so no optimized
+/// seed can clear them.
 fn optimize(
     device: &Device,
     worlds: &Worlds,
@@ -1968,8 +1999,11 @@ fn optimize(
                     * (1.0 + OPTIMIZE_SLACK)
     };
     let wanted: Vec<usize> = (0..problems.len())
-        .filter(|&pi| !near_straight(pi))
+        .filter(|&pi| result.failures[pi].is_none() && !near_straight(pi))
         .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
     let mut paths = JointPaths::zeros(wanted.len() * o.seeds, points, n);
     let mut item_world = Vec::with_capacity(paths.len());
     // A constrained problem's seeds keep its constraints as a cost, inset as projection lands, and
@@ -3196,18 +3230,20 @@ mod tests {
         // `gpu::trajopt_directions_match_cpu_element_wise`).
         let robot = common::panda().unwrap();
         let n = robot.dof();
-        let mut goal = robot.default_q().to_vec();
+        // Start extended away from the base axis so the midpoint obstacle blocks the straight line
+        // without colliding with either endpoint.
+        let start = vec![0.0, -0.3, 0.0, -1.8, 0.0, 1.5, 0.8];
+        let mut goal = start.clone();
         goal[0] += 1.0;
-        goal[2] -= 0.7;
+        goal[2] += 0.7;
         // A ball on the straight line, so the searched path detours and the problem is optimized.
-        let middle: Vec<f32> = robot
-            .default_q()
+        let middle: Vec<f32> = start
             .iter()
             .zip(&goal)
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.05);
-        let problems = vec![PlanProblem::new(robot.default_q(), goal)];
+        let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.08);
+        let problems = vec![PlanProblem::new(start, goal)];
         let scene = vec![World::new(vec![ball])];
         let o = PlanSettings {
             collision: CollisionWeights::NONE,
@@ -3299,9 +3335,11 @@ mod tests {
         // `samples_per_span` points of every span, at u = (s + 0.5) / samples_per_span.
         let robot = common::panda().unwrap();
         let n = robot.dof();
-        let mut goal = robot.default_q().to_vec();
+        // Start extended away from the base axis so the midpoint post blocks the straight line
+        // without colliding with either endpoint.
+        let start = vec![0.0, 0.0, 0.0, -2.0, 0.0, 1.5, 0.8];
+        let mut goal = start.clone();
         goal[0] += 1.2;
-        let start = robot.default_q().to_vec();
         // A post between start and goal that the straight seed sweeps through.
         let middle: Vec<f32> = start
             .iter()
@@ -3355,11 +3393,12 @@ mod tests {
                 plan_with(&d, &worlds, &problems, &PlanSettings { iterations: 0, ..o }).unwrap();
             let stepped =
                 plan_with(&d, &worlds, &problems, &PlanSettings { iterations: 1, ..o }).unwrap();
-            // Optimized seed 0, the straight line through the post, after the (unsolved) searched
-            // path.
+            // The straight-line optimized seed through the post (seed 1 when search found no
+            // path, seed 2 when bend found a detour and occupied optimized seed 0).
+            let line = 1 + usize::from(!seed.seeds(0).next().unwrap().path.is_empty());
             let (seed, stepped) = (
-                seed.seeds(0).nth(1).unwrap().path,
-                stepped.seeds(0).nth(1).unwrap().path,
+                seed.seeds(0).nth(line).unwrap().path,
+                stepped.seeds(0).nth(line).unwrap().path,
             );
             let path: Vec<f64> = seed.iter().map(|&v| f64::from(v)).collect();
             let free: Vec<usize> = (3 * n..(points - 3) * n).collect();
@@ -3734,6 +3773,49 @@ mod tests {
             }
         }
         assert!(kept > 0 && refused > 0, "{kept} kept, {refused} refused");
+    }
+
+    #[test]
+    fn blocked_joint_goals_skip_trajectory_optimization() {
+        let panda = fixtures::panda();
+        let cpu = Device::cpu(&panda).unwrap();
+        let ready = [0.0f32, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785];
+        let mut blocked = ready;
+        blocked[0] += 1.5;
+        let ball = Obstacle::sphere(panda.ee_pose(&blocked, Hand(0)).position, 0.08);
+        let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
+        assert!(
+            cpu.contacts(&worlds, &[WorldId(0)], &ready, 0.0, &[])
+                .unwrap()[0]
+                .is_empty(),
+            "the opposite end must be free"
+        );
+        let problems = [
+            PlanProblem::new(ready.as_slice(), blocked.as_slice()),
+            PlanProblem::new(blocked.as_slice(), ready.as_slice()),
+        ];
+        let o = PlanOptions {
+            seeds: 4,
+            ..PlanOptions::default()
+        };
+        let res = plan(&cpu, &worlds, &problems, &o).unwrap();
+        assert!(
+            matches!(res.at(0), Err(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty()),
+            "the goal at the ball must have a collision witness"
+        );
+        assert!(
+            matches!(res.at(1), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
+            "the start at the ball must have a collision witness"
+        );
+        for pi in 0..2 {
+            assert!(
+                res.seeds(pi).len() == 1 + o.seeds
+                    && res
+                        .seeds(pi)
+                        .all(|s| s.path.is_empty() && !s.valid && s.length == f32::INFINITY),
+                "problem {pi}: blocked end must not run trajectory optimization"
+            );
+        }
     }
 
     /// Trajectory optimization on a GPU against the CPU's, step by step: each needs the

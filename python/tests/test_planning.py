@@ -146,9 +146,16 @@ def test_a_start_in_collision_names_what_it_touches(ur5e_robot):
     worlds = device.upload([bp.World([TABLE, block])])
     goal = ur5e_robot.default_q.copy()
     goal[0] += 1.0
-    plans = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)])
-    (seed,) = plans.seeds(0)
-    assert isinstance(seed, bp.PlanSeed) and seed.path is None, "a blocked start has no path"
+    plans = bp.plan(
+        device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)], bp.PlanOptions(seeds=2)
+    )
+    seeds = plans.seeds(0)
+    assert len(seeds) == 3, "the searched and both optimization slots remain available"
+    for seed in seeds:
+        assert isinstance(seed, bp.PlanSeed) and seed.path is None, "a blocked start has no path"
+        assert not seed.valid and seed.length == float("inf"), (
+            "an untried seed has no finite length"
+        )
     failure = plans[0]
     match failure:
         case bp.PlanFailure.StartCollides(
