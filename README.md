@@ -31,7 +31,7 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 - **Robots:** URDF, MJCF or OpenUSD, with mimic, ball and floating joints and closed loops, or several robots assembled into one; collision spheres fitted automatically.
 - **Worlds:** primitives, and distance grids from meshes, point clouds or fused depth images, with the links allowed to touch them.
 - **Data** (`batchplan-data`)**:** reaches with recoveries, pick-and-place and handover episodes, exported as LeRobot v3.0 datasets or NumPy arrays.
-- **Embeddable:** CPU-only builds, threads you own, time budgets and allocation-free sampling, for a robot's control process. On a Raspberry Pi 5's four cores one collision-aware IK takes 0.4 ms and the tabletop benchmark plans 1,772 problems a second ([measured](docs/benchmarks.md#on-a-raspberry-pi-5)).
+- **Embeddable:** CPU-only builds, threads you own, time budgets and allocation-free sampling, for a robot's control process.
 
 ## Install
 
@@ -98,14 +98,23 @@ print(f"{len(plan.path)} control points")
 
 ## Where to find things
 
-- [Plan to poses, diagnose a failed search or time control points for a controller](docs/planning.md)
-- [Trace a tool path or blend consecutive motions](docs/tool-paths.md)
-- [Pick, place or hand an object to another arm](docs/tasks.md)
-- [Follow a trajectory as the scene changes or servo toward a moving target](docs/live.md)
+| | |
+|---|---|
+| [API](docs/api.md) | Every type and function, by task, with the guide for each. |
+| [AGENTS.md](AGENTS.md) | For coding agents using batchplan: conventions, which call fits a task, reading results, and diagnosing a failed request. |
+| [Planning](docs/planning.md) | Solving IK, planning around obstacles, diagnosing a failed search, and timing a path for a controller. |
+| [Tool paths](docs/tool-paths.md) | Tracing tool waypoints and blending consecutive motions. |
+| [Manipulation tasks](docs/tasks.md) | Picking, placing, and handing an object to another arm. |
+| [Live motion](docs/live.md) | Following a trajectory as the scene changes, and servoing toward a moving target. |
+| [Grasps](docs/grasps.md), [placing](docs/placing.md), [turning](docs/turning.md) | Grasps of what cameras see and the gripper they take; where to set a thing down; turning a knob and drawing a drawer. |
+| [Robots](docs/robots.md) | File formats, joints, several arms and hands, collision spheres, holding objects, meshes, devices and embedding. |
+| [Worlds and perception](docs/perception.md) | Obstacles, allowed contacts, scene files, distance grids, depth images, masking the robot, and fused maps. |
+| [Training data](docs/training-data.md) | The optional crate `batchplan-data`: demonstrations as NumPy arrays or LeRobot datasets. |
+| [Python](docs/python.md) | The Python package. |
+| [Benchmarks](docs/benchmarks.md) | Every measurement, and the commands that reproduce it. |
+| [Demos](demos/) | Handovers, pick-and-place, depth cameras and replanning, live in Rerun, and GIFs of tasks and tool paths. |
 
-For loading robots, building scenes and other tasks, use the [guide index](docs/README.md).
-Look up a type or method in the [API](docs/api.md), or start an integration with the
-[agent instructions](AGENTS.md).
+The [guide index](docs/README.md) lists every page by job.
 
 ## How it compares
 
@@ -158,13 +167,6 @@ Planning runs on CPU threads on either device; IK and trajectory optimization al
 | 4,096 | **33,727** | 16,821 | **98,772** | 22,451 |
 
 A GPU call costs 1.3 ms on the Radeon (2.1 ms on the M4 Pro), so one problem at a time runs 5–6 times faster on the CPU; the GPU overtakes it at 64 problems per call on the Radeon and 512 on the M4 Pro, and at 4,096 solves 2.0–4.4 times as many.
-
-### When another library fits better
-
-- **VAMP**, from Python, or for its asymptotically optimal planners (AORRTC, FCIT*) and roadmaps (PRM) on the same fast checks.
-- **cuRobo**, for model-predictive control and NVIDIA's perception stack (nvblox), if you have an NVIDIA GPU.
-- **MoveIt 2**, for ROS 2: perception, controllers, grasping and the rest of a robot's stack around the planner.
-- **OMPL**, for its range of planners, such as asymptotically optimal and kinodynamic ones.
 
 ## Working on batchplan
 
