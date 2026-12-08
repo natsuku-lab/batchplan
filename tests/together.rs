@@ -114,10 +114,21 @@ fn an_independent_goal_arrives_early_and_one_active_arm_keeps_its_path() {
     goal[a] += 0.32;
     let one = PlanProblem::new(start, goal.clone());
     goal[b] += 0.03;
+    let poses = batchplan::Goal::Poses(
+        (0..robot.hands())
+            .map(|h| Some(robot.ee_pose(&goal, Hand(h))))
+            .collect(),
+    );
+    let single_pose = batchplan::Goal::Poses(vec![Some(robot.ee_pose(&goal, Hand(0))), None]);
     let plans = batchplan::plan(
         &d,
         &w,
-        &[one, PlanProblem::new(start, goal.clone())],
+        &[
+            one,
+            PlanProblem::new(start, goal.clone()),
+            PlanProblem::new(start, poses),
+            PlanProblem::new(start, single_pose),
+        ],
         &PlanOptions::default(),
     )
     .unwrap();
@@ -130,6 +141,28 @@ fn an_independent_goal_arrives_early_and_one_active_arm_keeps_its_path() {
     t.at(0.75 * t.duration(), &mut q);
     assert_eq!(q.position[b], goal[b], "shorter move has arrived");
     assert!(q.position[a] < goal[a], "the other arm is still travelling");
+    let posed = plans
+        .at(2)
+        .unwrap()
+        .trajectory
+        .expect("both hand goals receive executable timing");
+    let end = posed.end();
+    posed.at(posed.duration() * 0.85, &mut q);
+    assert!(
+        robot
+            .hand_joints(Hand(1))
+            .iter()
+            .all(|&j| q.position[j] == end[j]),
+        "the shorter Cartesian goal has arrived"
+    );
+    assert!(
+        q.position[a] != end[a],
+        "the longer Cartesian move is still travelling"
+    );
+    assert!(
+        plans.at(3).unwrap().trajectory.is_none(),
+        "one pose target keeps its original path"
+    );
 }
 
 #[test]
