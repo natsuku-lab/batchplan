@@ -369,3 +369,50 @@ fn another_arm_cannot_pass_through_a_dwelling_tool() {
         "the first arrival at the crossing would hit the dwelling tool"
     );
 }
+
+#[test]
+fn a_shared_carry_preserves_the_synchronized_solution_bit_for_bit() {
+    use crate::{Goal, Grip, PlanOptions, PlanProblem, Pose, Timing, Trajectory};
+    use glam::{Quat, Vec3};
+    let r = common::two_pandas().unwrap();
+    let d = Device::cpu(&r).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let q = r.default_q();
+    let left = r.ee_pose(q, Hand(0));
+    let right = r.ee_pose(q, Hand(1));
+    let center = Pose::new(left.position.midpoint(right.position), Quat::IDENTITY);
+    let along = right.position - left.position;
+    let bar = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::new(along.length() * 0.4, 0.005, 0.005))
+        .placed(Pose::new(
+            Vec3::ZERO,
+            Quat::from_rotation_arc(Vec3::X, along.normalize()),
+        ));
+    let mut load = cargo_at(bar);
+    load.grasp = center.inverse().mul_pose(left);
+    load.also.push(Grip {
+        hand: Hand(1),
+        grasp: center.inverse().mul_pose(right),
+    });
+    let lift = |p: Pose| Some(Pose::new(p.position + 0.006 * Vec3::Z, p.rotation));
+    let problem = PlanProblem {
+        holding: vec![load],
+        ..PlanProblem::new(q, Goal::Poses(vec![lift(left), lift(right)]))
+    };
+    let opts = PlanOptions::default();
+    let expect =
+        crate::trajopt::plan_with(&d, &w, std::slice::from_ref(&problem), &opts.settings())
+            .unwrap();
+    let actual = crate::plan(&d, &w, &[problem], &opts).unwrap();
+    let a = actual.at(0).expect("two hands carry the bar");
+    let b = expect.at(0).unwrap();
+    assert!(
+        a.trajectory.is_none(),
+        "the shared grasp retains the synchronized path"
+    );
+    let timed = |cp: &[f32]| Trajectory::time(&r, cp, &Timing::default()).unwrap();
+    assert_eq!(
+        timed(a.path),
+        timed(b.path),
+        "the control points, clock and knot interval match"
+    );
+}

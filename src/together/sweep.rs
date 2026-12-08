@@ -1,10 +1,7 @@
 //! Clearance certificates for intervals on the executed spline clock.
 
 use crate::robot::JointKind;
-use crate::{
-    Contact, Device, JointState, Robot, RobotPart, Shape, Trajectory, WorldId, WorldPart, Worlds,
-    cpu, held, pairs,
-};
+use crate::{Contact, Device, JointState, Robot, Trajectory, WorldId, Worlds, cpu, pairs};
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -13,6 +10,7 @@ pub(super) enum Failure {
 }
 
 struct Lever {
+    link: usize,
     joint: usize,
     slope: f64,
     radius: Option<f64>,
@@ -23,8 +21,7 @@ struct Sweep<'a> {
     robot: &'a Robot,
     scene: &'a cpu::CpuWorld,
     chains: Vec<Vec<Lever>>,
-    parts: Vec<RobotPart>,
-    grid_slope: f64,
+    grid_slopes: &'a [f64],
     scale: f64,
 }
 
@@ -63,6 +60,7 @@ impl<'a> Sweep<'a> {
                         JointKind::Fixed => unreachable!("actuated joint"),
                     };
                     chain.push(Lever {
+                        link: k,
                         joint,
                         slope,
                         radius,
@@ -77,34 +75,40 @@ impl<'a> Sweep<'a> {
         // A user-supplied trilinear grid need not be a unit-Lipschitz distance field. Each
         // partial derivative is a convex blend of neighbouring sample differences. Outside
         // the box the field additionally measures the distance to its clamped point.
-        let mut grid_slope = 1.0_f64;
+        let scene = device.contact_world(worlds, world);
         for (_, o) in worlds[world.0].iter() {
             scale = scale.max(o.pose.position.as_dvec3().length());
-            if let Shape::Sdf { grid } = &o.shape {
-                let [nx, ny, _] = grid.dims.map(|v| v as usize);
-                let strides = [1, nx, nx * ny];
-                let mut max = [0.0_f64; 3];
-                for (i, &v) in grid.values.iter().enumerate() {
-                    let coords = [i % nx, i / nx % ny, i / (nx * ny)];
-                    for a in 0..3 {
-                        if coords[a] + 1 < grid.dims[a] as usize {
-                            let decode = |b| f64::from(half::f16::from_bits(b).to_f32());
-                            max[a] = max[a].max(
-                                (decode(v) - decode(grid.values[i + strides[a]])).abs()
-                                    / f64::from(grid.voxel),
-                            );
+        }
+        let grid_slopes = scene.grid_slopes.get_or_init(|| {
+            scene
+                .grids
+                .iter()
+                .map(|g| {
+                    let grid = &g.grid;
+                    let [nx, ny, _] = grid.dims.map(|v| v as usize);
+                    let strides = [1, nx, nx * ny];
+                    let mut max = [0.0_f64; 3];
+                    for (i, &v) in grid.values.iter().enumerate() {
+                        let coords = [i % nx, i / nx % ny, i / (nx * ny)];
+                        for a in 0..3 {
+                            if coords[a] + 1 < grid.dims[a] as usize {
+                                let decode = |b| f64::from(half::f16::from_bits(b).to_f32());
+                                max[a] = max[a].max(
+                                    (decode(v) - decode(grid.values[i + strides[a]])).abs()
+                                        / f64::from(grid.voxel),
+                                );
+                            }
                         }
                     }
-                }
-                grid_slope = grid_slope.max(1. + max[0].hypot(max[1]).hypot(max[2]));
-            }
-        }
+                    1. + max[0].hypot(max[1]).hypot(max[2])
+                })
+                .collect()
+        });
         Some(Self {
             robot,
-            scene: device.contact_world(worlds, world),
+            scene,
             chains,
-            parts: robot.links.iter().map(|l| held::part(&l.name)).collect(),
-            grid_slope,
+            grid_slopes,
             scale,
         })
     }
@@ -113,19 +117,25 @@ impl<'a> Sweep<'a> {
         let mid = lo.midpoint(hi);
         let mut travel = vec![0.; self.robot.dof()];
         curve.travel_bounds(lo, hi, &mut travel);
-        let motion: Vec<f64> = self
+        let prefix: Vec<Vec<f64>> = self
             .chains
             .iter()
             .map(|chain| {
-                chain
-                    .iter()
-                    .map(|l| {
-                        let angle = travel[l.joint] * l.slope;
-                        l.radius
-                            .map_or(angle, |r| pairs::revolute_displacement(r, angle))
-                    })
-                    .sum()
+                let mut sum = 0.;
+                let mut prefix = vec![0.];
+                for lever in chain {
+                    let travel = travel[lever.joint] * lever.slope;
+                    sum += lever
+                        .radius
+                        .map_or(travel, |r| pairs::revolute_displacement(r, travel));
+                    prefix.push(sum);
+                }
+                prefix
             })
+            .collect();
+        let motion: Vec<_> = prefix
+            .iter()
+            .map(|b| *b.last().expect("zero prefix"))
             .collect();
         let largest = motion.iter().copied().fold(0., f64::max);
         let mut q = JointState::new(self.robot.dof());
@@ -142,10 +152,40 @@ impl<'a> Sweep<'a> {
                     .map(|l| l.chain.len())
                     .max()
                     .unwrap_or(0) as f64);
-        let margin = |bound: f64| if bound == 0. { 0. } else { bound + pad };
-        let cutoff = margin(largest * 2.0_f64.max(self.grid_slope)) as f32;
+
         let fk = self.robot.fk(&q.position);
-        let mut near = cpu::contacts(self.robot, self.scene, &fk, cutoff.next_up());
+        let mut near = cpu::nearby(self.robot, self.scene, &fk, |pair| {
+            let bound = match pair {
+                cpu::Pair::World { link, grid } => {
+                    if motion[link] == 0. {
+                        0.
+                    } else {
+                        (motion[link] + pad) * grid.map_or(1., |j| self.grid_slopes[j])
+                    }
+                }
+                cpu::Pair::Links(a, b) => {
+                    if motion[a] + motion[b] == 0. {
+                        0.
+                    } else {
+                        // Rigid motion above the common ancestor cancels from pair distance.
+                        let common = self.chains[a]
+                            .iter()
+                            .rev()
+                            .zip(self.chains[b].iter().rev())
+                            .take_while(|(x, y)| x.link == y.link)
+                            .count();
+                        prefix[a][self.chains[a].len() - common]
+                            + prefix[b][self.chains[b].len() - common]
+                            + pad
+                    }
+                }
+            };
+            if bound == 0. {
+                0.
+            } else {
+                (bound as f32).next_up()
+            }
+        });
         if near.first().is_some_and(|c| c.distance() < 0.) {
             near.retain(|c| c.distance() < 0.);
             return Err(Failure::Collision {
@@ -153,27 +193,7 @@ impl<'a> Sweep<'a> {
                 contacts: near,
             });
         }
-        let bound = |part: &RobotPart| {
-            self.parts
-                .iter()
-                .zip(&motion)
-                .filter(|(p, _)| *p == part)
-                .map(|(_, v)| *v)
-                .fold(0., f64::max)
-        };
-        let clear = near.iter().all(|c| {
-            let movement = match c {
-                Contact::World {
-                    part,
-                    against: WorldPart::Obstacle(_),
-                    ..
-                } => bound(part) * self.grid_slope,
-                Contact::World { .. } => return false,
-                Contact::SelfCollision { parts: [a, b], .. } => bound(a) + bound(b),
-            };
-            f64::from(c.distance()) >= margin(movement)
-        });
-        if clear {
+        if near.is_empty() {
             return Ok(());
         }
         if largest <= pad || mid == lo || mid == hi || depth == 32 {

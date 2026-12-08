@@ -423,6 +423,8 @@ pub(crate) struct Run {
 /// check skips: by primitive, by grid and by the world's obstacle.
 #[derive(Default)]
 pub(crate) struct CpuWorld {
+    #[cfg(feature = "plan")]
+    pub(crate) grid_slopes: std::sync::OnceLock<Vec<f64>>,
     pub(crate) primitives: Vec<Prepared>,
     #[cfg_attr(
         not(feature = "plan"),
@@ -534,6 +536,8 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                 .touch_sets(robot, &held)
                 .map_err(|e| input!("world {i}: {e}"))?;
             Ok(CpuWorld {
+                #[cfg(feature = "plan")]
+                grid_slopes: Default::default(),
                 primitives,
                 bounds,
                 aabbs,
@@ -1421,10 +1425,34 @@ fn grid_run_guarded<const GRADIENT: bool>(
 /// come nearer than `within` at the configuration behind `fk` in `world`, nearest first
 /// (`Device::contacts`): `collision`'s distances, without its gates, skipping what it skips.
 pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) -> Vec<Contact> {
-    let center = |s: usize| {
-        let sphere = &robot.spheres[s];
-        fk.rot[sphere.link] * sphere.center + fk.pos[sphere.link]
-    };
+    nearby(robot, world, fk, |_| within)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Pair {
+    World { link: usize, grid: Option<usize> },
+    Links(usize, usize),
+}
+
+/// Exact signed distances inside each pair's threshold. Link bounding spheres skip only
+/// pairs whose exact spheres cannot enter the requested band.
+pub(crate) fn nearby(
+    robot: &Robot,
+    world: &CpuWorld,
+    fk: &Fk,
+    limit: impl Fn(Pair) -> f32,
+) -> Vec<Contact> {
+    let centers: Vec<_> = robot
+        .spheres
+        .iter()
+        .map(|s| fk.rot[s.link] * s.center + fk.pos[s.link])
+        .collect();
+    let bounds: Vec<_> = robot
+        .link_bounds
+        .iter()
+        .enumerate()
+        .map(|(l, b)| fk.rot[l] * Vec3::new(b[0], b[1], b[2]) + fk.pos[l])
+        .collect();
     let part = |link: usize| crate::held::part(&robot.links[link].name);
     let mut out = vec![];
     for (link, &[first, count]) in robot.sphere_ranges.iter().enumerate() {
@@ -1439,6 +1467,19 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                     continue;
                 }
                 let shift = world.touch.guard(k, link).unwrap_or(0.0);
+                let within = limit(Pair::World {
+                    link,
+                    grid: run.grids.then_some(j),
+                });
+                let radius = robot.link_bounds[link][3];
+                let gap = if run.grids {
+                    grid_gap(&world.grids[j].bounds, bounds[link], radius)
+                } else {
+                    obstacle_distance(&world.primitives[j], &bounds[link]).0 - radius
+                };
+                if gap - shift > within.max(0.) + 1e-5 {
+                    continue;
+                }
                 let value = |p: Vec3| match run.grids {
                     true => {
                         let g = &world.grids[j];
@@ -1448,7 +1489,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                 };
                 let mut distance = FAR;
                 for s in first as usize..(first + count) as usize {
-                    distance = distance.min(value(center(s)) - robot.spheres[s].radius - shift);
+                    distance = distance.min(value(centers[s]) - robot.spheres[s].radius - shift);
                 }
                 if distance < within {
                     out.push(Contact::World {
@@ -1461,10 +1502,16 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
         }
     }
     for lp in &robot.self_link_pairs {
+        let (a, b) = (lp.a as usize, lp.b as usize);
+        let within = limit(Pair::Links(a, b));
+        let reach = robot.link_bounds[a][3] + robot.link_bounds[b][3] + within.max(0.) + 1e-5;
+        if bounds[a].distance_squared(bounds[b]) > reach * reach {
+            continue;
+        }
         let mut distance = FAR;
         for &[a, b] in &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize] {
             let (sa, sb) = (&robot.spheres[a as usize], &robot.spheres[b as usize]);
-            let apart = (center(a as usize) - center(b as usize)).length();
+            let apart = (centers[a as usize] - centers[b as usize]).length();
             distance =
                 distance.min(apart - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer));
         }

@@ -12,6 +12,8 @@
 //!   densely along it, keep their limits.
 
 mod remaining;
+#[cfg(feature = "plan")]
+mod sweep;
 pub(crate) use remaining::Remaining;
 
 use glam::Vec3;
@@ -527,21 +529,8 @@ impl Trajectory {
             self.dof,
             robot.dof()
         );
-        if let Some(r) = &self.remaining {
-            let mut native = self.clone();
-            native.remaining = None;
-            let mut stopped = native.stop_carrying(robot, (t - r.delay).max(0.), carried)?;
-            let held = r.source.stop_carrying(robot, r.time(t), carried)?;
-            stopped.remaining = Some(Remaining {
-                source: std::sync::Arc::new(held),
-                joints: r.joints.clone(),
-                elapsed: 0.,
-                delay: 0.,
-            });
-            let mut state = JointState::new(self.dof);
-            self.at(t, &mut state);
-            stopped.check(robot, Some(&state))?;
-            return Ok(stopped);
+        if self.remaining.is_some() {
+            return Err(Error::Unsafe("a shared path-preserving brake is unavailable for overlapping clocks; the command comes to rest at its end".into()));
         }
         let (s0, v0, a0) = self.map_at(t);
         // At rest already (as where a path ends at rest under a uniform map that does not slow):
@@ -1190,49 +1179,4 @@ fn largest_difference(cp: &[f32], n: usize, j: usize, width: usize, weights: &[f
                 .abs()
         })
         .fold(0.0, f32::max)
-}
-
-#[cfg(feature = "plan")]
-impl Trajectory {
-    pub(crate) fn joint_ranges(&self, out: &mut [(f64, f64)]) {
-        for q in self.control_points.chunks_exact(self.dof) {
-            for (range, &v) in out.iter_mut().zip(q) {
-                range.0 = range.0.min(f64::from(v));
-                range.1 = range.1.max(f64::from(v));
-            }
-        }
-        if let Some(r) = &self.remaining {
-            let mut held = vec![(f64::INFINITY, f64::NEG_INFINITY); self.dof];
-            r.source.joint_ranges(&mut held);
-            for &j in &r.joints {
-                out[j] = held[j];
-            }
-        }
-    }
-
-    /// Over a monotone time map the image of a time interval is a single geometric interval.
-    /// On each cubic span the derivative is a convex combination of its three quadratic
-    /// Bezier controls. Integrating their largest magnitude bounds travel, including reversals.
-    pub(crate) fn travel_bounds(&self, lo: f32, hi: f32, out: &mut [f64]) {
-        let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
-        let (a, b) = (self.map_at(lo - delay).0, self.map_at(hi - delay).0);
-        for span in (a as usize).min(self.spans() - 1)..=(b as usize).min(self.spans() - 1) {
-            let width =
-                (f64::from(b).min(span as f64 + 1.) - f64::from(a).max(span as f64)).max(0.);
-            for (j, v) in out.iter_mut().enumerate() {
-                let p = |k| f64::from(self.control_points[(span + k) * self.dof + j]);
-                *v += width
-                    * (0.5 * (p(2usize) - p(0usize)).abs())
-                        .max((p(2usize) - p(1usize)).abs())
-                        .max(0.5 * (p(3usize) - p(1usize)).abs());
-            }
-        }
-        if let Some(r) = &self.remaining {
-            let mut held = vec![0.; self.dof];
-            r.source.travel_bounds(r.time(lo), r.time(hi), &mut held);
-            for &j in &r.joints {
-                out[j] = held[j];
-            }
-        }
-    }
 }
