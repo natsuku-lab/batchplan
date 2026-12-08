@@ -147,6 +147,7 @@ struct Job<'a> {
     next: usize,
     groups: Vec<Vec<usize>>,
     proposed: Vec<usize>,
+    incumbent: f32,
 }
 
 impl<'a> Job<'a> {
@@ -307,6 +308,7 @@ impl<'a> Job<'a> {
             next: 0,
             groups,
             proposed: Vec::new(),
+            incumbent: f32::INFINITY,
         })
     }
 
@@ -623,6 +625,18 @@ fn solve(
                 );
                 job.serial = true;
             }
+            let too_late = job.tracks.iter().enumerate().any(|(i, track)| {
+                let rest = &track.legs[job.starts[i].len()..];
+                let mut end = job.finish(i);
+                for leg in rest {
+                    end = (end + leg.dwell).max(job.now) + leg.spans;
+                }
+                end as f32 * job.knot > job.incumbent
+            });
+            if too_late {
+                answers[i] = Some(Err(Rejected::Uncertified));
+                continue;
+            }
             let mut curve = job.compose();
             // Recompute the interval on the assembled curve: subdivision rounds in f32, and
             // several moving joints can load a torque-limited link together.
@@ -874,14 +888,28 @@ pub(crate) fn time_plans(
             .iter()
             .map(|&k| Job::new(on.robot(), &requests[k]))
             .collect::<Result<Vec<_>>>()?;
+        let original: Vec<_> = items
+            .iter()
+            .map(|&k| {
+                Trajectory::time(
+                    on.robot(),
+                    &result.paths[indexes[k]],
+                    &crate::Timing::default(),
+                )
+            })
+            .collect();
+        for (job, previous) in jobs.iter_mut().zip(&original) {
+            if let Ok(t) = previous {
+                job.incumbent = t.duration();
+            }
+        }
         let answers = solve(on, worlds, &mut jobs, deadline)?;
         Ok(items
             .iter()
             .zip(answers)
-            .map(|(&k, answer)| {
+            .zip(original)
+            .map(|((&k, answer), original)| {
                 let ix = indexes[k];
-                let original =
-                    Trajectory::time(on.robot(), &result.paths[ix], &crate::Timing::default());
                 let chosen = match (answer, original) {
                     (Ok(c), Ok(t)) if c.trajectory.duration() <= t.duration() => Ok(c.trajectory),
                     (_, Ok(t)) => sweep::certify(on, worlds, requests[k].world, &t).map(|()| t),

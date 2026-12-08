@@ -11,41 +11,43 @@ use crate::{
     Robot, RobotPart, Timing, Trajectory, Worlds, held, trajopt,
 };
 
-pub(crate) fn check_ongoing(robot: &Robot, problems: &[PlanProblem]) -> Result<()> {
-    for (i, p) in problems.iter().enumerate() {
-        let Some((source, elapsed)) = &p.ongoing else {
-            continue;
-        };
+pub(crate) fn check_ongoing(robot: &Robot, p: &PlanProblem, i: usize) -> Result<()> {
+    let Some((source, elapsed)) = &p.ongoing else {
+        return Ok(());
+    };
+    ensure_input!(
+        p.start.len() == robot.dof()
+            && !p.hold.is_empty()
+            && p.hold.iter().all(|&j| j < robot.dof()),
+        "problem {i} needs held joints and a full start for ongoing motion"
+    );
+    source.check_recording(robot)?;
+    ensure_input!(
+        elapsed.is_finite() && *elapsed >= 0. && *elapsed <= source.duration(),
+        "problem {i} ongoing time {elapsed} is outside its trajectory"
+    );
+    let mut state = JointState::new(robot.dof());
+    source.at(*elapsed, &mut state);
+    ensure_input!(
+        p.hold.iter().all(|&j| p.start[j] == state.position[j]),
+        "problem {i} start differs from its ongoing motion on a held joint"
+    );
+    ensure_input!(
+        source.duration().is_finite(),
+        "problem {i} ongoing duration must be finite"
+    );
+    let pins = held::pinned(&p.holding, &p.constraints);
+    // A tie may stay entirely on either clock. Taking only part of its joints would
+    // separate the motions that keep the tie.
+    for c in pins.iter() {
+        let joints = std::iter::once(c.hand)
+            .chain(c.relative_to)
+            .flat_map(|h| robot.hand_joints(h));
         ensure_input!(
-            p.start.len() == robot.dof()
-                && !p.hold.is_empty()
-                && p.hold.iter().all(|&j| j < robot.dof()),
-            "problem {i} needs held joints and a full start for ongoing motion"
-        );
-        source.check_recording(robot)?;
-        ensure_input!(
-            elapsed.is_finite() && *elapsed >= 0. && *elapsed <= source.duration(),
-            "problem {i} ongoing time {elapsed} is outside its trajectory"
-        );
-        let mut state = JointState::new(robot.dof());
-        source.at(*elapsed, &mut state);
-        ensure_input!(
-            p.hold.iter().all(|&j| p.start[j] == state.position[j]),
-            "problem {i} start differs from its ongoing motion on a held joint"
-        );
-        // The free and busy arms keep independent clocks. Ties crossing that boundary cannot
-        // be enforced by independently changing departure time.
-        let chains = super::arms(robot);
-        ensure_input!(
-            chains.is_some_and(|chains| chains
-                .iter()
-                .all(|chain| chain.iter().all(|j| p.hold.contains(j))
-                    || chain.iter().all(|j| !p.hold.contains(j)))),
-            "problem {i} ongoing motion needs disjoint free and held arm chains"
-        );
-        ensure_input!(
-            p.constraints.is_empty() && p.holding.iter().all(|h| h.also.is_empty()),
-            "problem {i} ongoing motion cannot split a constrained or shared grasp"
+            joints.clone().all(|j| p.hold.contains(&j))
+                || joints.into_iter().all(|j| !p.hold.contains(&j)),
+            "problem {i} ongoing motion splits a constraint on hand {}",
+            c.hand.0
         );
     }
     Ok(())
@@ -109,7 +111,8 @@ fn fit(
     t.at(0., &mut state);
     // Test every 5 ms departure through the busy motion's exact endpoint. A later departure
     // encounters the same stationary geometry. A moving start cannot wait.
-    let ticks = if p.start_motion.is_some() {
+    let stationary = path.chunks_exact(t.dof).all(|q| q == &path[..t.dof]);
+    let ticks = if p.start_motion.is_some() || stationary {
         0
     } else {
         (end / 0.005).ceil() as usize
@@ -122,6 +125,29 @@ fn fit(
             .position(|l| l.name == name)
             .is_some_and(|l| on.robot().chain(l).all(|(_, j)| p.hold.contains(&j)))
     };
+    if let Goal::Poses(goals) = &p.goal {
+        let fk = on.robot().fk(&t.end());
+        let ik = PlanOptions::default().settings().goal_ik;
+        let hands: Vec<_> = goals
+            .iter()
+            .enumerate()
+            .filter_map(|(h, g)| {
+                Some(crate::HandResidual::measured(
+                    on.robot(),
+                    &fk,
+                    h,
+                    p.tool_offsets.get(h).copied().flatten(),
+                    (*g)?,
+                    &ik,
+                ))
+            })
+            .collect();
+        if hands.iter().any(|h| !h.converged) {
+            return Err(PlanFailure::GoalUnreachable { hands });
+        }
+    }
+    let pins = held::pinned(&p.holding, &p.constraints);
+    let region = (!pins.is_empty()).then(|| crate::constraint::Region::new(on.robot(), &pins));
     let mut witness = None;
     let mut last_time = None;
     for k in 0..=ticks {
@@ -143,7 +169,7 @@ fn fit(
                 continue;
             }
         }
-        match sweep::certify(on, worlds, p.world, &t) {
+        match sweep::certify_region(on, worlds, p.world, &t, region.as_ref()) {
             Ok(()) if t.check(on.robot(), Some(&state)).is_ok() => return Ok(t),
             Err(sweep::Failure::Collision { time, contacts }) => {
                 let immutable = time == 0.
@@ -211,6 +237,11 @@ pub(crate) fn continue_plans(
                     if let Goal::Joints(q) = &mut proxy.goal {
                         q[j] = state.position[j];
                     }
+                }
+                let pins=held::pinned(&p.holding,&p.constraints);
+                if !pins.is_empty() && (crate::constraint::breach(device.robot(),&pins,&proxy.start).is_some() ||
+                    matches!(&proxy.goal,Goal::Joints(q) if crate::constraint::breach(device.robot(),&pins,q).is_some())){
+                    pending.push(i);return false;
                 }
                 if proxy.start == p.start {
                     pending.push(i);

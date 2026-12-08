@@ -782,7 +782,14 @@ fn reach(planner: &Cell, check: &Cell, mounts: &[Pose], seed: u64) -> Result<()>
         let plans = batchplan::plan(&planner.device, &planner.worlds, &[p], &options)?;
         times.push(clock.elapsed().as_secs_f64() * 1000.0);
         if let Ok(solution) = plans.at(0) {
-            let t = Trajectory::time(planner.device.robot(), solution.path, &Timing::default())?;
+            let timed;
+            let t = if let Some(t) = solution.trajectory {
+                t
+            } else {
+                timed =
+                    Trajectory::time(planner.device.robot(), solution.path, &Timing::default())?;
+                &timed
+            };
             ensure!(
                 check.clear(&t.sample(HZ as f32)?.positions)?,
                 "reach replay collided"

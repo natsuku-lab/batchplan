@@ -686,7 +686,6 @@ pub fn plan(
 ) -> Result<PlanResult> {
     o.check()?;
     let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
-    crate::together::check_ongoing(device.robot(), problems)?;
     let mut result = plan_with(device, worlds, problems, &o.settings())?;
     crate::together::time_plans(device, worlds, problems, &mut result, deadline)?;
     crate::together::continue_plans(device, worlds, problems, o, &mut result, deadline)?;
@@ -1012,6 +1011,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
             );
         }
         held::check_holding(robot, worlds, &p.holding, || format!("problem {pi}"))?;
+        crate::together::check_ongoing(robot, p, pi)?;
     }
     Ok(())
 }

@@ -17,7 +17,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
-- For independent goals on several arms, `plan` returns a trajectory in which each arm arrives when it can, with total duration at most that of synchronized motion.
+- **Breaking:** `PlanProblem` literals add `ongoing` (`None` for a static hold). For independent goals on several arms, `plan` returns a trajectory in which each arm arrives when it can, with total duration at most that of synchronized motion.
 
 - Searches with held joints cache stationary link poses and stationary-pair collision checks within
   each query, producing identical plans faster on one-hand moves and multi-arm order legs.

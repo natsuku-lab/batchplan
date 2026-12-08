@@ -371,9 +371,9 @@ impl Trajectory {
     #[must_use]
     pub fn duration(&self) -> f32 {
         let own = self.native_duration();
-        self.remaining.as_ref().map_or(own, |r| {
-            (own + r.delay).max(r.source.duration() - r.elapsed)
-        })
+        self.remaining
+            .as_ref()
+            .map_or(own, |r| (own + r.delay).max(r.duration()))
     }
 
     fn native_duration(&self) -> f32 {
@@ -510,7 +510,8 @@ impl Trajectory {
     /// state at `t`. It keeps the joints' limits; caps on a hand's speed
     /// ([`Timing::hand_speeds`]) are not kept. Errors with [`Error::Unsafe`] if no such
     /// stop ends before the path does, where this trajectory comes to rest anyway. Where the
-    /// robot keeps torque limits, the stop keeps them.
+    /// robot keeps torque limits, the stop keeps them. A moving command with overlapping clocks
+    /// returns `Error::Unsafe` when no brake along their joint path is available.
     pub fn stop(&self, robot: &Robot, t: f32) -> Result<Self> {
         self.stop_carrying(robot, t, None)
     }
@@ -529,6 +530,16 @@ impl Trajectory {
             robot.dof()
         );
         if self.remaining.is_some() {
+            let mut state = JointState::new(self.dof);
+            self.at(t, &mut state);
+            if state
+                .velocity
+                .iter()
+                .chain(&state.acceleration)
+                .all(|v| v.abs() < 1e-6)
+            {
+                return Self::timed(robot, &state.position.repeat(7), 1., &[], carried);
+            }
             return Err(Error::Unsafe("a shared path-preserving brake is unavailable for overlapping clocks; the command comes to rest at its end".into()));
         }
         let (s0, v0, a0) = self.map_at(t);

@@ -1429,6 +1429,10 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    not(feature = "plan"),
+    expect(dead_code, reason = "only swept checks vary the threshold by pair")
+)]
 pub(crate) enum Pair {
     World { link: usize, grid: Option<usize> },
     Links(usize, usize),

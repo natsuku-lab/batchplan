@@ -15,6 +15,16 @@ pub(crate) struct Remaining {
 }
 
 impl Remaining {
+    pub(crate) fn duration(&self) -> f32 {
+        let end = self.source.duration();
+        let dt = end - self.elapsed;
+        if self.elapsed + dt < end {
+            dt.next_up()
+        } else {
+            dt
+        }
+    }
+
     pub(super) fn time(&self, t: f32) -> f32 {
         (t.max(0.) + self.elapsed).min(self.source.duration())
     }

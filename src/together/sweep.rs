@@ -23,6 +23,7 @@ struct Sweep<'a> {
     chains: Vec<Vec<Lever>>,
     grid_slopes: &'a [f64],
     scale: f64,
+    region: Option<&'a crate::constraint::Region>,
 }
 
 impl<'a> Sweep<'a> {
@@ -31,6 +32,7 @@ impl<'a> Sweep<'a> {
         worlds: &'a Worlds,
         world: WorldId,
         ranges: &[(f64, f64)],
+        region: Option<&'a crate::constraint::Region>,
     ) -> Option<Self> {
         let robot = device.robot();
         let mut chains = Vec::new();
@@ -110,6 +112,7 @@ impl<'a> Sweep<'a> {
             chains,
             grid_slopes,
             scale,
+            region,
         })
     }
 
@@ -154,6 +157,11 @@ impl<'a> Sweep<'a> {
                     .unwrap_or(0) as f64);
 
         let fk = self.robot.fk(&q.position);
+        if self.region.is_some_and(|region| !region.contains(&fk)) {
+            return Err(Failure::Uncertified);
+        }
+        let check_pins =
+            self.region.is_some() && (hi - lo > 0.005 || travel.iter().any(|&v| v > 0.02));
         let mut near = cpu::nearby(self.robot, self.scene, &fk, |pair| {
             let bound = match pair {
                 cpu::Pair::World { link, grid } => {
@@ -193,10 +201,10 @@ impl<'a> Sweep<'a> {
                 contacts: near,
             });
         }
-        if near.is_empty() {
+        if near.is_empty() && !check_pins {
             return Ok(());
         }
-        if largest <= pad || mid == lo || mid == hi || depth == 32 {
+        if (largest <= pad && !check_pins) || mid == lo || mid == hi || depth == 32 {
             return Err(Failure::Uncertified);
         }
         let left = self.interval(curve, lo, mid, depth + 1);
@@ -214,11 +222,24 @@ pub(super) fn certify(
     id: WorldId,
     curve: &Trajectory,
 ) -> Result<(), Failure> {
+    certify_region(d, w, id, curve, None)
+}
+pub(super) fn certify_region(
+    d: &Device,
+    w: &Worlds,
+    id: WorldId,
+    curve: &Trajectory,
+    region: Option<&crate::constraint::Region>,
+) -> Result<(), Failure> {
     let mut ranges = vec![(f64::INFINITY, f64::NEG_INFINITY); curve.dof];
     curve.joint_ranges(&mut ranges);
-    let sweep = Sweep::new(d, w, id, &ranges).ok_or(Failure::Uncertified)?;
+    let sweep = Sweep::new(d, w, id, &ranges, region).ok_or(Failure::Uncertified)?;
     for (time, q) in [(0., curve.start()), (curve.duration(), curve.end())] {
-        let contacts = cpu::contacts(d.robot(), sweep.scene, &d.robot().fk(&q), 0.);
+        let fk = d.robot().fk(&q);
+        if region.is_some_and(|r| !r.contains(&fk)) {
+            return Err(Failure::Uncertified);
+        }
+        let contacts = cpu::contacts(d.robot(), sweep.scene, &fk, 0.);
         if !contacts.is_empty() {
             return Err(Failure::Collision { time, contacts });
         }
