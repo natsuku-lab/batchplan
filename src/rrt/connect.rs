@@ -570,10 +570,8 @@ pub(crate) struct Connect<'call> {
     pub(super) max_iterations: usize,
     pub(super) start: Vec<f32>,
     goals: Vec<Vec<f32>>,
-    /// Per joint, whether it stays where `start` has it.
-    pub(super) held: Vec<bool>,
-    /// Shared held-joint mask passed to `EdgeQuery` when at least one joint is held.
-    pub(super) held_mask: Option<Arc<[bool]>>,
+    /// Per joint, whether it stays where `start` has it; `None` when no joint is held.
+    pub(super) held: Option<Arc<[bool]>>,
     pub(super) free_goals: Vec<usize>,
     /// The extending tree, then the other; `start_first` while the first is the start's.
     pub(super) trees: [Tree; 2],
@@ -628,10 +626,10 @@ impl<'call> Connect<'call> {
         let n = robot.dof();
         let projector =
             (!p.constraints.is_empty()).then(|| Projector::new(robot, &p.constraints, &p.hold));
-        let held: Vec<bool> = (0..n).map(|j| p.hold.contains(&j)).collect();
-        let held_mask = (held.contains(&true)
-            && p.goals.iter().all(|g| holds(&p.start, g, &p.hold)))
-        .then(|| Arc::from(held.as_slice()));
+        let held = (!p.hold.is_empty()).then(|| {
+            let mask: Vec<bool> = (0..n).map(|j| p.hold.contains(&j)).collect();
+            Arc::from(mask.as_slice())
+        });
         Self {
             robot,
             world: p.world,
@@ -641,7 +639,6 @@ impl<'call> Connect<'call> {
             start: p.start.clone(),
             goals: p.goals.clone(),
             held,
-            held_mask,
             free_goals: vec![],
             trees: [Tree::new(&robot.continuous), Tree::new(&robot.continuous)],
             start_first: true,
@@ -704,6 +701,10 @@ impl<'call> Connect<'call> {
         self.stage = Stage::Straight;
     }
 
+    pub(super) fn is_held(&self, j: usize) -> bool {
+        self.held.as_deref().is_some_and(|h| h[j])
+    }
+
     /// The free goal nearest the start, turned toward it, into `line_goal`, and the directions
     /// across the line from the start to it that via points move in: each joint's axis, both ways,
     /// with the part along the line removed.
@@ -720,7 +721,8 @@ impl<'call> Connect<'call> {
         let length = distance(&self.line_goal, &self.start);
         let mut d = vec![0.0; n];
         self.directions.clear();
-        let free = (0..2 * n).filter(|k| !self.held[k / 2]);
+        let held = self.held.as_deref();
+        let free = (0..2 * n).filter(|k| !held.is_some_and(|h| h[k / 2]));
         for k in free {
             d.fill(0.0);
             d[k / 2] = if k % 2 == 0 { 1.0 } else { -1.0 };
@@ -740,7 +742,7 @@ impl<'call> Connect<'call> {
         if self.sampling == Sampling::JointRanges || !self.across.is_empty() || length == 0.0 {
             return;
         }
-        let free = (0..n).filter(|&j| !self.held[j]);
+        let free = (0..n).filter(|&j| !held.is_some_and(|h| h[j]));
         for j in free {
             d.fill(0.0);
             d[j] = 1.0;
@@ -833,7 +835,7 @@ impl<'call> Connect<'call> {
             spacing: self.resolution,
             keep: self.keep.clone(),
             region: self.region.clone(),
-            held: self.held_mask.clone(),
+            held: self.held.clone(),
         })
     }
 
@@ -942,7 +944,7 @@ pub(super) fn place(
     start: &[f32],
     line_goal: &[f32],
     across: &[f32],
-    held: &[bool],
+    held: Option<&[bool]>,
     tube: Option<f32>,
     target: &mut [f32],
     unit: &mut Vec<f32>,
@@ -965,7 +967,7 @@ pub(super) fn place(
         }
     }
     for (j, t) in target.iter_mut().enumerate() {
-        *t = if held[j] {
+        *t = if held.is_some_and(|h| h[j]) {
             start[j]
         } else if tube.is_none() {
             robot.lower[j] + *t * (robot.upper[j] - robot.lower[j])
@@ -1190,7 +1192,7 @@ impl Search for Connect<'_> {
                         spacing: self.resolution,
                         keep: self.keep.clone(),
                         region: self.region.clone(),
-                        held: self.held_mask.clone(),
+                        held: self.held.clone(),
                     });
                 }
                 &Stage::Bend(k) => {
@@ -1271,7 +1273,7 @@ impl Search for Connect<'_> {
                         &self.start,
                         &self.line_goal,
                         &self.across,
-                        &self.held,
+                        self.held.as_deref(),
                         tube,
                         target,
                         &mut self.new,

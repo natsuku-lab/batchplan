@@ -324,6 +324,25 @@ struct LaneState {
     fk_evals: Vec<usize>,
     #[cfg(test)]
     placements: Vec<usize>,
+    #[cfg(test)]
+    stationary_world_checks: usize,
+    #[cfg(test)]
+    stationary_pair_checks: usize,
+}
+
+/// Monotone finite margin bounds cached for a stationary held state: no real float can collide
+/// with an unknown (`None`) bound.
+#[derive(Default)]
+struct MarginBounds {
+    clear_at: Option<f32>,
+    blocked_at: Option<f32>,
+}
+
+impl MarginBounds {
+    fn reset(&mut self) {
+        self.clear_at = None;
+        self.blocked_at = None;
+    }
 }
 
 /// Cached partition and stationary-link checks for consecutive held queries that share their
@@ -346,13 +365,10 @@ struct HeldCache {
     stationary_pairs: Vec<(usize, usize, f32, f32)>,
     /// World index this cache's stationary-world thresholds apply to (`None` when uncached).
     world_key: Option<usize>,
-    /// Largest world margin proven clear (`-1.0` before checked) and smallest proven blocked.
-    world_clear_at: f32,
-    world_blocked_at: f32,
-    /// Largest self-collision `apart` margin proven clear (`-1.0` before checked) and smallest
-    /// proven blocked.
-    apart_clear_at: f32,
-    apart_blocked_at: f32,
+    /// Largest finite world margin proven clear and smallest proven blocked.
+    world_margins: MarginBounds,
+    /// Largest finite self-collision `apart` margin proven clear and smallest proven blocked.
+    apart_margins: MarginBounds,
 }
 
 impl HeldCache {
@@ -412,21 +428,24 @@ impl HeldCache {
 /// Working memory for one call.
 pub(crate) struct LaneScratch {
     state: LaneState,
-    held: HeldCache,
+    held: Option<Box<HeldCache>>,
 }
 
 impl LaneScratch {
     /// Clears cached stationary-world thresholds when entering a new slice of prepared worlds.
     pub(crate) fn clear_held_world(&mut self) {
-        self.held.world_key = None;
-        self.held.world_clear_at = -1.0;
-        self.held.world_blocked_at = f32::INFINITY;
+        if let Some(cache) = &mut self.held {
+            cache.world_key = None;
+            cache.world_margins.reset();
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn reset_counts(&mut self) {
         self.state.fk_evals.fill(0);
         self.state.placements.fill(0);
+        self.state.stationary_world_checks = 0;
+        self.state.stationary_pair_checks = 0;
     }
 
     #[cfg(test)]
@@ -437,6 +456,16 @@ impl LaneScratch {
     #[cfg(test)]
     pub(crate) fn placements(&self) -> &[usize] {
         &self.state.placements
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stationary_world_checks(&self) -> usize {
+        self.state.stationary_world_checks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stationary_pair_checks(&self) -> usize {
+        self.state.stationary_pair_checks
     }
 }
 
@@ -631,8 +660,12 @@ impl Lanes {
                 fk_evals: vec![0; links],
                 #[cfg(test)]
                 placements: vec![0; links],
+                #[cfg(test)]
+                stationary_world_checks: 0,
+                #[cfg(test)]
+                stationary_pair_checks: 0,
             },
-            held: HeldCache::default(),
+            held: None,
         }
     }
 
@@ -804,7 +837,9 @@ impl Lanes {
     /// lanes, and runs forward kinematics; sphere centres follow per link (`place`).
     #[inline(always)]
     fn pose<S: Simd>(&self, simd: S, q: &[f32], s: &mut LaneScratch) {
-        s.held.active = false;
+        if let Some(cache) = &mut s.held {
+            cache.active = false;
+        }
         let state = &mut s.state;
         state.placed.fill(false);
         if self.has_clusters {
@@ -846,7 +881,8 @@ impl Lanes {
             first_q.len() >= self.dof,
             "first configuration has at least dof values"
         );
-        let LaneScratch { state, held: cache } = s;
+        let cache = s.held.get_or_insert_with(Box::default);
+        let state = &mut s.state;
         let same_mask = cache.held.as_slice() == held;
         let hit = cache.active
             && same_mask
@@ -858,8 +894,7 @@ impl Lanes {
         if hit {
             if cache.world_key != world_key {
                 cache.world_key = world_key;
-                cache.world_clear_at = -1.0;
-                cache.world_blocked_at = f32::INFINITY;
+                cache.world_margins.reset();
             }
             return;
         }
@@ -886,11 +921,9 @@ impl Lanes {
             self.bound_center(simd, link, state);
         }
         cache.active = true;
-        cache.apart_clear_at = -1.0;
-        cache.apart_blocked_at = f32::INFINITY;
+        cache.apart_margins.reset();
         cache.world_key = world_key;
-        cache.world_clear_at = -1.0;
-        cache.world_blocked_at = f32::INFINITY;
+        cache.world_margins.reset();
     }
 
     /// Loads only moving joints of `q` into `state.q` and runs forward kinematics only for moving
@@ -1082,24 +1115,24 @@ impl Lanes {
         s: &mut LaneScratch,
     ) -> bool {
         self.pose(simd, q, s);
-        let s = &mut s.state;
-        if let Some(region) = region
-            && !inside(simd, region, s)
-        {
-            return false;
-        }
-        let margin = F::simd_from(simd, margin);
-        if !self.world_keep(simd, world, &self.world_links, margin, s) {
-            return false;
-        }
-        let apart = F::simd_from(simd, apart);
-        self.pairs_keep::<S, APART>(simd, &self.pair_links, &self.pairs, apart, s)
+        self.check_active::<S, APART>(
+            simd,
+            world,
+            &self.world_links,
+            &self.pair_links,
+            &self.pairs,
+            margin,
+            apart,
+            region,
+            &mut s.state,
+        )
     }
 
     /// `keeps_with` after [`Lanes::prepare_held`]: checks stationary links and stationary-only
-    /// pairs once per held state (and per margin threshold where margins ramp), updates forward
-    /// kinematics only for moving links, and checks only moving links against the world and pairs
-    /// with at least one moving link.
+    /// pairs once per held state (and per finite margin threshold where margins ramp), updates
+    /// forward kinematics only for moving links, and runs the same active-link checks on moving
+    /// links and pairs with at least one moving link. Non-finite margins fall back to
+    /// [`Lanes::keeps_with`].
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -1115,15 +1148,30 @@ impl Lanes {
         region: Option<&Region>,
         s: &mut LaneScratch,
     ) -> bool {
-        let LaneScratch { state, held: cache } = s;
+        let finite =
+            margin.iter().all(|m| m.is_finite()) && (!APART || apart.iter().all(|a| a.is_finite()));
+        if !finite {
+            return self.keeps_with::<S, APART>(simd, world, q, margin, apart, region, s);
+        }
+        let cache = s
+            .held
+            .as_deref_mut()
+            .expect("prepare_held must precede keeps_held_with");
+        let state = &mut s.state;
         debug_assert!(cache.active, "prepare_held must precede keeps_held_with");
         let has_world = !world.primitives.is_empty() || !world.grids.is_empty();
         if has_world && !cache.stationary_world_links.is_empty() {
-            let m_max = margin.into_iter().fold(0.0f32, f32::max);
-            if cache.world_key.is_some() && m_max >= cache.world_blocked_at {
+            let m_max = margin.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            if cache.world_key.is_some()
+                && cache.world_margins.blocked_at.is_some_and(|b| m_max >= b)
+            {
                 return false;
             }
-            if cache.world_key.is_none() || m_max > cache.world_clear_at {
+            if cache.world_key.is_none() || cache.world_margins.clear_at.is_none_or(|c| m_max > c) {
+                #[cfg(test)]
+                {
+                    state.stationary_world_checks += 1;
+                }
                 let clear = self.world_keep(
                     simd,
                     world,
@@ -1133,25 +1181,35 @@ impl Lanes {
                 );
                 if !clear {
                     if cache.world_key.is_some() {
-                        cache.world_blocked_at = m_max;
+                        cache.world_margins.blocked_at = Some(
+                            cache
+                                .world_margins
+                                .blocked_at
+                                .map_or(m_max, |b| b.min(m_max)),
+                        );
                     }
                     return false;
                 }
                 if cache.world_key.is_some() {
-                    cache.world_clear_at = m_max;
+                    cache.world_margins.clear_at =
+                        Some(cache.world_margins.clear_at.map_or(m_max, |c| c.max(m_max)));
                 }
             }
         }
         if !cache.stationary_pairs.is_empty() {
             let a_max = if APART {
-                apart.into_iter().fold(0.0f32, f32::max)
+                apart.into_iter().fold(f32::NEG_INFINITY, f32::max)
             } else {
                 0.0
             };
-            if a_max >= cache.apart_blocked_at {
+            if cache.apart_margins.blocked_at.is_some_and(|b| a_max >= b) {
                 return false;
             }
-            if a_max > cache.apart_clear_at {
+            if cache.apart_margins.clear_at.is_none_or(|c| a_max > c) {
+                #[cfg(test)]
+                {
+                    state.stationary_pair_checks += 1;
+                }
                 let clear = self.pairs_keep::<S, APART>(
                     simd,
                     &[],
@@ -1160,33 +1218,64 @@ impl Lanes {
                     state,
                 );
                 if !clear {
-                    cache.apart_blocked_at = a_max;
+                    cache.apart_margins.blocked_at = Some(
+                        cache
+                            .apart_margins
+                            .blocked_at
+                            .map_or(a_max, |b| b.min(a_max)),
+                    );
                     return false;
                 }
-                cache.apart_clear_at = a_max;
+                cache.apart_margins.clear_at =
+                    Some(cache.apart_margins.clear_at.map_or(a_max, |c| c.max(a_max)));
             }
         }
         self.pose_moving(simd, q, state, cache);
+        self.check_active::<S, APART>(
+            simd,
+            world,
+            &cache.moving_world_links,
+            &cache.moving_pair_links,
+            &cache.active_pairs,
+            margin,
+            apart,
+            region,
+            state,
+        )
+    }
+
+    /// Region, world and self-collision check sequence shared by whole-robot and held-joint calls.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared inline hot path for whole-robot and held checks"
+    )]
+    fn check_active<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        world_links: &[(usize, usize, usize, [f32; 4])],
+        pair_links: &[usize],
+        pairs: &[(usize, usize, f32, f32)],
+        margin: [f32; LANES],
+        apart: [f32; LANES],
+        region: Option<&Region>,
+        s: &mut LaneState,
+    ) -> bool {
         if let Some(region) = region
-            && !inside(simd, region, state)
+            && !inside(simd, region, s)
         {
             return false;
         }
-        if has_world && !cache.moving_world_links.is_empty() {
+        if !world_links.is_empty() {
             let margin = F::simd_from(simd, margin);
-            if !self.world_keep(simd, world, &cache.moving_world_links, margin, state) {
+            if !self.world_keep(simd, world, world_links, margin, s) {
                 return false;
             }
         }
-        if !cache.active_pairs.is_empty() {
+        if !pairs.is_empty() {
             let apart = F::simd_from(simd, apart);
-            if !self.pairs_keep::<S, APART>(
-                simd,
-                &cache.moving_pair_links,
-                &cache.active_pairs,
-                apart,
-                state,
-            ) {
+            if !self.pairs_keep::<S, APART>(simd, pair_links, pairs, apart, s) {
                 return false;
             }
         }

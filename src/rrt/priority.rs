@@ -76,7 +76,12 @@ impl<'a> Priority<'a> {
             return None;
         }
         let arms: Vec<Vec<usize>> = moving
-            .map(|arm| arm.iter().copied().filter(|&j| !search.held[j]).collect())
+            .map(|arm| {
+                arm.iter()
+                    .copied()
+                    .filter(|&j| !search.is_held(j))
+                    .collect()
+            })
             .collect();
         let positions = vec![Position::Start; arms.len()];
         let leg_samples = options.max_iterations.div_ceil(arms.len());

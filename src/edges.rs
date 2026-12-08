@@ -328,16 +328,19 @@ fn answered<S: Simd>(
     query: &EdgeQuery,
     scratch: &mut EdgeScratch,
 ) -> usize {
-    if let Some(held) = query.held.as_deref() {
-        return answered_held(simd, lanes, world, query, held, scratch);
+    if let Some(held) = query.held.as_deref()
+        && let Some(answer) = answered_held(simd, lanes, world, query, held, scratch)
+    {
+        return answer;
     }
     answered_with::<S, false>(simd, lanes, world, query, scratch)
 }
 
-/// [`answered`] for a query holding `held` joints constant: enters the search's SIMD level out of
-/// line so the unheld path keeps its code size, prepares stationary links once per query (reusing
-/// them across consecutive queries with the same held values), and checks only moving links and
-/// active pairs per pass.
+/// [`answered`] for a query holding `held` joints constant: kept out of line so the unheld search
+/// loop keeps its code size. Eligibility is decided from the actual configurations in `query.edges`
+/// (returning `None` to fall back to whole-robot checking whenever any marked joint differs in bits
+/// or is non-finite / negative zero on an interpolated edge).
+#[inline(never)]
 fn answered_held<S: Simd>(
     simd: S,
     lanes: &Lanes,
@@ -345,27 +348,34 @@ fn answered_held<S: Simd>(
     query: &EdgeQuery,
     held: &[bool],
     scratch: &mut EdgeScratch,
-) -> usize {
+) -> Option<usize> {
     let n = lanes.dof();
     if query.edges.len() < n {
-        return 0;
+        return Some(0);
     }
-    debug_assert!(
-        query.edges.chunks_exact(n).all(|cfg| {
-            held.iter()
-                .enumerate()
-                .all(|(j, &h)| !h || cfg[j] == query.edges[j])
-        }),
-        "held joints must keep identical values across every configuration of an EdgeQuery"
-    );
+    if held.len() != n || !query.edges.len().is_multiple_of(n) {
+        return None;
+    }
+    let first = &query.edges[..n];
+    let neg_zero = (-0.0f32).to_bits();
+    let eligible = held.iter().enumerate().all(|(j, &h)| {
+        !h || (first[j].is_finite() && (query.wanted.is_none() || first[j].to_bits() != neg_zero))
+    }) && query.edges.chunks_exact(n).skip(1).all(|cfg| {
+        held.iter()
+            .enumerate()
+            .all(|(j, &h)| !h || cfg[j].to_bits() == first[j].to_bits())
+    });
+    if !eligible {
+        return None;
+    }
     let world_key = (query.wanted != Some(Wanted::RobotPrefix)).then_some(query.world);
-    simd.vectorize(
+    Some(simd.vectorize(
         #[inline(always)]
         || {
-            lanes.prepare_held(simd, world_key, held, &query.edges[..n], &mut scratch.lanes);
+            lanes.prepare_held(simd, world_key, held, first, &mut scratch.lanes);
             answered_with::<S, true>(simd, lanes, world, query, scratch)
         },
-    )
+    ))
 }
 
 /// The answer to `query` in its world; with `HELD`, stationary links are cached in `scratch.lanes`.
@@ -1330,7 +1340,7 @@ mod tests {
                     };
                     Arc::new(Region::new(&robot, &[c]))
                 });
-                let (wanted, edges) = if i % 4 == 3 {
+                let (wanted, mut edges) = if i % 4 == 3 {
                     let count = 3 + i % 10;
                     let edges: Vec<f32> = (0..count).flat_map(|_| variant()).collect();
                     (None, edges)
@@ -1342,6 +1352,14 @@ mod tests {
                     let w = [Wanted::Prefix, Wanted::FirstValid, Wanted::RobotPrefix][i % 3];
                     (Some(w), edges)
                 };
+                // Periodically perturb a marked-held joint in one configuration (as continuous
+                // wrapping or subnormal rounding can) to verify eligibility falls back cleanly.
+                if i % 11 == 0
+                    && edges.len() >= 2 * n
+                    && let Some(j_held) = held_vec.iter().position(|&h| h)
+                {
+                    edges[n + j_held] = 0.0;
+                }
                 let q = EdgeQuery {
                     world,
                     edges,
@@ -1392,5 +1410,374 @@ mod tests {
                 robot.name()
             );
         }
+    }
+
+    /// A marked-held continuous joint wrapped by `turn_toward` (`2^-24` rad → `0`) generates
+    /// configurations differing from the held value; eligibility must come from the generated
+    /// configurations so the endpoint collision is never missed in release builds.
+    #[test]
+    fn held_wrapped_continuous_joint_cannot_miss_collision() {
+        use std::collections::BTreeMap;
+
+        use crate::robot::{CollisionModel, RobotOptions};
+        use crate::rrt::{RrtOptions, RrtProblem, connect};
+
+        let urdf = r#"<robot name="continuous_lever">
+            <link name="base"/>
+            <link name="mover"/>
+            <link name="lever"/>
+            <joint name="j0" type="revolute">
+                <parent link="base"/><child link="mover"/>
+                <axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/>
+            </joint>
+            <joint name="j1" type="continuous">
+                <parent link="base"/><child link="lever"/>
+                <axis xyz="0 0 1"/><limit effort="1" velocity="1"/>
+            </joint>
+        </robot>"#;
+        let model = CollisionModel {
+            spheres: BTreeMap::from([
+                ("mover".into(), vec![[0.0, 0.0, 2.0, 0.01]]),
+                ("lever".into(), vec![[1.0, 0.0, 0.0, 0.01]]),
+            ]),
+            ..Default::default()
+        };
+        let robot = Robot::from_urdf(
+            urdf,
+            &RobotOptions {
+                ee_links: vec!["mover".into()],
+                collision_model: Some(model),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let q = 2.0f32.powi(-24);
+        let start = vec![0.0, q];
+        let goal = vec![0.5, q];
+        let mut wrapped = goal.clone();
+        robot.turn_toward(&start, &mut wrapped);
+        assert_eq!(
+            wrapped[1], 0.0,
+            "turn_toward must wrap 2^-24 rad to 0 in f32 to reproduce the defect"
+        );
+
+        let obstacle = Obstacle::sphere(Vec3::new(1.0, -0.02 + 3.0e-8, 0.0), 0.01);
+        let world = World::new(vec![obstacle]);
+        let cpu = Device::cpu(&robot).unwrap();
+        let worlds = cpu.upload(&[world]).unwrap();
+        let c_start = cpu.clearance(&worlds, &[WorldId(0)], &start, &[]).unwrap()[0];
+        let c_goal = cpu.clearance(&worlds, &[WorldId(0)], &goal, &[]).unwrap()[0];
+        let c_wrapped = cpu
+            .clearance(&worlds, &[WorldId(0)], &wrapped, &[])
+            .unwrap()[0];
+        assert!(
+            c_start.world > 0.0 && c_goal.world > 0.0,
+            "start ({}) and goal ({}) must be clear at q = 2^-24",
+            c_start.world,
+            c_goal.world
+        );
+        assert!(
+            c_wrapped.world < 0.0,
+            "wrapped endpoint must penetrate at j1 = 0, got {}",
+            c_wrapped.world
+        );
+
+        // Direct EdgeQuery with differing generated value on marked-held joint 1.
+        let held_mask: Arc<[bool]> = Arc::from([false, true].as_slice());
+        let edge = [&start[..], &wrapped].concat();
+        let make_query = |held| EdgeQuery {
+            world: 0,
+            edges: edge.clone(),
+            wanted: Some(Wanted::Prefix),
+            spacing: 0.05,
+            keep: None,
+            region: None,
+            held,
+        };
+        let mut ask_held = Asker {
+            queries: vec![make_query(Some(held_mask))],
+            answers: vec![],
+        };
+        let mut ask_full = Asker {
+            queries: vec![make_query(None)],
+            answers: vec![],
+        };
+        cpu.search(
+            &worlds,
+            &mut [
+                &mut ask_held as &mut dyn Search,
+                &mut ask_full as &mut dyn Search,
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ask_full.answers, [0], "whole-robot check must reject edge");
+        assert_eq!(
+            ask_held.answers, ask_full.answers,
+            "cached check must not miss endpoint collision when a marked joint wraps"
+        );
+
+        // End-to-end RRT-Connect holding joint 1 (where Stage::Straight calls turn_toward).
+        let problem = RrtProblem {
+            world: 0,
+            start,
+            goals: vec![goal],
+            hold: vec![1],
+            constraints: vec![],
+        };
+        let o = RrtOptions {
+            max_iterations: 64,
+            ..Default::default()
+        };
+        let found = connect(&cpu, &worlds, &[problem], &o);
+        if let Some(path) = &found[0] {
+            for cfg in path.chunks(2) {
+                let c = cpu.clearance(&worlds, &[WorldId(0)], cfg, &[]).unwrap()[0];
+                assert!(
+                    c.world >= 0.0,
+                    "returned path must not pass through colliding wrapped state {cfg:?} (clearance {})",
+                    c.world
+                );
+            }
+        }
+    }
+
+    /// A non-finite derived margin (e.g. `PlanOptions { clearance: f32::MAX }` overflowing
+    /// `1.5 * clearance` to `f32::INFINITY`) must never collide with an internal blocked sentinel
+    /// and falsely reject a clear edge where every link may touch the obstacle.
+    #[test]
+    fn held_infinite_ramp_margin_is_not_falsely_rejected() {
+        use crate::Touch;
+        use crate::trajopt::{PlanOptions, PlanProblem};
+        use crate::types::Hand;
+
+        let robot = panda_ring(2);
+        let all_links: Vec<&str> = robot.links.iter().map(|l| l.name.as_str()).collect();
+        let mut obstacle = Obstacle::sphere(Vec3::new(0.0, 0.0, 0.5), 0.15);
+        obstacle.touch.push(Touch::new(all_links));
+        let world = World::new(vec![obstacle]);
+        let cpu = Device::cpu(&robot).unwrap();
+        let worlds = cpu.upload(&[world]).unwrap();
+
+        let arm0 = robot.hand_joints(Hand(0));
+        let hold_arm1: Vec<usize> = (0..robot.dof()).filter(|j| !arm0.contains(j)).collect();
+        let held_mask: Arc<[bool]> = Arc::from(
+            (0..robot.dof())
+                .map(|j| !arm0.contains(&j))
+                .collect::<Vec<_>>(),
+        );
+        let start = robot.default_q().to_vec();
+        let mut goal = start.clone();
+        goal[arm0[0]] += 0.2;
+
+        let keep = Some(Arc::new(Keep {
+            clearance: f32::INFINITY,
+            apart: 0.0,
+            ramp: 0.5,
+            ends: vec![start.clone()],
+        }));
+        let make_query = |held| EdgeQuery {
+            world: 0,
+            edges: [&start[..], &goal].concat(),
+            wanted: Some(Wanted::Prefix),
+            spacing: 0.05,
+            keep: keep.clone(),
+            region: None,
+            held,
+        };
+        let mut ask_held = Asker {
+            queries: vec![make_query(Some(held_mask))],
+            answers: vec![],
+        };
+        let mut ask_full = Asker {
+            queries: vec![make_query(None)],
+            answers: vec![],
+        };
+        cpu.search(
+            &worlds,
+            &mut [
+                &mut ask_held as &mut dyn Search,
+                &mut ask_full as &mut dyn Search,
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ask_full.answers, [1], "whole-robot check must accept edge");
+        assert_eq!(
+            ask_held.answers, ask_full.answers,
+            "held check must not falsely reject an infinite margin"
+        );
+
+        let problem = PlanProblem {
+            hold: hold_arm1,
+            ..PlanProblem::new(start, goal)
+        };
+        let options = PlanOptions {
+            clearance: f32::MAX,
+            ..Default::default()
+        };
+        let result = crate::plan(&cpu, &worlds, &[problem], &options).unwrap();
+        assert!(
+            result.at(0).is_ok(),
+            "plan with clearance = f32::MAX must succeed when every link may touch the obstacle, got {:?}",
+            result.at(0)
+        );
+    }
+
+    /// Across repeated equal-margin queries holding the same joints, stationary world and
+    /// stationary-pair checks run once, rechecking only when a margin rises above what was proved.
+    #[test]
+    fn held_stationary_checks_run_once_across_repeated_equal_margin_queries() {
+        use crate::types::Hand;
+
+        let robot = panda_ring(3);
+        let lanes = Lanes::new(&robot);
+        let arm0 = robot.hand_joints(Hand(0));
+        let held_mask: Arc<[bool]> = Arc::from(
+            (0..robot.dof())
+                .map(|j| !arm0.contains(&j))
+                .collect::<Vec<_>>(),
+        );
+        let start = robot.default_q().to_vec();
+        let arm1_hand = robot.link_pose(&start, "arm1_panda_hand").unwrap().position;
+        let world = World::new(vec![Obstacle::sphere(
+            arm1_hand + Vec3::new(0.0, 0.0, 0.35),
+            0.08,
+        )]);
+        let prepared = crate::cpu::prepare(&robot, &[world]).unwrap();
+
+        let mut queries = vec![];
+        for step in 0..4 {
+            let mut goal = start.clone();
+            goal[arm0[0]] += 0.1 + 0.05 * step as f32;
+            queries.push(EdgeQuery {
+                world: 0,
+                edges: [&start[..], &goal].concat(),
+                wanted: Some(Wanted::Prefix),
+                spacing: 0.02,
+                keep: None,
+                region: None,
+                held: Some(held_mask.clone()),
+            });
+        }
+        let mut scratch = EdgeScratch::new(&lanes);
+        scratch.lanes.reset_counts();
+        let mut asker = Asker {
+            queries,
+            answers: vec![],
+        };
+        run(
+            &mut asker,
+            &robot,
+            &lanes,
+            &prepared,
+            None,
+            None,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(asker.answers, [1, 1, 1, 1]);
+        assert_eq!(
+            scratch.lanes.stationary_world_checks(),
+            1,
+            "four equal-margin queries must check stationary links against the world once"
+        );
+        assert_eq!(
+            scratch.lanes.stationary_pair_checks(),
+            1,
+            "four equal-margin queries must check stationary-only pairs once"
+        );
+
+        // Two more queries with a larger finite clearance ramp recheck world once (not twice) and
+        // still do not recheck stationary pairs (apart stays 0). Note `run` clears cached world
+        // thresholds at entry, so pass the repeated equal-margin queries in one `run`.
+        let mut far = start.clone();
+        far[arm0[0]] += 1.0;
+        let keep_w = Some(Arc::new(Keep {
+            clearance: 0.004,
+            apart: 0.0,
+            ramp: 0.5,
+            ends: vec![start.clone()],
+        }));
+        let keep_a = Some(Arc::new(Keep {
+            clearance: 0.004,
+            apart: 0.002,
+            ramp: 0.5,
+            ends: vec![start.clone()],
+        }));
+        let mut scratch2 = EdgeScratch::new(&lanes);
+        scratch2.lanes.reset_counts();
+        let mut asker2 = Asker {
+            queries: vec![
+                EdgeQuery {
+                    world: 0,
+                    edges: [&start[..], &far].concat(),
+                    wanted: Some(Wanted::Prefix),
+                    spacing: 0.05,
+                    keep: None,
+                    region: None,
+                    held: Some(held_mask.clone()),
+                },
+                EdgeQuery {
+                    world: 0,
+                    edges: [&start[..], &far].concat(),
+                    wanted: Some(Wanted::Prefix),
+                    spacing: 0.05,
+                    keep: keep_w.clone(),
+                    region: None,
+                    held: Some(held_mask.clone()),
+                },
+                EdgeQuery {
+                    world: 0,
+                    edges: [&start[..], &far].concat(),
+                    wanted: Some(Wanted::Prefix),
+                    spacing: 0.05,
+                    keep: keep_w,
+                    region: None,
+                    held: Some(held_mask.clone()),
+                },
+                EdgeQuery {
+                    world: 0,
+                    edges: [&start[..], &far].concat(),
+                    wanted: None,
+                    spacing: 0.05,
+                    keep: keep_a.clone(),
+                    region: None,
+                    held: Some(held_mask.clone()),
+                },
+                EdgeQuery {
+                    world: 0,
+                    edges: [&start[..], &far].concat(),
+                    wanted: None,
+                    spacing: 0.05,
+                    keep: keep_a,
+                    region: None,
+                    held: Some(held_mask),
+                },
+            ],
+            answers: vec![],
+        };
+        run(
+            &mut asker2,
+            &robot,
+            &lanes,
+            &prepared,
+            None,
+            None,
+            None,
+            &mut scratch2,
+        );
+        assert_eq!(asker2.answers, [1, 1, 1, 2, 2]);
+        assert_eq!(
+            scratch2.lanes.stationary_world_checks(),
+            2,
+            "stationary world must check at margin 0 and once at margin 0.004, not on repeats"
+        );
+        assert_eq!(
+            scratch2.lanes.stationary_pair_checks(),
+            2,
+            "stationary pairs must check at apart 0 and once at apart 0.002, not on repeats"
+        );
     }
 }
