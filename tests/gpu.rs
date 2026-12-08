@@ -1593,7 +1593,7 @@ fn swapped_self_pairs_match_cpu_fallback_and_bound_gate() {
         )
         .unwrap();
         let cpu = Device::cpu(&robot).unwrap();
-        let gpu = Device::gpu(&robot).unwrap();
+        let gpu = common::gpu(&robot).unwrap();
         (robot, cpu, gpu)
     };
     let weights = CollisionWeights {
