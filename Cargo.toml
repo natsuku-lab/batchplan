@@ -165,11 +165,6 @@ test = true
 required-features = ["plan"]
 
 [[example]]
-name = "many_arms"
-test = true
-required-features = ["plan"]
-
-[[example]]
 name = "perception"
 required-features = ["plan"]
 
@@ -210,17 +205,7 @@ name = "tool_paths"
 required-features = ["plan"]
 
 [[example]]
-name = "two_arms"
-test = true
-required-features = ["plan"]
-
-[[example]]
 name = "turns"
-required-features = ["plan"]
-
-[[example]]
-name = "two_arm_queries"
-test = true
 required-features = ["plan"]
 
 [[test]]

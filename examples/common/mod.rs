@@ -109,15 +109,6 @@ pub fn look_at(eye: Vec3, target: Vec3) -> Pose {
     Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
 }
 
-/// Summed absolute joint travel over successive configurations in a row-major replay.
-pub fn joint_travel(positions: &[f32], dof: usize) -> f64 {
-    positions
-        .iter()
-        .zip(positions.iter().skip(dof))
-        .map(|(&a, &b)| (f64::from(b) - f64::from(a)).abs())
-        .sum()
-}
-
 /// The distance from `p` to the segment from `a` to `b`.
 pub fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
@@ -190,11 +181,6 @@ pub fn two_pandas() -> Result<Robot, batchplan::Error> {
 /// [`two_pandas`] with a hand at each of `ee_links`, as a third on a link of one of the arms.
 pub fn two_pandas_with(ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
     let bases = [0.35, -0.35].map(|y| Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY));
-    two_pandas_at(bases, ee_links)
-}
-
-/// Two Pandas with the same grippers and collision spheres, mounted at the given poses.
-pub fn two_pandas_at(bases: [Pose; 2], ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
     let one = panda_options();
     let arm = |prefix: &str, base| Part {
         path: asset("franka/franka_panda.urdf").into(),

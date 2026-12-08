@@ -28,6 +28,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   goal. `PlanResult::seeds` retains every slot, with an empty path, false validity and infinite
   length where optimized seeds previously could contain invalid paths with measured lengths.
 
+### Removed
+
+- `many_arm_weld` replaces the `two_arms`, `two_arm_queries` and `many_arms` measuring examples
+  and `scripts/fetch_two_arm_queries.sh`.
+
 ## [0.19.0] - 2026-12-08
 
 ### Added
