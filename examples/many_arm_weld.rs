@@ -656,3 +656,66 @@ fn an_arriving_cart_waits_for_a_longer_move_to_cross_its_stop() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_cart_can_wait_at_a_tack_without_welding_it_twice() -> Result<()> {
+    let bases = [(-1.0, 0.0), (1.0, 0.0)];
+    let robot = common::planar_carts(&bases, vec!["cart0".into(), "cart1".into()])?;
+    let all = Cell::new(Device::cpu_threads(&robot, 2)?, &World::default())?;
+    let single = common::planar_carts(&bases[..1], vec!["cart0".into()])?;
+    let one = Cell::new(all.device.with_robot(&single)?, &World::default())?;
+    let cell = search::Cell {
+        all: all.scene(),
+        alone: vec![one.scene(); 2],
+        pairs: vec![((0, 1), all.scene())],
+    };
+
+    // Both carts weld the same two points on the rail. The first also has a tack 30 cm
+    // off the rail where it can clear the crossing before that tack's weld.
+    let tack = |arm: usize, x: f32, y: f32, dwell| {
+        let mut poses = vec![vec![]; bases.len()];
+        poses[arm].push(vec![x - bases[arm].0, y]);
+        search::Target { poses, dwell }
+    };
+    let targets = [
+        tack(0, 0.0, 0.0, 1.0),
+        tack(1, -0.3, 0.0, 0.5),
+        tack(0, -0.3, 0.0, 0.25),
+        tack(1, 0.0, 0.0, 0.25),
+        tack(0, 0.0, 0.3, 0.25),
+    ];
+    let effort = search::Effort {
+        home: false,
+        moves: 120,
+        schedules: 1_000,
+        chains: 2,
+        certified: 2,
+        seed: 1,
+    };
+    let found = search::search(
+        &cell,
+        robot.default_q(),
+        &targets,
+        &PlanOptions::default(),
+        &effort,
+    )?;
+    let side = &targets[4].poses[0][0];
+    let dwells: Vec<_> = found.stops[0]
+        .iter()
+        .filter(|stop| stop.joints == *side)
+        .map(|stop| stop.dwell)
+        .collect();
+    assert_eq!(
+        dwells,
+        [0.0, targets[4].dwell],
+        "the cart steps off the rail, then returns to weld"
+    );
+    let mut welded: Vec<_> = found.order.into_iter().flatten().collect();
+    welded.sort_unstable();
+    assert_eq!(
+        welded,
+        [0, 1, 2, 3, 4],
+        "the wait must not consume or repeat a target"
+    );
+    Ok(())
+}

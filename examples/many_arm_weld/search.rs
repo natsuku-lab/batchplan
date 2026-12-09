@@ -2,8 +2,9 @@
 //!
 //! Every leg an arm could take is planned once. Whether a leg of one arm meets a leg or a resting
 //! pose of another is looked up in tables filled once for each pair of arms, so a schedule is
-//! scored without calling the planner. Each chain submits its best order to `plan`, and the
-//! shortest certified schedule is kept.
+//! scored without calling the planner. A step aside can use one of the arm's tack poses without
+//! welding there. Each chain submits its best order to `plan`, and the shortest certified
+//! schedule is kept.
 //!
 //! The proposal mix, temperature schedule and tie-break weights below were used together for
 //! the 30 released welding episodes in `docs/benchmarks.md`.
@@ -89,6 +90,28 @@ pub struct Found {
     pub certified: (usize, usize),
     /// Seconds planning the legs, filling the tables, annealing and certifying took.
     pub seconds: [f64; 4],
+}
+
+/// The same pose can be a weld on one visit and a zero-dwell wait on another.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Visit {
+    Park(usize),
+    Tack(usize),
+}
+
+impl Visit {
+    fn node(self) -> usize {
+        match self {
+            Self::Park(node) | Self::Tack(node) => node,
+        }
+    }
+
+    fn dwell(self, arm: &Arm) -> usize {
+        match self {
+            Self::Park(_) => 0,
+            Self::Tack(node) => arm.dwell[node],
+        }
+    }
 }
 
 struct Leg {
@@ -215,25 +238,26 @@ impl Tables {
     }
 
     /// A sequence with the way home at its end, where the arms end at their starts.
-    fn whole(sequence: &[usize], home: bool) -> Vec<usize> {
+    fn whole(sequence: &[Visit], home: bool) -> Vec<Visit> {
         let mut whole = sequence.to_vec();
-        if home && whole.last().is_some_and(|&node| node != 0) {
-            whole.push(0);
+        if home && whole.last().is_some_and(|v| v.node() != 0) {
+            whole.push(Visit::Park(0));
         }
         whole
     }
 
     /// The ticks each arm's sequence takes by itself, or the cost of sequences with legs nobody
     /// could plan: above every deadlock's, and less with each leg fewer.
-    fn travel(&self, sequences: &[Vec<usize>]) -> Result<Vec<usize>, f64> {
+    fn travel(&self, sequences: &[Vec<Visit>]) -> Result<Vec<usize>, f64> {
         let mut travel = Vec::with_capacity(sequences.len());
         let mut missing = 0.0;
         for (arm, sequence) in self.arms.iter().zip(sequences) {
             let mut at = 0;
             let mut ticks = 0;
-            for &node in sequence {
+            for &visit in sequence {
+                let node = visit.node();
                 match arm.ticks(at, node) {
-                    Some(leg) => ticks += leg + arm.dwell[node],
+                    Some(leg) => ticks += leg + visit.dwell(arm),
                     None => missing += 1.0,
                 }
                 at = node;
@@ -282,7 +306,7 @@ impl Tables {
     }
 
     /// The cost with no arm in another's way: the least any schedule of these sequences takes.
-    fn unhindered(&self, sequences: &[Vec<usize>], home: bool) -> f64 {
+    fn unhindered(&self, sequences: &[Vec<Visit>], home: bool) -> f64 {
         let whole: Vec<_> = sequences.iter().map(|s| Self::whole(s, home)).collect();
         self.travel(&whole)
             .map_or_else(|cost| cost, |travel| cost(&travel))
@@ -291,7 +315,7 @@ impl Tables {
     /// The schedule as `plan` times stops: each arm rests at a node for its dwell and leaves at
     /// the first tick its next leg meets nothing simulated so far, the arm with the most time
     /// left first.
-    fn simulate(&self, sequences: &[Vec<usize>], home: bool) -> Simulated {
+    fn simulate(&self, sequences: &[Vec<Visit>], home: bool) -> Simulated {
         let arms = self.arms.len();
         let whole: Vec<_> = sequences.iter().map(|s| Self::whole(s, home)).collect();
         let dead = |cost, stuck| Simulated {
@@ -319,10 +343,9 @@ impl Tables {
                 if waits[a].is_some_and(|(b, legs)| runs[b].len() == legs) {
                     continue;
                 }
-                let (from, to) = (
-                    runs[a].last().map_or(0, |run| run.to),
-                    whole[a][runs[a].len()],
-                );
+                let from = runs[a].last().map_or(0, |run| run.to);
+                let visit = whole[a][runs[a].len()];
+                let to = visit.node();
                 let leave = self.leave(&runs, a, from, to, now);
                 waits[a] = match leave {
                     Leave::After(b) => Some((b, runs[b].len())),
@@ -330,7 +353,7 @@ impl Tables {
                 };
                 if matches!(leave, Leave::Now) {
                     let ticks = self.arms[a].ticks(from, to).expect("a simulated leg");
-                    let rest = ticks + self.arms[a].dwell[to];
+                    let rest = ticks + visit.dwell(&self.arms[a]);
                     runs[a].push(Run {
                         start: now,
                         end: now + ticks,
@@ -364,11 +387,11 @@ impl Tables {
     }
 
     /// One change to the sequences: a stop moved within its arm's or to another arm that reaches
-    /// its target, a run of stops reversed, or a step aside (the arm goes to its start between two
-    /// stops and rests there, out of another's way) added or taken out.
+    /// its target, a run of stops reversed, or a zero-dwell visit to step out of another arm's way
+    /// added or taken out.
     fn change(
         &self,
-        sequences: &mut [Vec<usize>],
+        sequences: &mut [Vec<Visit>],
         rng: &mut Rng,
         aside: f32,
         stuck: &[(usize, usize)],
@@ -376,14 +399,33 @@ impl Tables {
         let below = |rng: &mut Rng, n: usize| {
             usize::try_from(rng.next_u64() % n as u64).expect("below a usize")
         };
-        let fits = |sequence: &[usize], at: usize| {
-            at > 0 && sequence[at - 1] != 0 && sequence.get(at).is_none_or(|&node| node != 0)
+        let fits = |sequence: &[Visit], at: usize| {
+            at > 0
+                && matches!(sequence[at - 1], Visit::Tack(_))
+                && !matches!(sequence.get(at), Some(Visit::Park(_)))
+        };
+        // Compare travel to the wait and on to the next tack, or just to the wait at the end
+        // of a sequence. Simulation includes the return when the cell requires it.
+        let park = |a: usize, at: usize, rng: &mut Rng| {
+            let arm = &self.arms[a];
+            let from = sequences[a][at - 1].node();
+            let next = sequences[a].get(at).map(|v| v.node());
+            let via = |node| {
+                Some(arm.ticks(from, node)? + next.map_or(Some(0), |to| arm.ticks(node, to))?)
+            };
+            let node = below(rng, arm.nodes.len());
+            if via(node).is_some_and(|ticks| via(0).is_none_or(|home| ticks < home)) {
+                Visit::Park(node)
+            } else {
+                Visit::Park(0)
+            }
         };
         // Half the time after a deadlock, an arm that rested in another's way steps aside.
         if !stuck.is_empty() && rng.uniform() < 0.5 {
             let (arm, at) = stuck[below(rng, stuck.len())];
             if at <= sequences[arm].len() && fits(&sequences[arm], at) {
-                sequences[arm].insert(at, 0);
+                let wait = park(arm, at, rng);
+                sequences[arm].insert(at, wait);
                 return;
             }
         }
@@ -396,7 +438,8 @@ impl Tables {
             if rng.uniform() < aside {
                 let at = 1 + below(rng, stops);
                 if fits(&sequences[a], at) {
-                    sequences[a].insert(at, 0);
+                    let wait = park(a, at, rng);
+                    sequences[a].insert(at, wait);
                     return;
                 }
                 continue;
@@ -408,10 +451,9 @@ impl Tables {
                 return;
             }
             let at = below(rng, stops);
-            let node = sequences[a].remove(at);
-            if node == 0 {
+            let Visit::Tack(node) = sequences[a].remove(at) else {
                 return;
-            }
+            };
             let target = self.arms[a].target[node];
             let b = if rng.uniform() < 0.5 {
                 a
@@ -423,7 +465,7 @@ impl Tables {
             };
             let to = below(rng, sequences[b].len() + 1);
             let node = self.arms[b].node[target].expect("an arm that reaches the target");
-            sequences[b].insert(to, node);
+            sequences[b].insert(to, Visit::Tack(node));
             return;
         }
     }
@@ -748,13 +790,13 @@ fn tables(cell: &Cell, arms: Vec<Arm>) -> Result<Tables> {
 /// A chain optimizes travel alone first, then each independent restart accounts for collisions.
 fn walk(
     tables: &Tables,
-    mut now: Vec<Vec<usize>>,
+    mut now: Vec<Vec<Visit>>,
     steps: usize,
     home: bool,
     seed: u64,
     simulate: bool,
-) -> (f64, Vec<Vec<usize>>) {
-    let score = |s: &[Vec<usize>]| {
+) -> (f64, Vec<Vec<Visit>>) {
+    let score = |s: &[Vec<Visit>]| {
         if simulate {
             let run = tables.simulate(s, home);
             (run.cost, run.stuck)
@@ -784,7 +826,7 @@ fn walk(
 }
 
 /// Keep each chain's best candidate so one chain's near-identical schedules cannot fill the batch.
-fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Vec<Vec<usize>>)> {
+fn anneal(tables: &Tables, from: &[Vec<Visit>], effort: &Effort) -> Vec<(f64, Vec<Vec<Visit>>)> {
     let chain = |seed| {
         walk(
             tables,
@@ -816,12 +858,13 @@ fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Ve
 fn stops(
     tables: &Tables,
     targets: &[Target],
-    sequences: &[Vec<usize>],
+    sequences: &[Vec<Visit>],
     home: bool,
 ) -> Vec<Vec<Stop>> {
-    let route = |(arm, sequence): (&Arm, &Vec<usize>)| {
+    let route = |(arm, sequence): (&Arm, &Vec<Visit>)| {
         let mut at = 0;
-        let stop = |&node: &usize| {
+        let stop = |&visit: &Visit| {
+            let node = visit.node();
             let leg = &arm.legs[arm.leg(at, node).expect("a simulated leg")];
             let rows = leg.path.chunks_exact(arm.joints.len());
             let path: Vec<f32> = if at < node {
@@ -832,10 +875,9 @@ fn stops(
             at = node;
             Stop {
                 joints: arm.nodes[node].clone(),
-                dwell: if node == 0 {
-                    0.0
-                } else {
-                    targets[arm.target[node]].dwell
+                dwell: match visit {
+                    Visit::Park(_) => 0.0,
+                    Visit::Tack(node) => targets[arm.target[node]].dwell,
                 },
                 path: Some(path),
             }
@@ -899,13 +941,15 @@ pub fn search(
     // From each target at the arm with the fewest so far: first on the arms' own times, which a
     // lookup answers, then on simulated schedules.
     let clock = Instant::now();
-    let mut now: Vec<Vec<usize>> = vec![vec![]; tables.arms.len()];
+    let mut now: Vec<Vec<Visit>> = vec![vec![]; tables.arms.len()];
     for t in 0..targets.len() {
         let reach = (0..now.len()).filter(|&a| tables.arms[a].node[t].is_some());
         let a = reach
             .min_by_key(|&a| now[a].len())
             .expect("an arm that reaches the target");
-        now[a].push(tables.arms[a].node[t].expect("an arm that reaches the target"));
+        now[a].push(Visit::Tack(
+            tables.arms[a].node[t].expect("an arm that reaches the target"),
+        ));
     }
     let best = walk(
         &tables,
@@ -952,9 +996,14 @@ pub fn search(
             .unwrap_or_default();
         format!("plan certified none of {} schedules: {why}", found.len())
     })?;
-    let order = |(arm, sequence): (&Arm, &Vec<usize>)| -> Vec<usize> {
-        let stops = sequence.iter().filter(|&&node| node != 0);
-        stops.map(|&node| arm.target[node]).collect()
+    let order = |(arm, sequence): (&Arm, &Vec<Visit>)| -> Vec<usize> {
+        sequence
+            .iter()
+            .filter_map(|visit| match *visit {
+                Visit::Park(_) => None,
+                Visit::Tack(node) => Some(arm.target[node]),
+            })
+            .collect()
     };
     #[expect(
         clippy::cast_precision_loss,
