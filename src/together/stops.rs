@@ -126,6 +126,12 @@ fn routes<'a>(robot: &Robot, pi: usize, p: &'a PlanProblem) -> Result<Vec<Route<
 /// The robot with no collision checks between links that different hands move, to route a leg
 /// against the world and its own arm alone. Where the other hands are by then is for the timing.
 fn apart(robot: &Robot) -> Result<Robot> {
+    let mut apart = robot.clone();
+    apart.wrapping.fill(false);
+    apart.turns.fill(false);
+    if robot.hands() == 1 {
+        return Ok(apart);
+    }
     let mut hands = vec![Vec::new(); robot.dof()];
     for h in 0..robot.hands() {
         for j in robot.hand_joints(Hand(h)) {
@@ -152,17 +158,48 @@ fn apart(robot: &Robot) -> Result<Robot> {
             }
         }
     }
-    let mut apart = robot.clone();
     apart
         .set_collision_model(model)
         .map_err(|e| input!("{e:#}"))?;
     Ok(apart)
 }
 
+/// Dispatch a batch containing stops and restore the problem order for a mixed batch.
+pub(super) fn plan_batch(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    options: &crate::PlanOptions,
+    settings: &PlanSettings,
+) -> Result<PlanResult> {
+    let is_stops = |i: usize| matches!(problems[i].goal, Goal::Stops(_));
+    if (0..problems.len()).all(is_stops) {
+        return plan_stops(device, worlds, problems, settings);
+    }
+    let (stops, other): (Vec<_>, Vec<_>) = (0..problems.len()).partition(|&i| is_stops(i));
+    let routed = plan_stops(
+        device,
+        worlds,
+        &crate::held::subset(problems, &stops),
+        settings,
+    )?;
+    let rest = crate::plan(
+        device,
+        worlds,
+        &crate::held::subset(problems, &other),
+        options,
+    )?;
+    Ok(PlanResult::gather(
+        problems.len(),
+        1 + settings.seeds,
+        vec![(stops, routed), (other, rest)],
+    ))
+}
+
 /// Plans problems whose goals are stops ([`Goal::Stops`]): each leg as its own plan against the
 /// world and its own arm, a round of the batch for each stop so a leg starts where the last one
 /// ended, then one fitted schedule a problem.
-pub(crate) fn plan_stops(
+fn plan_stops(
     device: &Device,
     worlds: &Worlds,
     problems: &[PlanProblem],
@@ -243,7 +280,7 @@ pub(crate) fn plan_stops(
         if legs.is_empty() {
             continue;
         }
-        if routing.is_none() && robot.hands() > 1 {
+        if routing.is_none() && (robot.hands() > 1 || robot.turns.contains(&true)) {
             routing = Some(device.with_robot(&apart(robot)?)?);
         }
         let on = routing.as_ref().unwrap_or(device);

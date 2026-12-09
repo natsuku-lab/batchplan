@@ -2,8 +2,8 @@
 //!
 //! Every leg an arm could take is planned once. Whether a leg of one arm meets a leg or a resting
 //! pose of another is looked up in tables filled once for each pair of arms, so a schedule is
-//! scored without calling the planner. The best few go
-//! to `plan`, which times and certifies them, and the shortest is kept.
+//! scored without calling the planner. Each chain submits its best order to `plan`, and the
+//! shortest certified schedule is kept.
 //!
 //! Built on the library's public calls only, and on nothing else of the example.
 
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use batchplan::rng::Rng;
 use batchplan::{Device, Goal, Hand, PlanOptions, PlanProblem, Stop, Trajectory, WorldId, Worlds};
 
-/// A 10 Hz table kept the eight-arm, 40-target search under 30 seconds on the Ryzen AI Max+ 395.
+/// The 30-episode weld comparison uses 10 Hz tables and continuous final certification.
 const TICK: f32 = 0.1;
 /// A sampled arrival can round up by one grid interval. Compare the neighboring rows too.
 const SLACK: usize = 1;
@@ -24,8 +24,8 @@ const CLEAR: f32 = 0.001;
 /// costs two seconds is taken about one time in three at first, and none that costs a tick at the
 /// end.
 const HEAT: f64 = 20.0;
-/// The cost of a schedule that deadlocks, above any that finishes, and of one with a leg nobody
-/// could plan, above that.
+/// The weld fixtures finish in under 200 ticks. Their annealing scores put deadlocks above
+/// that range and missing routes above deadlocks, charging 1,000 ticks per unfinished leg.
 const DEADLOCK: f64 = 1e7;
 
 /// A robot's device and the world it works in.
@@ -483,6 +483,11 @@ fn nodes(cell: &Cell, start: &[f32], targets: &[Target], poses: &Poses) -> Resul
                 kept_poses.push(vec![]);
                 continue;
             }
+            ensure!(
+                all.iter()
+                    .all(|q| q.len() == arm.joints.len() && q.iter().all(|v| v.is_finite())),
+                "target {t} needs finite poses for the joints of arm {a}"
+            );
             let flat: Vec<f32> = all.iter().flatten().copied().collect();
             let worlds = vec![alone.world; all.len()];
             let gaps = alone.device.clearance(alone.worlds, &worlds, &flat, &[])?;
@@ -538,6 +543,21 @@ fn nodes(cell: &Cell, start: &[f32], targets: &[Target], poses: &Poses) -> Resul
     Ok(arms)
 }
 
+fn fixed(scene: Scene, start: &[f32], joints: &[usize], from: &[f32], to: &[f32]) -> PlanProblem {
+    let whole = |values: &[f32]| {
+        let mut q = start.to_vec();
+        for (&j, &v) in joints.iter().zip(values) {
+            q[j] = v;
+        }
+        q
+    };
+    PlanProblem {
+        world: scene.world,
+        hold: (0..start.len()).filter(|j| !joints.contains(j)).collect(),
+        ..PlanProblem::new(whole(from), whole(to))
+    }
+}
+
 /// Keeps, of the poses of targets whose one pose an arm could not leave or reach past the others,
 /// those with a path from the start among the other arms at theirs.
 fn within_reach(
@@ -553,17 +573,11 @@ fn within_reach(
     for &t in lost {
         for (a, own) in poses[t].iter().enumerate() {
             let joints = robot.hand_joints(Hand(a));
-            for pose in own {
-                let mut goal = start.to_vec();
-                for (&j, &v) in joints.iter().zip(pose) {
-                    goal[j] = v;
-                }
-                problems.push(PlanProblem {
-                    world: all.world,
-                    hold: (0..robot.dof()).filter(|j| !joints.contains(j)).collect(),
-                    ..PlanProblem::new(start, goal)
-                });
-            }
+            let from: Vec<_> = joints.iter().map(|&j| start[j]).collect();
+            problems.extend(
+                own.iter()
+                    .map(|pose| fixed(all, start, &joints, &from, pose)),
+            );
         }
     }
     let planned = batchplan::plan(all.device, all.worlds, &problems, options)?;
@@ -592,97 +606,93 @@ fn legs(
 ) -> Result<(usize, usize)> {
     let all = cell.all;
     let n = all.device.robot().dof();
+    let mut edges = Vec::new();
     let mut problems = Vec::new();
-    let mut index = Vec::new();
-    for (a, arm) in arms.iter().enumerate() {
-        let whole = |node: &[f32]| {
-            let mut q = start.to_vec();
-            for (&j, &v) in arm.joints.iter().zip(node) {
-                q[j] = v;
-            }
-            q
-        };
-        for i in 0..arm.nodes.len() {
-            for j in i + 1..arm.nodes.len() {
-                problems.push(PlanProblem {
-                    world: all.world,
-                    hold: (0..n).filter(|j| !arm.joints.contains(j)).collect(),
-                    ..PlanProblem::new(whole(&arm.nodes[i]), whole(&arm.nodes[j]))
-                });
-                index.push((a, i, j));
-            }
-        }
+    for arm in arms.iter() {
+        let pairs: Vec<_> = (0..arm.nodes.len())
+            .flat_map(|i| (i + 1..arm.nodes.len()).map(move |j| (i, j)))
+            .collect();
+        problems.extend(
+            pairs
+                .iter()
+                .map(|&(i, j)| fixed(all, start, &arm.joints, &arm.nodes[i], &arm.nodes[j])),
+        );
+        edges.push(pairs);
     }
     let planned = batchplan::plan(all.device, all.worlds, &problems, options)?;
-    let mut paths: Vec<Option<Vec<f32>>> = Vec::with_capacity(index.len());
-    for (&(a, _, _), answer) in index.iter().zip(planned.iter()) {
-        let own = |path: &[f32]| -> Vec<f32> {
-            let rows = path.chunks_exact(n);
-            rows.flat_map(|q| arms[a].joints.iter().map(|&j| q[j]))
-                .collect()
-        };
-        paths.push(answer.ok().map(|planned| own(planned.path)));
-    }
-    let mut lone = 0;
-    for (a, arm) in arms.iter().enumerate() {
-        let missing: Vec<usize> = (0..index.len())
-            .filter(|&k| index[k].0 == a && paths[k].is_none())
+    let mut answers = planned.iter();
+    let (mut count, mut lone) = (0, 0);
+    for ((arm, edges), alone) in arms.iter_mut().zip(edges).zip(&cell.alone) {
+        let mut paths: Vec<_> = answers
+            .by_ref()
+            .take(edges.len())
+            .map(|answer| {
+                answer.ok().map(|plan| {
+                    plan.path
+                        .chunks_exact(n)
+                        .flat_map(|q| arm.joints.iter().map(|&j| q[j]))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
-        if missing.is_empty() {
-            continue;
+        let missing: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| p.is_none().then_some(k))
+            .collect();
+        let problems: Vec<_> = missing
+            .iter()
+            .map(|&k| {
+                let (i, j) = edges[k];
+                PlanProblem {
+                    world: alone.world,
+                    ..PlanProblem::new(&arm.nodes[i][..], &arm.nodes[j][..])
+                }
+            })
+            .collect();
+        let fallback = batchplan::plan(alone.device, alone.worlds, &problems, options)?;
+        for (&k, answer) in missing.iter().zip(fallback.iter()) {
+            paths[k] = answer.ok().map(|p| p.path.to_vec());
         }
-        let alone = cell.alone[a];
-        let problem = |&k: &usize| {
-            let (from, to) = (&arm.nodes[index[k].1], &arm.nodes[index[k].2]);
-            PlanProblem {
-                world: alone.world,
-                ..PlanProblem::new(&from[..], &to[..])
-            }
-        };
-        let problems: Vec<_> = missing.iter().map(problem).collect();
-        let planned = batchplan::plan(alone.device, alone.worlds, &problems, options)?;
-        for (&k, answer) in missing.iter().zip(planned.iter()) {
-            if let Ok(planned) = answer {
-                paths[k] = Some(planned.path.to_vec());
-                lone += 1;
-            }
-        }
-    }
-    let mut count = 0;
-    for (a, arm) in arms.iter_mut().enumerate() {
-        let alone = cell.alone[a];
-        let mut problems = Vec::new();
+        let mut requests = Vec::new();
         let mut routed = Vec::new();
-        arm.rows = arm.nodes.concat();
-        arm.leg = vec![None; arm.nodes.len().pow(2)];
-        for (&(owner, i, j), path) in index.iter().zip(&mut paths) {
-            if owner != a {
-                continue;
-            }
-            let Some(path) = path.take() else { continue };
+        for (k, ((i, j), path)) in edges.into_iter().zip(paths).enumerate() {
+            let Some(path) = path else { continue };
+            // Joint goals may take another turn. Route that stop to its exact turn before
+            // reusing the leg in either direction.
+            let exact = path.ends_with(&arm.nodes[j]);
             let stop = Stop {
                 joints: arm.nodes[j].clone(),
                 dwell: 0.0,
-                path: Some(path.clone()),
+                path: exact.then(|| path.clone()),
             };
-            problems.push(PlanProblem {
+            requests.push(PlanProblem {
                 world: alone.world,
                 ..PlanProblem::new(&arm.nodes[i][..], Goal::Stops(vec![vec![stop]]))
             });
-            routed.push((i, j, path));
+            routed.push((
+                i,
+                j,
+                exact.then_some(path),
+                !exact || missing.binary_search(&k).is_ok(),
+            ));
         }
-        let result = batchplan::plan(alone.device, alone.worlds, &problems, options)?;
-        for ((i, j, path), answer) in routed.into_iter().zip(result.iter()) {
-            let Some(timed) = answer.ok().and_then(|p| p.trajectory) else {
+        let timed = batchplan::plan(alone.device, alone.worlds, &requests, options)?;
+        arm.rows = arm.nodes.concat();
+        arm.leg = vec![None; arm.nodes.len().pow(2)];
+        for ((i, j, path, solo), answer) in routed.into_iter().zip(timed.iter()) {
+            let Some(t) = answer.ok().and_then(|p| p.trajectory) else {
                 continue;
             };
-            let rows = timed.sample(1.0 / TICK)?.positions;
+            let path = path.unwrap_or_else(|| t.control_points.clone());
+            let rows = t.sample(1.0 / TICK)?.positions;
             let first = arm.rows.len() / arm.joints.len();
             let ticks = rows.len() / arm.joints.len() - 1;
             arm.rows.extend(rows);
             arm.leg[i * arm.nodes.len() + j] = Some(arm.legs.len());
             arm.legs.push(Leg { first, ticks, path });
             count += 1;
+            lone += usize::from(solo);
         }
     }
     Ok((count, lone))
@@ -695,7 +705,15 @@ fn tables(cell: &Cell, arms: Vec<Arm>) -> Result<Tables> {
     for &((a, b), two) in &cell.pairs {
         ensure!(a < b && b < arms.len(), "a pair of arms {a} and {b}");
         let robot = two.device.robot();
+        ensure!(
+            robot.hands() == 2,
+            "the pair {a} and {b} must have two hands"
+        );
         let (ja, jb) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
+        ensure!(
+            ja.len() == arms[a].joints.len() && jb.len() == arms[b].joints.len(),
+            "the joints of pair {a} and {b} must match the arms"
+        );
         let width = arms[b].rows.len() / jb.len();
         let count = arms[a].rows.len() / ja.len() * width;
         let mut hits = Vec::with_capacity(count);
@@ -725,37 +743,55 @@ fn tables(cell: &Cell, arms: Vec<Arm>) -> Result<Tables> {
     Ok(Tables { arms, pairs })
 }
 
-/// Anneals the sequences on simulated schedules, from the same start on each chain. Returns each
-/// chain's improvements, with their costs.
-fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Vec<Vec<usize>>)> {
+/// A chain optimizes travel alone first, then each independent restart accounts for collisions.
+fn walk(
+    tables: &Tables,
+    mut now: Vec<Vec<usize>>,
+    steps: usize,
+    home: bool,
+    seed: u64,
+    simulate: bool,
+) -> (f64, Vec<Vec<usize>>) {
+    let score = |s: &[Vec<usize>]| {
+        if simulate {
+            let run = tables.simulate(s, home);
+            (run.cost, run.stuck)
+        } else {
+            (tables.unhindered(s, home), vec![])
+        }
+    };
+    let (mut cost, mut stuck) = score(&now);
+    let mut best = (cost, now.clone());
+    let mut rng = Rng::new(seed);
     // Five percent step-aside proposals in the 30-episode weld comparison.
-    const ASIDE: f32 = 0.05;
-
-    let chain = |seed: u64| {
-        let mut rng = Rng::new(seed);
-        let mut now = from.to_vec();
-        let first = tables.simulate(&now, effort.home);
-        let (mut cost, mut stuck) = (first.cost, first.stuck);
-        let mut best = cost;
-        let mut kept = vec![(cost, now.clone())];
-        for step in 0..effort.schedules {
-            #[expect(clippy::cast_precision_loss, reason = "a share of the schedules")]
-            let heat = heat(step as f64 / effort.schedules as f64);
-            let mut next = now.clone();
-            tables.change(&mut next, &mut rng, ASIDE, &stuck);
-            let simulated = tables.simulate(&next, effort.home);
-            if taken(&mut rng, cost, simulated.cost, heat) {
-                (now, cost, stuck) = (next, simulated.cost, simulated.stuck);
-                if cost < best {
-                    best = cost;
-                    kept.push((cost, now.clone()));
-                    if kept.len() > effort.certified {
-                        kept.remove(0);
-                    }
-                }
+    let aside = if simulate { 0.05 } else { 0.0 };
+    for step in 0..steps {
+        #[expect(clippy::cast_precision_loss, reason = "a share of the trial moves")]
+        let heat = heat(step as f64 / steps as f64);
+        let mut next = now.clone();
+        tables.change(&mut next, &mut rng, aside, &stuck);
+        let (to, waits) = score(&next);
+        if taken(&mut rng, cost, to, heat) {
+            (now, cost, stuck) = (next, to, waits);
+            if cost < best.0 {
+                best = (cost, now.clone());
             }
         }
-        kept
+    }
+    best
+}
+
+/// Keep each chain's best candidate so one chain's near-identical schedules cannot fill the batch.
+fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Vec<Vec<usize>>)> {
+    let chain = |seed| {
+        walk(
+            tables,
+            from.to_vec(),
+            effort.schedules,
+            effort.home,
+            seed,
+            /* simulate */ true,
+        )
     };
     // Each chain's seed, the chains of one search apart and those of the next seed elsewhere.
     let seed = |k: usize| (effort.seed.wrapping_add(k as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -764,12 +800,12 @@ fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Ve
             clippy::needless_collect,
             reason = "every chain starts before one is waited for"
         )]
-        let chains: Vec<_> = (0..effort.chains.max(1))
+        let chains: Vec<_> = (0..effort.chains)
             .map(|k| scope.spawn(move || chain(seed(k))))
             .collect();
         let found = chains
             .into_iter()
-            .flat_map(|chain| chain.join().expect("a chain that ran"));
+            .map(|chain| chain.join().expect("a chain that ran"));
         found.collect()
     })
 }
@@ -817,6 +853,10 @@ pub fn search(
     effort: &Effort,
 ) -> Result<Found> {
     ensure!(!targets.is_empty(), "no targets");
+    ensure!(
+        effort.chains > 0 && effort.certified > 0,
+        "the search needs a chain and a candidate to certify"
+    );
     let robot = cell.all.device.robot();
     ensure!(
         cell.alone.len() == robot.hands() && start.len() == robot.dof(),
@@ -865,22 +905,14 @@ pub fn search(
             .expect("an arm that reaches the target");
         now[a].push(tables.arms[a].node[t].expect("an arm that reaches the target"));
     }
-    let mut rng = Rng::new(effort.seed);
-    let mut cost = tables.unhindered(&now, effort.home);
-    let mut best = (cost, now.clone());
-    for step in 0..effort.moves {
-        #[expect(clippy::cast_precision_loss, reason = "a share of the moves")]
-        let heat = heat(step as f64 / effort.moves as f64);
-        let mut next = now.clone();
-        tables.change(&mut next, &mut rng, 0.0, &[]);
-        let to = tables.unhindered(&next, effort.home);
-        if taken(&mut rng, cost, to, heat) {
-            (now, cost) = (next, to);
-            if cost < best.0 {
-                best = (cost, now.clone());
-            }
-        }
-    }
+    let best = walk(
+        &tables,
+        now,
+        effort.moves,
+        effort.home,
+        effort.seed,
+        /* simulate */ false,
+    );
     let mut found = anneal(&tables, &best.1, effort);
     found.retain(|(cost, _)| *cost < DEADLOCK);
     found.sort_by(|a, b| a.0.total_cmp(&b.0));

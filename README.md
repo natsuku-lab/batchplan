@@ -35,7 +35,7 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 
 <img width="1135" height="654" alt="Five pedestal-mounted reBot arms reaching from opposite sides of a tilted bicycle frame, with sparks at the tubes and dropouts" src="https://raw.githubusercontent.com/natsuku-lab/batchplan/main/demos/gifs/many_arm_weld.gif" />
 
-<p align="center"><em>Five arms tack-weld a bicycle frame on independent schedules, with <code>plan</code> routing each move on the 30-joint robot against the other arms’ ongoing motion (25 moves, 0.11 to 89.62 ms per move on an Apple M4 Pro in the <a href="examples/many_arm_weld.rs">welding example</a>).</em></p>
+<p align="center"><em>Five reBot arms tack-weld a bicycle frame. The <a href="examples/many_arm_weld.rs">welding example</a> assigns 25 tacks and returns the arms to rest in a continuously checked 12.09 s schedule, including weld dwells.</em></p>
 
 ## Install
 

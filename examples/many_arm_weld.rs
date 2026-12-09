@@ -597,7 +597,7 @@ mod common;
 
 #[test]
 fn an_arriving_cart_waits_for_a_longer_move_to_cross_its_stop() -> Result<()> {
-    let bases = [(0.0, 0.0), (1.05, 0.3)];
+    let bases = [(0.0, 0.0), (1.12, 0.23)];
     let robot = common::planar_carts(&bases, vec!["cart0".into(), "cart1".into()])?;
     let all = Cell::new(Device::cpu(&robot)?, &World::default())?;
     let one = common::planar_carts(&bases[..1], vec!["cart0".into()])?;
@@ -614,7 +614,7 @@ fn an_arriving_cart_waits_for_a_longer_move_to_cross_its_stop() -> Result<()> {
             dwell: 0.0,
         },
         search::Target {
-            poses: vec![vec![], vec![vec![0., -0.3]]],
+            poses: vec![vec![], vec![vec![0., -0.23]]],
             dwell: 0.5,
         },
     ];

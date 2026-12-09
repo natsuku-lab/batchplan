@@ -11,7 +11,6 @@ mod tests;
 use std::time::Instant;
 
 pub(crate) use ongoing::check_ongoing;
-pub(crate) use stops::plan_stops;
 pub(crate) use sweep::SweepModel;
 
 use crate::error::Result;
@@ -26,6 +25,12 @@ pub(crate) fn plan_coordinated(
     o: &PlanOptions,
     settings: &trajopt::PlanSettings,
 ) -> Result<PlanResult> {
+    if problems
+        .iter()
+        .any(|p| matches!(p.goal, crate::Goal::Stops(_)))
+    {
+        return stops::plan_batch(device, worlds, problems, o, settings);
+    }
     let robot = device.robot();
     let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
     let mut problems = trajopt::corrected_starts(robot, problems)?;

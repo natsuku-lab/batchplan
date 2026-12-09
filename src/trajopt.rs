@@ -373,7 +373,7 @@ impl PlanProblem {
 /// One stop on a hand's route ([`Goal::Stops`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stop {
-    /// Where the hand's own joints rest, in [`Robot::hand_joints`]' order.
+    /// Where the hand's own joints rest, at the requested turns, in [`Robot::hand_joints`]' order.
     pub joints: Vec<f32>,
     /// Seconds the hand stays at rest here before it may leave, as a weld or a scan takes.
     pub dwell: f32,
@@ -409,8 +409,8 @@ pub enum Goal {
     /// rest with no ongoing motion, constraints or held objects.
     ///
     /// Who stops where, and in which order, is the caller's choice: a leg that cannot be routed
-    /// fails as its own plan would, and legs that block one another however they are delayed
-    /// fail with [`PlanFailure::MotionConflict`].
+    /// fails as its own plan would. A witnessed collision gives [`PlanFailure::MotionConflict`],
+    /// and a fit that cannot be certified can give [`PlanFailure::NoSpline`].
     Stops(Vec<Vec<Stop>>),
 }
 
@@ -653,7 +653,7 @@ impl PlanResult {
 
     /// The results for `problems` problems in groups (`parts`, each with its problems' indices),
     /// as one.
-    fn gather(problems: usize, seeds: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
+    pub(crate) fn gather(problems: usize, seeds: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
         let mut parts = parts;
         if parts.len() == 1 && parts[0].0.len() == problems {
             let (_, whole) = parts.remove(0);
@@ -719,27 +719,11 @@ pub fn plan(
 ) -> Result<PlanResult> {
     o.check()?;
     let settings = o.settings();
-    let is_stops = |p: &PlanProblem| matches!(p.goal, Goal::Stops(_));
-    if problems.iter().any(is_stops) {
-        if problems.iter().all(is_stops) {
-            return crate::together::plan_stops(device, worlds, problems, &settings);
-        }
-        let (stops, single): (Vec<_>, Vec<_>) =
-            (0..problems.len()).partition(|&i| is_stops(&problems[i]));
-        let routed = crate::together::plan_stops(
-            device,
-            worlds,
-            &held::subset(problems, &stops),
-            &settings,
-        )?;
-        let rest = plan(device, worlds, &held::subset(problems, &single), o)?;
-        return Ok(PlanResult::gather(
-            problems.len(),
-            1 + settings.seeds,
-            vec![(stops, routed), (single, rest)],
-        ));
-    }
-    if device.robot().hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
+    if device.robot().hands() < 2
+        && problems
+            .iter()
+            .all(|p| p.ongoing.is_none() && !matches!(p.goal, Goal::Stops(_)))
+    {
         return plan_with(device, worlds, problems, &settings);
     }
     crate::together::plan_coordinated(device, worlds, problems, o, &settings)

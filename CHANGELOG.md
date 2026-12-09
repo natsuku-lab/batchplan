@@ -13,7 +13,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 ### Added
 
 - The `many_arm_weld` example and GIF show five arms tack-welding a bicycle frame fetched with
-  `scripts/fetch_bicycle_frame.sh`, each arm on its own schedule.
+  `scripts/fetch_bicycle_frame.sh`, with the example searching the assignment and order of tacks.
 - `Goal::Stops` gives `plan` each hand's ordered stops, each with a dwell (`Stop`): `plan` routes
   the legs, or keeps a leg the stop carries, and returns one schedule for all the arms, checked
   collision-free continuously.

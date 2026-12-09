@@ -145,6 +145,12 @@ A `Trajectory` (`timing.rs`) is the path plus a time map `s = σ(t)`, itself a u
 
 With torque limits on, each stage carries `τ = A s̈ + B ṡ² + G` per joint from one Newton-Euler sweep (`dynamics.rs`): two more lines per joint beside acceleration's. Without them no table is built.
 
+For ordered stops, `together/stops.rs` routes each hand on a copy of the robot that keeps its
+requested joint turns and omits collisions between different arms. The fitter puts each leg on
+a common knot grid. After a conflicting departure it tries the ready hand with the most time
+remaining. Each provisional departure changes only the spline from its release knot onward.
+The final sweep covers the entire assembled trajectory on its returned clock.
+
 ## Live motion
 
 - **`Follower`** (`live.rs`) is built from the pieces above: `evaluate` on the rest of its motion every tick, `plan` with a `start_motion` and a time budget, `Trajectory::time` with `Timing::start` and `Trajectory::stop`. With `Keeps::Goal` it replans from where the robot will be once the budget has passed; with `Keeps::Path`, the default, it stops and holds. One that holds objects checks on the device the tick's device keeps for those holds, in the order the tick's worlds take (`held::sets_holders`), as a call holding them does.
