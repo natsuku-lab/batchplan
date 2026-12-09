@@ -5,6 +5,9 @@
 //! scored without calling the planner. Each chain submits its best order to `plan`, and the
 //! shortest certified schedule is kept.
 //!
+//! The proposal mix, temperature schedule and tie-break weights below were used together for
+//! the 30 released welding episodes in `docs/benchmarks.md`.
+//!
 //! Built on the library's public calls only, and on nothing else of the example.
 
 use std::time::Instant;

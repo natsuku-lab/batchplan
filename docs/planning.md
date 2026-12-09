@@ -66,7 +66,8 @@ there. A rotary joint reaches the requested turn. `plan` routes each leg against
 together and checks the whole schedule continuously. `Planned.trajectory` is that schedule. A hand
 leaves a stop once its dwell is over and its next leg is clear of where the other hands are by
 then, the hand with the most time left first. Where you have a leg planned already, put its path
-in `Stop::path` and `plan` keeps it.
+in `Stop::path`. The fitter times that route on the common knot grid and checks the resulting
+spline.
 
 Which hand takes which stop, and in which order, is your choice. A leg without a route fails as
 its own plan would. A collision found while fitting the routes gives `MotionConflict` with the

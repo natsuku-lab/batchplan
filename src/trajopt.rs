@@ -379,8 +379,8 @@ pub struct Stop {
     pub dwell: f32,
     /// The leg to here from the stop before, where the caller has it already: the hand's joints
     /// of a path [`plan`] returned, from the last stop (the start, for the first) to `joints`.
-    /// `plan` keeps it as it is, and its place in the schedule is still checked against
-    /// everything. `None`: `plan` routes the leg.
+    /// The fitter times this route on the common knot grid and checks the resulting spline.
+    /// With `None`, `plan` routes the leg.
     pub path: Option<Vec<f32>>,
 }
 
