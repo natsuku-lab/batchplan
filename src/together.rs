@@ -67,37 +67,13 @@ fn plan_ordinary(
         ongoing::continue_plans(device, worlds, problems, o, &mut result, deadline)?;
         return Ok(result);
     }
-    let seeds = 1 + settings.seeds;
-    let mut result = PlanResult {
-        timed: Vec::new(),
-        seeds,
-        paths: vec![Vec::new(); problems.len() * seeds],
-        valid: vec![false; problems.len() * seeds],
-        length: vec![f32::INFINITY; problems.len() * seeds],
-        failures: preflight,
-    };
-    if active.is_empty() {
-        return Ok(result);
+    let mut parts = vec![];
+    if !active.is_empty() {
+        let subset: Vec<PlanProblem> = active.iter().map(|&i| problems[i].clone()).collect();
+        let mut sub = trajopt::plan_checked(device, worlds, &subset, settings, deadline)?;
+        plans::time_plans(device, worlds, &subset, &mut sub, deadline)?;
+        ongoing::continue_plans(device, worlds, &subset, o, &mut sub, deadline)?;
+        parts.push((active, sub));
     }
-    let subset: Vec<PlanProblem> = active.iter().map(|&i| problems[i].clone()).collect();
-    let mut sub = trajopt::plan_checked(device, worlds, &subset, settings, deadline)?;
-    plans::time_plans(device, worlds, &subset, &mut sub, deadline)?;
-    ongoing::continue_plans(device, worlds, &subset, o, &mut sub, deadline)?;
-    if !sub.timed.is_empty() {
-        result.timed.resize_with(problems.len() * seeds, || None);
-    }
-    for (k, &i) in active.iter().enumerate() {
-        for s in 0..seeds {
-            let dst = i * seeds + s;
-            let src = k * seeds + s;
-            result.paths[dst] = std::mem::take(&mut sub.paths[src]);
-            result.valid[dst] = sub.valid[src];
-            result.length[dst] = sub.length[src];
-            if !sub.timed.is_empty() {
-                result.timed[dst] = sub.timed[src].take();
-            }
-        }
-        result.failures[i] = sub.failures[k].take();
-    }
-    Ok(result)
+    Ok(PlanResult::gather(1 + settings.seeds, preflight, parts))
 }

@@ -569,8 +569,9 @@ pub struct PlanResult {
     pub(crate) paths: Vec<Vec<f32>>,
     /// Per seed: whether its path passed validation, collision-free along it.
     pub(crate) valid: Vec<bool>,
-    /// Joint-space path length.
-    pub(crate) length: Vec<f32>,
+    /// Joint-space length of the path [`PlanResult::seed`] gives. Written only in this module,
+    /// with the geometry it measures.
+    length: Vec<f32>,
     /// Per problem: why it has no valid seed, or `None` where it has one.
     pub(crate) failures: Vec<Option<PlanFailure>>,
 }
@@ -672,23 +673,48 @@ impl PlanResult {
         }
     }
 
-    /// The results for `problems` problems in groups (`parts`, each with its problems' indices),
-    /// as one.
-    pub(crate) fn gather(problems: usize, seeds: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
-        let mut parts = parts;
-        if parts.len() == 1 && parts[0].0.len() == problems {
-            let (_, whole) = parts.remove(0);
-            return whole;
-        }
-        let items = problems * seeds;
-        let mut out = Self {
+    /// No problem has a path yet: `failures` holds, per problem, what is already known to fail.
+    pub(crate) fn unsolved(seeds: usize, failures: Vec<Option<PlanFailure>>) -> Self {
+        let items = failures.len() * seeds;
+        Self {
             timed: Vec::new(),
             seeds,
             paths: vec![Vec::new(); items],
             valid: vec![false; items],
             length: vec![f32::INFINITY; items],
-            failures: vec![None; problems],
-        };
+            failures,
+        }
+    }
+
+    /// Seed `item` as a valid path of joint-space length `length`.
+    pub(crate) fn put(&mut self, item: usize, path: Vec<f32>, length: f32) {
+        self.paths[item] = path;
+        self.valid[item] = true;
+        self.length[item] = length;
+    }
+
+    /// Seed `item` as a clock alone, valid: an ongoing motion's answer, which has no geometry.
+    pub(crate) fn follow(&mut self, item: usize, clock: Trajectory) {
+        self.paths[item].clear();
+        self.length[item] = f32::INFINITY;
+        self.timed[item] = Some(clock);
+        self.valid[item] = true;
+    }
+
+    /// The results of groups of problems (`parts`, each with its problems' indices) as one, the
+    /// problems in no group keeping their place in `failures`.
+    pub(crate) fn gather(
+        seeds: usize,
+        failures: Vec<Option<PlanFailure>>,
+        parts: Vec<(Vec<usize>, Self)>,
+    ) -> Self {
+        let mut parts = parts;
+        if parts.len() == 1 && parts[0].0.len() == failures.len() {
+            let (_, whole) = parts.remove(0);
+            return whole;
+        }
+        let items = failures.len() * seeds;
+        let mut out = Self::unsolved(seeds, failures);
         for (mine, mut part) in parts {
             if !part.timed.is_empty() {
                 out.timed.resize_with(items, || None);
@@ -837,13 +863,11 @@ pub(crate) fn plan_checked(
         let items = items.into_iter().map(|i| planning[i]).collect();
         (items, part)
     });
-    let mut result = PlanResult::gather(problems.len(), 1 + o.seeds, parts.collect());
-    for (pi, failure) in goals.failures.into_iter().enumerate() {
-        if failure.is_some() {
-            result.failures[pi] = failure;
-        }
-    }
-    Ok(result)
+    Ok(PlanResult::gather(
+        1 + o.seeds,
+        goals.failures,
+        parts.collect(),
+    ))
 }
 
 /// `problems` with, where more hands than one hold a problem's object ([`Held::also`]), the pins
@@ -1165,14 +1189,7 @@ fn planned(
 ) -> Result<PlanResult> {
     let robot = device.robot();
     let seeds = 1 + o.seeds;
-    let mut result = PlanResult {
-        timed: Vec::new(),
-        seeds,
-        paths: vec![Vec::new(); problems.len() * seeds],
-        valid: vec![false; problems.len() * seeds],
-        length: vec![f32::INFINITY; problems.len() * seeds],
-        failures: vec![None; problems.len()],
-    };
+    let mut result = PlanResult::unsolved(seeds, vec![None; problems.len()]);
     let mut plannings: Vec<_> = problems
         .iter()
         .map(|p| {
@@ -1191,10 +1208,7 @@ fn planned(
     for (pi, planning) in built.enumerate() {
         stopped.push(planning.stopped());
         if let Some((spline, length)) = planning.chosen {
-            let item = pi * seeds;
-            result.paths[item] = spline;
-            result.valid[item] = true;
-            result.length[item] = length;
+            result.put(pi * seeds, spline, length);
         }
         searched.push(planning.start);
     }
