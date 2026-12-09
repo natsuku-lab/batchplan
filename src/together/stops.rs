@@ -200,8 +200,8 @@ pub(super) fn plan_batch(
         deadline,
     )?;
     Ok(PlanResult::gather(
-        problems.len(),
         1 + settings.seeds,
+        vec![None; problems.len()],
         vec![(stops, routed), (other, rest)],
     ))
 }
@@ -296,14 +296,8 @@ fn plan_stops(
         }
     }
     let seeds = 1 + settings.seeds;
-    let mut result = PlanResult {
-        timed: vec![None; problems.len() * seeds],
-        seeds,
-        paths: vec![Vec::new(); problems.len() * seeds],
-        valid: vec![false; problems.len() * seeds],
-        length: vec![f32::INFINITY; problems.len() * seeds],
-        failures,
-    };
+    let mut result = PlanResult::unsolved(seeds, failures);
+    result.timed.resize(problems.len() * seeds, None);
     let routed: Vec<usize> = (0..problems.len())
         .filter(|&pi| result.failures[pi].is_none())
         .collect();

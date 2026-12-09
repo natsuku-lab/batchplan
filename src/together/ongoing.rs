@@ -636,10 +636,7 @@ pub(crate) fn continue_plans(
                     match answer {
                         Ok(t) => {
                             valid = true;
-                            out.paths[ix].clear();
-                            out.length[ix] = f32::INFINITY;
-                            out.timed[ix] = Some(t);
-                            out.valid[ix] = true;
+                            out.follow(ix, t);
                         }
                         Err(why) => {
                             out.valid[ix] = false;

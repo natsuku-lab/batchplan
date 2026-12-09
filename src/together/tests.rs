@@ -596,14 +596,9 @@ fn a_free_arm_can_yield_to_another_retained_clock() {
         super::sweep::certify_region(&d, &w, WorldId(0), &outer, None).is_err(),
         "the two free carts initially cross together"
     );
-    let mut plans = crate::PlanResult {
-        seeds: 1,
-        timed: vec![Some(outer)],
-        paths: vec![path],
-        length: vec![1.],
-        valid: vec![true],
-        failures: vec![None],
-    };
+    let mut plans = crate::PlanResult::unsolved(1, vec![None]);
+    plans.put(0, path, 1.);
+    plans.timed = vec![Some(outer)];
     super::ongoing::continue_plans(&d, &w, &[p], &Default::default(), &mut plans, None).unwrap();
     let t = plans
         .at(0)
