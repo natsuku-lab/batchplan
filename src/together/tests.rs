@@ -1,4 +1,4 @@
-use super::fit::{self, Together};
+use super::fit::{self, Job, Together};
 use crate::{Contact, Device, Hand, Robot, World, WorldId, common};
 
 fn crossing(count: usize) -> (Robot, Together) {
@@ -10,7 +10,8 @@ fn crossing(count: usize) -> (Robot, Together) {
             let j = robot.hand_joints(Hand(i))[usize::from(i == 1)];
             let mut q = robot.default_q().repeat(7);
             for (k, v) in [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0].into_iter().enumerate() {
-                q[k * robot.dof() + j] = v;
+                // The third cart takes a shorter route but can depart with the first.
+                q[k * robot.dof() + j] = if i == 2 { v * 0.75 } else { v };
             }
             q
         })
@@ -18,70 +19,93 @@ fn crossing(count: usize) -> (Robot, Together) {
     (robot, Together::new(paths))
 }
 
-fn verify(device: &Device, problem: &Together) -> fit::Coordinated {
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let robot = device.robot();
-    let n = robot.dof();
-    let mut midpoint = robot.default_q().to_vec();
-    for (j, value) in midpoint.iter_mut().enumerate() {
-        *value = problem.paths.iter().map(|p| p[0].path[3 * n + j]).sum();
-    }
-    let contacts = device
-        .contacts(&worlds, &[WorldId(0)], &midpoint, 0.0, &[])
-        .unwrap();
-    assert!(
-        !contacts[0].is_empty(),
-        "the simultaneous joint-wise merge intersects"
-    );
-    let out = fit::together(device, &worlds, std::slice::from_ref(problem))
-        .unwrap()
-        .remove(0)
-        .unwrap();
-    out.trajectory.check(robot, None).unwrap();
-    let samples = out.trajectory.sample(400.0).unwrap();
-    let gaps = device
-        .clearance(
-            &worlds,
-            &vec![WorldId(0); samples.len()],
-            &samples.positions,
-            &[],
-        )
-        .unwrap();
-    assert!(
-        gaps.iter()
-            .all(|g| g.world >= 0.0 && g.self_collision >= 0.0),
-        "the actual coordinated curve clears the crossing"
-    );
-    for (i, route) in problem.paths.iter().enumerate() {
-        let end = out.trajectory.end();
-        for j in robot.hand_joints(Hand(i)) {
+#[test]
+fn crossing_carts_yield_independently_of_the_batch_and_device() {
+    for count in [2, 3] {
+        let (robot, problem) = crossing(count);
+        let mut reversed = problem.clone();
+        reversed.paths.reverse();
+        let mut reference = None;
+        for device in common::devices(&robot) {
+            let worlds = device.upload(&[World::default()]).unwrap();
+            let n = robot.dof();
+            let mut midpoint = robot.default_q().to_vec();
+            for (j, value) in midpoint.iter_mut().enumerate() {
+                *value = problem.paths.iter().map(|p| p[0].path[3 * n + j]).sum();
+            }
+            let contacts = device
+                .contacts(&worlds, &[WorldId(0)], &midpoint, 0.0, &[])
+                .unwrap();
             assert!(
-                (end[j] - route[0].path[6 * n + j]).abs() < 1e-5,
-                "every cart must finish its route"
+                !contacts[0].is_empty(),
+                "the simultaneous joint-wise merge intersects"
             );
+            let job = Job::new(&robot, &problem).unwrap();
+            let out = fit::solve(&device, &worlds, &mut [job], None)
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            out.trajectory.check(&robot, None).unwrap();
+            let samples = out.trajectory.sample(400.0).unwrap();
+            let first = robot.hand_joints(Hand(0))[0];
+            let second = robot.hand_joints(Hand(1))[1];
+            let departure = |joint: usize| {
+                samples
+                    .positions
+                    .chunks_exact(n)
+                    .position(|q| q[joint] != samples.positions[joint])
+                    .expect("each cart travels")
+            };
+            assert!(
+                departure(first) < departure(second),
+                "the second cart yields"
+            );
+            if count == 3 {
+                let third = robot.hand_joints(Hand(2))[0];
+                assert_eq!(
+                    departure(first),
+                    departure(third),
+                    "the third cart leaves with the first"
+                );
+            }
+            let gaps = device
+                .clearance(
+                    &worlds,
+                    &vec![WorldId(0); samples.len()],
+                    &samples.positions,
+                    &[],
+                )
+                .unwrap();
+            assert!(
+                gaps.iter()
+                    .all(|g| g.world >= 0.0 && g.self_collision >= 0.0),
+                "the actual coordinated curve clears the crossing"
+            );
+            let end = out.trajectory.end();
+            for (i, route) in problem.paths.iter().enumerate() {
+                for j in robot.hand_joints(Hand(i)) {
+                    assert!(
+                        (end[j] - route[0].path[6 * n + j]).abs() < 1e-5,
+                        "every cart must finish its route"
+                    );
+                }
+            }
+            let mut batch = [&reversed, &problem].map(|p| Job::new(&robot, p).unwrap());
+            let answers = fit::solve(&device, &worlds, &mut batch, None).unwrap();
+            assert_eq!(
+                answers[1].as_ref().unwrap().trajectory,
+                out.trajectory,
+                "a second job cannot change the fitted trajectory"
+            );
+            if let Some(cpu) = &reference {
+                assert_eq!(
+                    &out.trajectory, cpu,
+                    "both devices resolve the crossing alike"
+                );
+            }
+            reference = Some(out.trajectory);
         }
     }
-    out
-}
-
-#[test]
-fn crossing_paths_wait() {
-    let (robot, problem) = crossing(2);
-    let result = verify(&Device::cpu(&robot).unwrap(), &problem);
-    assert!(
-        result.starts[1][0] > result.starts[0][0],
-        "the second cart yields at the crossing"
-    );
-}
-
-#[test]
-fn a_third_cart_can_move_while_the_second_waits() {
-    let (robot, problem) = crossing(3);
-    let result = verify(&Device::cpu(&robot).unwrap(), &problem);
-    assert_eq!(
-        result.starts[0], result.starts[2],
-        "the third cart can leave with the first"
-    );
 }
 
 #[test]
@@ -93,11 +117,7 @@ fn intersecting_final_poses_name_the_parts() {
         }
     }
     let d = Device::cpu(&robot).unwrap();
-    let w = d.upload(&[World::default()]).unwrap();
-    let conflict = fit::together(&d, &w, &[problem])
-        .unwrap()
-        .remove(0)
-        .unwrap_err();
+    let conflict = schedule(&d, World::default(), &problem).unwrap_err();
     let fit::Rejected::Collision(conflict) = conflict else {
         panic!("expected a contact")
     };
@@ -115,29 +135,6 @@ fn intersecting_final_poses_name_the_parts() {
         vec![1.0, 1.0],
         "the shared endpoint cannot be retimed away"
     );
-}
-
-#[test]
-fn coordination_is_independent_of_the_batch_and_device() {
-    let (robot, problem) = crossing(3);
-    let d = Device::cpu(&robot).unwrap();
-    let mut reversed = problem.clone();
-    reversed.paths.reverse();
-    let w = d.upload(&[World::default()]).unwrap();
-    let alone = verify(&d, &problem);
-    let batch = fit::together(&d, &w, &[reversed, problem.clone()]).unwrap();
-    assert_eq!(
-        batch[1].as_ref().unwrap(),
-        &alone,
-        "another priority order cannot change this answer"
-    );
-    for gpu in common::devices(&robot).into_iter().skip(1) {
-        let actual = verify(&gpu, &problem);
-        assert_eq!(
-            actual, alone,
-            "both devices resolve this well-separated crossing alike"
-        );
-    }
 }
 
 fn carts(bases: &[(f32, f32)], radius: f32) -> Robot {
@@ -167,9 +164,8 @@ fn schedule(
     p: &Together,
 ) -> Result<fit::Coordinated, fit::Rejected> {
     let w = device.upload(&[world]).unwrap();
-    fit::together(device, &w, std::slice::from_ref(p))
-        .unwrap()
-        .remove(0)
+    let job = Job::new(device.robot(), p).unwrap();
+    fit::solve(device, &w, &mut [job], None).unwrap().remove(0)
 }
 
 fn between(robot: &Robot, p: &Together, arm: usize) -> glam::Vec3 {
@@ -251,7 +247,10 @@ fn a_curved_route_sweeps_the_attached_object() {
     );
     p.holding
         .push(cargo_at(crate::Obstacle::sphere(offset, 0.00002)));
-    let c = schedule(&d, w, &p).expect_err("the carried sphere crosses the obstacle");
+    let carrying = crate::held::holders(&d, &r, &[&p.holding[0]])
+        .unwrap()
+        .remove(0);
+    let c = schedule(&carrying, w, &p).expect_err("the carried sphere crosses the obstacle");
     let fit::Rejected::Collision(c) = c else {
         panic!("expected a contact")
     };
@@ -305,7 +304,11 @@ fn partners_keep_their_grasps_while_an_independent_cart_yields() {
     bad.paths[1][0].path = cart_path(&r, 1, &[[0., 0.]; 3]);
     let d = Device::cpu(&r).unwrap();
     let w = d.upload(&[World::default()]).unwrap();
-    let answers = fit::together(&d, &w, &[bad, good])
+    let carrying = crate::held::holders(&d, &r, &[&good.holding[0]])
+        .unwrap()
+        .remove(0);
+    let mut jobs = [&bad, &good].map(|p| Job::new(carrying.robot(), p).unwrap());
+    let answers = fit::solve(&carrying, &w, &mut jobs, None)
         .expect("one broken grasp must not discard a neighbour's plan");
     assert!(
         answers[0].is_err(),

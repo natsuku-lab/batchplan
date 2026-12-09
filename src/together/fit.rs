@@ -48,16 +48,13 @@ impl Together {
 
 /// A coordinated trajectory and the event times on its clock.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Coordinated {
     /// The whole robot's checked, timed path.
     pub trajectory: Trajectory,
     /// Seconds at which each participant departs for each step.
     #[cfg(test)]
     pub starts: Vec<Vec<f32>>,
-    /// Seconds at which each participant arrives from each step.
-    #[cfg(test)]
-    pub finishes: Vec<Vec<f32>>,
 }
 
 /// A collision encountered trying to fit fixed paths in time.
@@ -86,45 +83,6 @@ impl std::fmt::Display for Conflict {
             crate::device::Nearest(&self.contacts)
         )
     }
-}
-
-/// Fits each problem's disjoint paths in time, returning its trajectory or a collision.
-/// An earlier route has priority when two moves cannot depart together. Each route keeps the
-/// geometry of its splines and waits at rest between steps. A conflict reports where the fitting
-/// failed; another priority or a different path may succeed.
-#[cfg(test)]
-pub(crate) fn together(
-    device: &Device,
-    worlds: &Worlds,
-    problems: &[Together],
-) -> Result<Vec<Result<Coordinated, Rejected>>> {
-    use crate::held;
-
-    device.check_worlds(worlds)?;
-    for (i, p) in problems.iter().enumerate() {
-        worlds.check(p.world, format_args!("coordination problem {i}"))?;
-        held::check_holding(device.robot(), worlds, &p.holding, || {
-            format!("coordination problem {i}")
-        })?;
-    }
-    let holds: Vec<_> = problems.iter().map(|p| p.holding.as_slice()).collect();
-    let groups = held::by_hold(device, worlds, &holds, |on, items| {
-        let mut jobs = items
-            .iter()
-            .map(|&i| Job::new(on.robot(), &problems[i]))
-            .collect::<Result<Vec<_>>>()?;
-        solve(on, worlds, &mut jobs, None)
-    })?;
-    let mut ordered = vec![None; problems.len()];
-    for (items, answers) in groups {
-        for (i, answer) in items.into_iter().zip(answers) {
-            ordered[i] = Some(answer);
-        }
-    }
-    Ok(ordered
-        .into_iter()
-        .map(|a| a.expect("each problem belongs to one holding group"))
-        .collect())
 }
 
 struct Leg {
@@ -486,24 +444,10 @@ impl<'a> Job<'a> {
             .iter()
             .map(|row| row.iter().map(|&s| s as f32 * h).collect())
             .collect();
-        #[cfg(test)]
-        let finishes = self
-            .starts
-            .iter()
-            .zip(&self.tracks)
-            .map(|(row, track)| {
-                row.iter()
-                    .zip(&track.legs)
-                    .map(|(&s, leg)| (s + leg.spans) as f32 * h)
-                    .collect()
-            })
-            .collect();
         Coordinated {
             trajectory,
             #[cfg(test)]
             starts,
-            #[cfg(test)]
-            finishes,
         }
     }
 }
