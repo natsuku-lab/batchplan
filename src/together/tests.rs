@@ -1241,3 +1241,198 @@ fn blocked_multi_arm_and_ongoing_starts_skip_optimization_and_coordination() {
         );
     }
 }
+
+#[test]
+fn guarded_distance_grid_negative_allowance_catches_interior_penetration() {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        CollisionModel, CollisionWeights, Obstacle, PlanFailure, PlanOptions, PlanProblem, SdfGrid,
+        Touch, Trajectory,
+    };
+
+    // Two-arm planar carts: cart0 is parked at (0, 0) with a 1 mm sphere; cart1 moves far away.
+    // Exercise both single-sphere and clustered (> 8 spheres) variants.
+    for clustered in [false, true] {
+        let mut robot =
+            common::planar_carts(&[(0., 0.), (0., 2.0)], vec!["cart0".into(), "cart1".into()])
+                .unwrap();
+        let mut spheres = BTreeMap::new();
+        let parked_link = robot.hand_links(Hand(0))[0].to_string();
+        let moving_link = robot.hand_links(Hand(1))[0].to_string();
+        let mut parked_spheres = vec![[0.0, 0.0, 0.0, 0.001]];
+        if clustered {
+            // Add > CLUSTER_SIZE spheres on the same link so cluster-bound pruning runs too.
+            for k in 1..10 {
+                parked_spheres.push([0.0, 0.0, 0.0001 * k as f32, 0.001]);
+            }
+        }
+        spheres.insert(parked_link.clone(), parked_spheres);
+        spheres.insert(moving_link, vec![[0.0, 0.0, 0.0, 0.02]]);
+        robot
+            .set_collision_model(CollisionModel {
+                spheres,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 3x3x3 grid centered at origin: all 26 face voxels are 0.0 (so grid.sunk() is -1e-5),
+        // center voxel (1,1,1) is -20 mm. With a -4 mm touch allowance, guarded clearance of the
+        // 1 mm sphere at the center is -20 - 1 - (-4) = -17 mm (deep penetration).
+        let mut values = vec![0.0_f32; 27];
+        values[1 + 3 + 9] = -0.020;
+        let grid = SdfGrid::try_new([3, 3, 3], 0.02, glam::Vec3::splat(-0.02), &values).unwrap();
+        let world = World::new(vec![Obstacle {
+            touch: vec![Touch {
+                clearance: Some(-0.004),
+                ..Touch::new([parked_link.as_str()])
+            }],
+            ..Obstacle::from_grid(grid)
+        }]);
+
+        let q0 = robot.default_q().to_vec();
+        let mut q1 = q0.clone();
+        q1[robot.hand_joints(Hand(1))[0]] = 0.4;
+        let mut cp = q0.repeat(3);
+        cp.extend(q0.iter().zip(&q1).map(|(a, b)| a.midpoint(*b)));
+        cp.extend(q1.repeat(3));
+        let curve = Trajectory::time(&robot, &cp, &Default::default()).unwrap();
+
+        for d in common::devices(&robot) {
+            let worlds = d.upload(std::slice::from_ref(&world)).unwrap();
+            let sweep_res = super::sweep::certify_region(&d, &worlds, WorldId(0), &curve, None);
+            assert!(
+                matches!(sweep_res, Err(super::sweep::Failure::Collision { .. })),
+                "clustered={clustered}: sweep must reject -17 mm interior grid penetration, got {sweep_res:?}"
+            );
+            let contacts = d
+                .contacts(&worlds, &[WorldId(0)], &q0, 0.0, &[])
+                .unwrap()
+                .remove(0);
+            assert!(
+                contacts.iter().any(|c| matches!(
+                    c,
+                    Contact::World { distance, .. } if *distance < -0.015
+                )),
+                "clustered={clustered}: contacts must report ~-17 mm penetration, got {contacts:?}"
+            );
+            let clear = d
+                .clearance(&worlds, &[WorldId(0)], &q0, &[])
+                .unwrap()
+                .remove(0);
+            assert!(
+                clear.world < -0.015,
+                "clustered={clustered}: clearance must see ~-17 mm penetration, got {}",
+                clear.world
+            );
+            let eval = d
+                .evaluate(&worlds, &[WorldId(0)], &q0, &CollisionWeights::NONE)
+                .unwrap();
+            assert!(
+                eval.world_clearance[0] < -0.015,
+                "clustered={clustered}: evaluate must see ~-17 mm penetration, got {}",
+                eval.world_clearance[0]
+            );
+            let planned = crate::plan(
+                &d,
+                &worlds,
+                &[PlanProblem::new(&q0[..], &q1[..])],
+                &PlanOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                matches!(planned.at(0), Err(PlanFailure::StartCollides { .. })),
+                "clustered={clustered}: plan must reject penetrating start, got {:?}",
+                planned.at(0)
+            );
+        }
+    }
+}
+
+#[test]
+fn sweep_stationary_bounds_round_outward_at_large_coordinates() {
+    use std::collections::BTreeMap;
+
+    use crate::{CollisionModel, Obstacle, Trajectory};
+
+    // Place two parked links and one moving link at world x = 65,536 m (where 1 ULP = 7.8125 mm).
+    // Link A holds two 0.1 mm spheres at local x = 3 mm and 4 mm: its 3.5 mm bound center rounds
+    // down to 65,536.0, while the 4 mm sphere rounds up to 65,536.0078125. Link B holds a 0.1 mm
+    // sphere at local x = 4 mm (penetrating Link A's 4 mm sphere by 0.2 mm).
+    for clustered in [false, true] {
+        let mut robot = common::planar_carts(
+            &[(65_536.0, 0.0), (65_536.0, 0.0), (65_536.0, 10.0)],
+            vec!["cart0".into(), "cart1".into(), "cart2".into()],
+        )
+        .unwrap();
+        let link_a = robot.hand_links(Hand(0))[0].to_string();
+        let link_b = robot.hand_links(Hand(1))[0].to_string();
+        let link_c = robot.hand_links(Hand(2))[0].to_string();
+        let mut spheres_a = vec![[0.003, 0.0, 0.0, 0.0001], [0.004, 0.0, 0.0, 0.0001]];
+        if clustered {
+            for k in 0..8 {
+                spheres_a.push([0.003 + 0.0001 * k as f32, 0.0, 0.0, 0.0001]);
+            }
+        }
+        let mut spheres = BTreeMap::new();
+        spheres.insert(link_a.clone(), spheres_a);
+        spheres.insert(link_b.clone(), vec![[0.004, 0.0, 0.0, 0.0001]]);
+        spheres.insert(link_c, vec![[0.0, 0.0, 0.0, 0.02]]);
+        robot
+            .set_collision_model(CollisionModel {
+                spheres,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let d = Device::cpu(&robot).unwrap();
+        let q0 = robot.default_q().to_vec();
+        let mut q1 = q0.clone();
+        q1[robot.hand_joints(Hand(2))[1]] = 0.5;
+        let mut cp = q0.repeat(3);
+        cp.extend(q0.iter().zip(&q1).map(|(a, b)| a.midpoint(*b)));
+        cp.extend(q1.repeat(3));
+        let curve = Trajectory::time(&robot, &cp, &Default::default()).unwrap();
+
+        // 1) Self-collision between the two parked links A and B at x = 65,536 m.
+        let empty = d.upload(&[World::default()]).unwrap();
+        let sweep_self = super::sweep::certify_region(&d, &empty, WorldId(0), &curve, None);
+        assert!(
+            matches!(sweep_self, Err(super::sweep::Failure::Collision { .. })),
+            "clustered={clustered}: sweep must catch parked self-collision at x=65536, got {sweep_self:?}"
+        );
+        let contacts_self = d
+            .contacts(&empty, &[WorldId(0)], &q0, 0.0, &[])
+            .unwrap()
+            .remove(0);
+        assert!(
+            !contacts_self.is_empty(),
+            "clustered={clustered}: contacts must catch parked self-collision at x=65536"
+        );
+
+        // 2) World collision on Link A's rounded-up 4 mm sphere when Link B is moved away.
+        let mut q0_w = q0.clone();
+        q0_w[robot.hand_joints(Hand(1))[1]] = -10.0;
+        let mut q1_w = q0_w.clone();
+        q1_w[robot.hand_joints(Hand(2))[1]] = 0.5;
+        let mut cp_w = q0_w.repeat(3);
+        cp_w.extend(q0_w.iter().zip(&q1_w).map(|(a, b)| a.midpoint(*b)));
+        cp_w.extend(q1_w.repeat(3));
+        let curve_w = Trajectory::time(&robot, &cp_w, &Default::default()).unwrap();
+        let obs = Obstacle::sphere(glam::Vec3::new(65_536.0_f32 + 0.004, 0.0, 0.0), 0.0001);
+        let with_obs = d.upload(&[World::new(vec![obs])]).unwrap();
+        let sweep_world = super::sweep::certify_region(&d, &with_obs, WorldId(0), &curve_w, None);
+        assert!(
+            matches!(sweep_world, Err(super::sweep::Failure::Collision { .. })),
+            "clustered={clustered}: sweep must catch parked world collision at x=65536, got {sweep_world:?}"
+        );
+        let contacts_world = d
+            .contacts(&with_obs, &[WorldId(0)], &q0_w, 0.0, &[])
+            .unwrap()
+            .remove(0);
+        assert!(
+            !contacts_world.is_empty(),
+            "clustered={clustered}: contacts must catch parked world collision at x=65536"
+        );
+    }
+}

@@ -579,9 +579,9 @@ impl<'a> Sweep<'a> {
                     r += ((m + pad) as f32).next_up();
                 }
             }
-            let ext = Vec3::splat(r);
-            lo = lo.min(c - ext);
-            hi = hi.max(c + ext);
+            let (l_lo, l_hi) = cpu::outward_aabb(c, r);
+            lo = lo.min(l_lo);
+            hi = hi.max(l_hi);
         }
         self.branch_aabb[branch_idx] = (lo, hi);
     }
@@ -593,17 +593,20 @@ impl<'a> Sweep<'a> {
             return FAR;
         }
         let shift = self.scene.touch.guard(obs.obs_id, link).unwrap_or(0.0);
-        let radius = self.robot.link_bounds[link][3];
         let bc = self.bounds[link];
-        let gate = within.max(0.) + 1e-5;
-        let gap = if obs.is_grid {
-            cpu::grid_gap(&self.scene.grids[obs.local_idx].bounds, bc, radius)
+        let radius = cpu::outward_radius(bc, self.robot.link_bounds[link][3]);
+        let gate = within.max(0.) * cpu::RADIUS_PAD_SCALE + 1e-5;
+        if obs.is_grid {
+            let raw = cpu::grid_gap(&self.scene.grids[obs.local_idx].bounds, bc, radius);
+            if (shift >= 0.0 || raw > 0.0) && raw - shift > gate {
+                return FAR;
+            }
         } else {
             let (lo, hi) = self.scene.aabbs[obs.local_idx];
-            (lo - bc).max(bc - hi).max_element() - radius
-        };
-        if gap - shift > gate {
-            return FAR;
+            let gap = (lo - bc).max(bc - hi).max_element() - radius;
+            if gap - shift > gate {
+                return FAR;
+            }
         }
         self.ensure_spheres(link);
         let [first, count] = self.robot.sphere_ranges[link].map(|v| v as usize);
@@ -614,9 +617,10 @@ impl<'a> Sweep<'a> {
                 let [cfirst, ccount] = self.robot.cluster_ranges[link].map(|v| v as usize);
                 if ccount > 1 {
                     for ci in 0..ccount {
-                        let cr = self.robot.link_clusters[cfirst + ci][3];
                         let cc = self.clusters[cfirst + ci];
-                        if cpu::grid_gap(&g.bounds, cc, cr) - shift > gate {
+                        let cr = cpu::outward_radius(cc, self.robot.link_clusters[cfirst + ci][3]);
+                        let raw = cpu::grid_gap(&g.bounds, cc, cr);
+                        if (shift >= 0.0 || raw > 0.0) && raw - shift > gate {
                             continue;
                         }
                         let s0 = first + ci * CLUSTER_SIZE;
@@ -650,8 +654,8 @@ impl<'a> Sweep<'a> {
             let [cfirst, ccount] = self.robot.cluster_ranges[link].map(|v| v as usize);
             if ccount > 1 {
                 for ci in 0..ccount {
-                    let cr = self.robot.link_clusters[cfirst + ci][3];
                     let cc = self.clusters[cfirst + ci];
+                    let cr = cpu::outward_radius(cc, self.robot.link_clusters[cfirst + ci][3]);
                     if (olo - cc).max(cc - ohi).max_element() - cr - shift > gate {
                         continue;
                     }
@@ -660,7 +664,11 @@ impl<'a> Sweep<'a> {
                     for s in s0..s1 {
                         let sp = &self.robot.spheres[s];
                         let p = self.centers[s];
-                        if (olo - p).max(p - ohi).max_element() - sp.radius - shift > gate {
+                        if (olo - p).max(p - ohi).max_element()
+                            - cpu::outward_radius(p, sp.radius)
+                            - shift
+                            > gate
+                        {
                             continue;
                         }
                         let d = cpu::obstacle_distance(prim, &p).0 - sp.radius - shift;
@@ -688,12 +696,14 @@ impl<'a> Sweep<'a> {
     /// Exact signed distance for self-collision link pair `(a, b)` if `< within`, otherwise
     /// `>= within`. Returns early on penetration (`< 0.0`).
     fn self_pair_distance(&mut self, a: usize, b: usize, within: f32) -> f32 {
-        let gate = within.max(0.) + 1e-5;
+        let gate = within.max(0.) * cpu::RADIUS_PAD_SCALE + 1e-5;
         let ba = self.robot.link_bounds[a];
         let bb = self.robot.link_bounds[b];
         let ca_bound0 = self.bounds[a];
         let cb_bound0 = self.bounds[b];
-        let reach = ba[3] + bb[3] + gate;
+        let ra_bound0 = cpu::outward_radius(ca_bound0, ba[3]);
+        let rb_bound0 = cpu::outward_radius(cb_bound0, bb[3]);
+        let reach = ra_bound0 + rb_bound0 + gate;
         if ca_bound0.distance_squared(cb_bound0) > reach * reach {
             return FAR;
         }
@@ -711,7 +721,7 @@ impl<'a> Sweep<'a> {
             let b_centers = &self.centers[first_b..first_b + count_b];
             for (sa, &pa) in a_spheres.iter().zip(a_centers) {
                 let ra_s = sa.radius + sa.self_buffer;
-                let r_b = gate + bb[3] + ra_s;
+                let r_b = gate + rb_bound0 + ra_s;
                 if pa.distance_squared(cb_bound0) > r_b * r_b {
                     continue;
                 }
@@ -732,25 +742,29 @@ impl<'a> Sweep<'a> {
             return distance;
         }
         let swapped = ba[3] < bb[3];
-        let (la, lb, ca_base, nca, cb_base, ncb, cb_bound) = if swapped {
-            (b, a, cb_base0, ncb0, ca_base0, nca0, ca_bound0)
+        let (la, lb, ca_base, nca, cb_base, ncb, cb_bound, la_r, lb_r) = if swapped {
+            (
+                b, a, cb_base0, ncb0, ca_base0, nca0, ca_bound0, rb_bound0, ra_bound0,
+            )
         } else {
-            (a, b, ca_base0, nca0, cb_base0, ncb0, cb_bound0)
+            (
+                a, b, ca_base0, nca0, cb_base0, ncb0, cb_bound0, ra_bound0, rb_bound0,
+            )
         };
-        let lb_r = self.robot.link_bounds[lb][3];
         let [first_a, count_a] = self.robot.sphere_ranges[la].map(|v| v as usize);
         let [first_b, count_b] = self.robot.sphere_ranges[lb].map(|v| v as usize);
         for ca_i in 0..nca {
             let (ca_c, ca_r) = if nca > 1 {
                 let cl_a = self.robot.link_clusters[ca_base + ca_i];
                 let cc = self.clusters[ca_base + ca_i];
-                let r = gate + cl_a[3] + lb_r;
+                let cr = cpu::outward_radius(cc, cl_a[3]);
+                let r = gate + cr + lb_r;
                 if cc.distance_squared(cb_bound) > r * r {
                     continue;
                 }
-                (cc, cl_a[3])
+                (cc, cr)
             } else {
-                (self.bounds[la], self.robot.link_bounds[la][3])
+                (self.bounds[la], la_r)
             };
             let a_start = first_a + ca_i * CLUSTER_SIZE;
             let a_end = if nca > 1 {
@@ -762,11 +776,12 @@ impl<'a> Sweep<'a> {
                 let (cb_c, cb_r) = if ncb > 1 {
                     let cl_b = self.robot.link_clusters[cb_base + cb_i];
                     let cc = self.clusters[cb_base + cb_i];
-                    let r = gate + ca_r + cl_b[3];
+                    let cr = cpu::outward_radius(cc, cl_b[3]);
+                    let r = gate + ca_r + cr;
                     if ca_c.distance_squared(cc) > r * r {
                         continue;
                     }
-                    (cc, cl_b[3])
+                    (cc, cr)
                 } else {
                     (cb_bound, lb_r)
                 };

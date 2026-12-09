@@ -370,19 +370,10 @@ const HIERARCHY_MIN_PAIRS: usize = 32;
 /// building branch AABBs ahead of a 1-obstacle world check cost +5.7% on early tip hits, whereas
 /// cluttered tabletops (>= 4 primitives) amortize AABB construction across the obstacles.
 const HIERARCHY_WORLD_MIN_PRIMITIVES: usize = 4;
-/// Multiplicative radius and margin slack (`1 + 1e-4`): dominates `world::unit`'s non-orthogonality
-/// (`<= 1e-6`), `into_frame` `f32` dot-product rounding (`<= 32 * f32::EPSILON`), and non-Sterbenz
-/// subtraction rounding (`<= 0.5 * f32::EPSILON`) across all finite ranges.
-const RADIUS_PAD_SCALE: f32 = 1.0001;
+use crate::cpu::{OUTWARD_ULP_SCALE, RADIUS_PAD_SCALE};
 /// Additive minimum slack (10 um) for padded link bounds and margin separation so near-zero radii
 /// or margins still absorb sub-micron rounding.
 const RADIUS_PAD_MIN: f32 = 1e-5;
-/// Outward-rounding ULP scale (`4 * f32::EPSILON`): inflating `r` by
-/// `(max(|c.x|, |c.y|, |c.z|) + r) * OUTWARD_ULP_SCALE + MIN_POSITIVE` moves every finite `f32`
-/// endpoint `c ± r_out` outward by at least 2.8 ULPs, covering both `0.5 ulp` from `c ± r`
-/// rounding and up to `1.0 ulp` drift between `rot * bound_center + pos` and
-/// `rot * sphere_center + pos` at any coordinate scale.
-const OUTWARD_ULP_SCALE: f32 = 4.0 * f32::EPSILON;
 /// Relative and additive slack on `aabb_beyond`'s lower bound (`smin * BEYOND_PAD_SCALE +
 /// BEYOND_PAD_MIN`): dominates `f32` rounding in `dx, dy, dz, d2` (`<= 5 * 0.5 ulp`) even at large
 /// `smin` up to the `1e6` cap where an additive-only `1e-4` would round away.
@@ -3454,8 +3445,13 @@ impl Lanes {
                             continue;
                         }
                         let shift = world.grid_touch.guard(j, link).unwrap_or(0.0);
-                        let gap = grid_gap(&g.bounds, bc, b[3]) - shift;
-                        let near = gap.simd_le(zero);
+                        let raw = grid_gap(&g.bounds, bc, b[3]);
+                        let gap = raw - shift;
+                        let near = if shift < 0.0 {
+                            raw.simd_le(zero) | gap.simd_le(zero)
+                        } else {
+                            gap.simd_le(zero)
+                        };
                         wmin = wmin.min(if near.any_true() {
                             self.place(simd, link, s);
                             let mut least = F::splat(simd, FAR);
@@ -3546,7 +3542,7 @@ impl Lanes {
                             Some(c) => margin.max(F::splat(simd, c)),
                         };
                         let reached = if guard.is_some_and(|c| c < 0.0) {
-                            grid_gap(&g.bounds, bc, b[3]).simd_lt(pair_margin)
+                            grid_gap(&g.bounds, bc, b[3]).simd_le(F::splat(simd, 0.0))
                         } else {
                             grid_reached(&g.bounds, bc, pair_margin + b[3])
                         };

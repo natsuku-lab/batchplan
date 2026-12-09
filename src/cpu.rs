@@ -681,6 +681,34 @@ pub(crate) fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
     }
 }
 
+/// Multiplicative radius and margin slack (`1 + 1e-4`): dominates `world::unit`'s non-orthogonality
+/// (`<= 1e-6`), `into_frame` `f32` dot-product rounding (`<= 32 * f32::EPSILON`), and non-Sterbenz
+/// subtraction rounding (`<= 0.5 * f32::EPSILON`) across all finite ranges.
+pub(crate) const RADIUS_PAD_SCALE: f32 = 1.0001;
+/// Outward-rounding ULP scale (`4 * f32::EPSILON`): inflating `r` by
+/// `(max(|c.x|, |c.y|, |c.z|) + r) * OUTWARD_ULP_SCALE + MIN_POSITIVE` moves every finite `f32`
+/// endpoint `c ± r_out` outward by at least 2.8 ULPs, covering both `0.5 ulp` from `c ± r`
+/// rounding and up to `1.0 ulp` drift between `rot * bound_center + pos` and
+/// `rot * sphere_center + pos` at any coordinate scale.
+pub(crate) const OUTWARD_ULP_SCALE: f32 = 4.0 * f32::EPSILON;
+
+/// Inflates a placed bounding sphere radius `r` at world center `c` so `[c - r_out, c + r_out]`
+/// and sphere-sphere / sphere-box distance tests absorb placement and endpoint rounding at any
+/// finite coordinate scale.
+#[inline(always)]
+pub(crate) fn outward_radius(c: Vec3, r: f32) -> f32 {
+    let scale = c.x.abs().max(c.y.abs()).max(c.z.abs()) + r;
+    r + (scale * OUTWARD_ULP_SCALE + f32::MIN_POSITIVE)
+}
+
+/// Outward-rounded scalar AABB `[c - r_out, c + r_out]` matching `lanes::outward_bounds`.
+#[cfg(feature = "plan")]
+#[inline(always)]
+pub(crate) fn outward_aabb(c: Vec3, r: f32) -> (Vec3, Vec3) {
+    let ext = Vec3::splat(outward_radius(c, r));
+    (c - ext, c + ext)
+}
+
 /// At least how far a distance grid is from every point within `radius` of `p`, where that is
 /// positive: the distance of `p` from the grid's box less `radius`, and less what the grid's
 /// values outside the box may lie below the distance to it. A grid's values are interpolated, so
@@ -1395,8 +1423,11 @@ fn grid_run_guarded<const GRADIENT: bool>(
             Some(c) => (c, w.margin, world_gate),
         };
         let g = &world.grids[j];
-        let gap = grid_gap(&g.bounds, bc, radius) - shift;
-        if gap > pair_gate {
+        let raw = grid_gap(&g.bounds, bc, outward_radius(bc, radius));
+        let gap = raw - shift;
+        // `grid_gap` clamps distances inside the grid box to zero, so a negative guard (`shift < 0`)
+        // cannot trust `raw - shift` unless `raw > 0` proves the sphere lies outside the box.
+        if (shift >= 0.0 || raw > 0.0) && gap > pair_gate {
             wmin = wmin.min(gap);
             continue;
         }
@@ -1453,15 +1484,20 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                     continue;
                 }
                 let shift = world.touch.guard(k, link).unwrap_or(0.0);
-                let radius = robot.link_bounds[link][3];
-                let gap = if run.grids {
-                    grid_gap(&world.grids[j].bounds, bounds[link], radius)
+                let bc = bounds[link];
+                let radius = outward_radius(bc, robot.link_bounds[link][3]);
+                let gate = within.max(0.) * RADIUS_PAD_SCALE + 1e-5;
+                if run.grids {
+                    let raw = grid_gap(&world.grids[j].bounds, bc, radius);
+                    if (shift >= 0.0 || raw > 0.0) && raw - shift > gate {
+                        continue;
+                    }
                 } else {
                     let (lo, hi) = world.aabbs[j];
-                    (lo - bounds[link]).max(bounds[link] - hi).max_element() - radius
-                };
-                if gap - shift > within.max(0.) + 1e-5 {
-                    continue;
+                    let gap = (lo - bc).max(bc - hi).max_element() - radius;
+                    if gap - shift > gate {
+                        continue;
+                    }
                 }
                 let value = |p: Vec3| match run.grids {
                     true => {
@@ -1486,7 +1522,10 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
     }
     for lp in &robot.self_link_pairs {
         let (a, b) = (lp.a as usize, lp.b as usize);
-        let reach = robot.link_bounds[a][3] + robot.link_bounds[b][3] + within.max(0.) + 1e-5;
+        let reach = outward_radius(bounds[a], robot.link_bounds[a][3])
+            + outward_radius(bounds[b], robot.link_bounds[b][3])
+            + within.max(0.) * RADIUS_PAD_SCALE
+            + 1e-5;
         if bounds[a].distance_squared(bounds[b]) > reach * reach {
             continue;
         }
@@ -2968,9 +3007,9 @@ impl HeldOpt {
                 let mut hi = Vec3::splat(f32::NEG_INFINITY);
                 for &(_, s_link) in &pairs {
                     let c = stationary_bounds[s_link];
-                    let ext = Vec3::splat(robot.link_bounds[s_link][3]);
-                    lo = lo.min(c - ext);
-                    hi = hi.max(c + ext);
+                    let (l_lo, l_hi) = outward_aabb(c, robot.link_bounds[s_link][3]);
+                    lo = lo.min(l_lo);
+                    hi = hi.max(l_hi);
                 }
                 StationaryGroup {
                     aabb: (lo, hi),
@@ -3035,10 +3074,14 @@ fn self_pair_held<const GRADIENT: bool>(
     (force, moment): (&mut [Vec3], &mut [Vec3]),
 ) {
     let gate = w.self_margin.max(0.0);
-    let slack_gate = gate + 1e-5;
+    let slack_gate = gate * RADIUS_PAD_SCALE + 1e-5;
     let (ba, bb) = (robot.link_bounds[la], robot.link_bounds[lb]);
     let (ca_bound0, cb_bound0) = (bc_all[la], bc_all[lb]);
-    let reach = gate + ba[3] + bb[3];
+    let (ra_bound, rb_bound) = (
+        outward_radius(ca_bound0, ba[3]),
+        outward_radius(cb_bound0, bb[3]),
+    );
+    let reach = slack_gate + ra_bound + rb_bound;
     if (ca_bound0 - cb_bound0).length_squared() > reach * reach {
         return;
     }
@@ -3052,7 +3095,7 @@ fn self_pair_held<const GRADIENT: bool>(
         let b_centers = &sc[first_b..first_b + count_b];
         for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
             let ra_s = sa.radius + sa.self_buffer;
-            let r = slack_gate + bb[3] + ra_s;
+            let r = slack_gate + rb_bound + ra_s;
             if r > 0.0 && (pa - cb_bound0).length_squared() > r * r {
                 continue;
             }
@@ -3093,13 +3136,14 @@ fn self_pair_held<const GRADIENT: bool>(
         let (ca_c, ca_r) = if nca0 > 1 {
             let cl_a = robot.link_clusters[ca_base0 + ca_i];
             let cc = cc_all[ca_base0 + ca_i];
-            let r = slack_gate + cl_a[3] + bb[3];
+            let cr = outward_radius(cc, cl_a[3]);
+            let r = slack_gate + cr + rb_bound;
             if r > 0.0 && (cc - cb_bound0).length_squared() > r * r {
                 continue;
             }
-            (cc, cl_a[3])
+            (cc, cr)
         } else {
-            (ca_bound0, ba[3])
+            (ca_bound0, ra_bound)
         };
         let a_start = first_a + ca_i * CLUSTER_SIZE;
         let a_end = if nca0 > 1 {
@@ -3111,13 +3155,14 @@ fn self_pair_held<const GRADIENT: bool>(
             let (cb_c, cb_r) = if ncb0 > 1 {
                 let cl_b = robot.link_clusters[cb_base0 + cb_i];
                 let cc = cc_all[cb_base0 + cb_i];
-                let r = slack_gate + ca_r + cl_b[3];
+                let cr = outward_radius(cc, cl_b[3]);
+                let r = slack_gate + ca_r + cr;
                 if r > 0.0 && (ca_c - cc).length_squared() > r * r {
                     continue;
                 }
-                (cc, cl_b[3])
+                (cc, cr)
             } else {
-                (cb_bound0, bb[3])
+                (cb_bound0, rb_bound)
             };
             let b_start = first_b + cb_i * CLUSTER_SIZE;
             let b_end = if ncb0 > 1 {
@@ -3199,9 +3244,9 @@ fn collision_held<const GRADIENT: bool>(
         let b = robot.link_bounds[link];
         let bc = r * Vec3::new(b[0], b[1], b[2]) + p;
         bc_all[link] = bc;
-        let ext = Vec3::splat(b[3] + gate + 1e-4);
-        mov_lo = mov_lo.min(bc - ext);
-        mov_hi = mov_hi.max(bc + ext);
+        let (l_lo, l_hi) = outward_aabb(bc, b[3] + gate + 1e-4);
+        mov_lo = mov_lo.min(l_lo);
+        mov_hi = mov_hi.max(l_hi);
         if robot.has_clusters {
             let [base, ccount] = robot.cluster_ranges[link].map(|v| v as usize);
             if ccount > 1 {

@@ -1074,7 +1074,7 @@ impl Robot {
         Ok(model)
     }
 
-    fn set_collision_model(&mut self, model: CollisionModel) -> Result<()> {
+    pub(crate) fn set_collision_model(&mut self, model: CollisionModel) -> Result<()> {
         let index: HashMap<&str, usize> = self
             .links
             .iter()
