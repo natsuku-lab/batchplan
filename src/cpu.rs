@@ -1423,7 +1423,7 @@ fn grid_run_guarded<const GRADIENT: bool>(
             Some(c) => (c, w.margin, world_gate),
         };
         let g = &world.grids[j];
-        let raw = grid_gap(&g.bounds, bc, outward_radius(bc, radius));
+        let raw = grid_gap(&g.bounds, bc, radius);
         let gap = raw - shift;
         // `grid_gap` clamps distances inside the grid box to zero, so a negative guard (`shift < 0`)
         // cannot trust `raw - shift` unless `raw > 0` proves the sphere lies outside the box.
