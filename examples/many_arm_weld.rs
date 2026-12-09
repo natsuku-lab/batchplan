@@ -498,7 +498,7 @@ fn main() -> Result<()> {
     let mut alone = Vec::with_capacity(arms);
     for &arm in &numbered {
         alone.push(Cell::new(
-            Device::cpu(&self::robot(&model, &[arm])?)?,
+            check.device.with_robot(&self::robot(&model, &[arm])?)?,
             &scene,
         )?);
     }
@@ -506,7 +506,10 @@ fn main() -> Result<()> {
     for a in 0..arms {
         for b in a + 1..arms {
             let two = self::robot(&model, &[numbered[a], numbered[b]])?;
-            pairs.push(((a, b), Cell::new(Device::cpu(&two)?, &World::default())?));
+            pairs.push((
+                (a, b),
+                Cell::new(check.device.with_robot(&two)?, &World::default())?,
+            ));
         }
     }
     let cell = search::Cell {

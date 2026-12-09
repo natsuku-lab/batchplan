@@ -415,6 +415,49 @@ fn stops_whose_legs_cannot_pass_fail_as_a_conflict() {
 }
 
 #[test]
+fn a_stop_reports_the_arm_that_moves_a_colliding_side_link() {
+    let urdf = r#"<robot name="slide">
+        <link name="base"/><link name="idle"/><link name="elbow"/>
+        <link name="wrist"/><link name="bracket"/>
+        <joint name="mount" type="fixed"><parent link="base"/><child link="idle"/></joint>
+        <joint name="slide" type="prismatic"><parent link="base"/><child link="elbow"/>
+          <axis xyz="1 0 0"/><limit lower="0" upper="1" velocity="2" effort="1"/></joint>
+        <joint name="tool" type="fixed"><parent link="elbow"/><child link="wrist"/></joint>
+        <joint name="side" type="fixed"><parent link="elbow"/><child link="bracket"/>
+          <origin xyz="0 1 0"/></joint></robot>"#;
+    let mut model = batchplan::CollisionModel::default();
+    for link in ["wrist", "bracket"] {
+        model.spheres.insert(link.into(), vec![[0., 0., 0., 0.1]]);
+    }
+    let robot = Robot::from_urdf(
+        urdf,
+        &batchplan::RobotOptions {
+            ee_links: vec!["idle".into(), "wrist".into()],
+            collision_model: Some(model),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let barrier = Obstacle::sphere(glam::Vec3::new(0.5, 1., 0.), 0.15);
+    let worlds = device.upload(&[World::new(vec![barrier])]).unwrap();
+    let stop = Stop {
+        joints: vec![1.],
+        dwell: 0.,
+        path: Some(vec![0., 0., 0., 0.5, 1., 1., 1.]),
+    };
+    let p = PlanProblem::new(robot.default_q(), Goal::Stops(vec![vec![], vec![stop]]));
+    let result = batchplan::plan(&device, &worlds, &[p], &PlanOptions::default()).unwrap();
+    assert!(
+        matches!(result.at(0), Err(PlanFailure::MotionConflict { hand: Hand(1), contacts, .. })
+            if contacts.iter().any(|c| matches!(c, batchplan::Contact::World {
+                part: batchplan::RobotPart::Link(name), .. } if name == "bracket"))),
+        "the moving hand's bracket crosses the barrier: {:?}",
+        result.at(0)
+    );
+}
+
+#[test]
 fn a_stop_where_another_hand_starts_is_reached_once_that_hand_has_left() {
     // Cart 0's stop is where cart 1 starts, and cart 1 moves on.
     let robot =

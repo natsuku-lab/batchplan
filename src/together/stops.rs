@@ -171,23 +171,34 @@ pub(super) fn plan_batch(
     problems: &[PlanProblem],
     options: &crate::PlanOptions,
     settings: &PlanSettings,
+    deadline: Option<Instant>,
 ) -> Result<PlanResult> {
-    let is_stops = |i: usize| matches!(problems[i].goal, Goal::Stops(_));
-    if (0..problems.len()).all(is_stops) {
-        return plan_stops(device, worlds, problems, settings);
+    device.check_worlds(worlds)?;
+    let mut stops = Vec::new();
+    let mut stop_problems = Vec::new();
+    let mut plans = Vec::new();
+    let robot = device.robot();
+    let checked =
+        trajopt::check_problems_with_stops(robot, worlds, problems, settings, |pi, p| {
+            plans.push(routes(robot, pi, p)?);
+            stops.push(pi);
+            stop_problems.push(p);
+            Ok(())
+        })?;
+    let routed = plan_stops(device, worlds, &stop_problems, plans, settings, deadline)?;
+    if stops.len() == problems.len() {
+        return Ok(routed);
     }
-    let (stops, other): (Vec<_>, Vec<_>) = (0..problems.len()).partition(|&i| is_stops(i));
-    let routed = plan_stops(
+    let other: Vec<_> = (0..problems.len())
+        .filter(|&i| !matches!(problems[i].goal, Goal::Stops(_)))
+        .collect();
+    let rest = super::plan_ordinary(
         device,
         worlds,
-        &crate::held::subset(problems, &stops),
-        settings,
-    )?;
-    let rest = crate::plan(
-        device,
-        worlds,
-        &crate::held::subset(problems, &other),
+        &crate::held::subset(&checked, &other),
         options,
+        settings,
+        deadline,
     )?;
     Ok(PlanResult::gather(
         problems.len(),
@@ -202,27 +213,13 @@ pub(super) fn plan_batch(
 fn plan_stops(
     device: &Device,
     worlds: &Worlds,
-    problems: &[PlanProblem],
+    problems: &[&PlanProblem],
+    mut plans: Vec<Vec<Route>>,
     settings: &PlanSettings,
+    deadline: Option<Instant>,
 ) -> Result<PlanResult> {
     let robot = device.robot();
     let n = robot.dof();
-    let deadline = settings
-        .time_budget
-        .and_then(|budget| Instant::now().checked_add(budget));
-    device.check_worlds(worlds)?;
-    let problems = trajopt::corrected_starts(robot, problems)?;
-    ensure_input!(
-        crate::device::fits_batch(problems.len(), 1 + settings.seeds),
-        "{} problems of {} optimization seeds each are more items than a batch holds",
-        problems.len(),
-        settings.seeds
-    );
-    let mut plans = Vec::with_capacity(problems.len());
-    for (pi, p) in problems.iter().enumerate() {
-        worlds.check(p.world, format_args!("problem {pi}"))?;
-        plans.push(routes(robot, pi, p)?);
-    }
     let item_world: Vec<_> = problems.iter().map(|p| p.world).collect();
     let starts: Vec<f32> = problems.iter().flat_map(|p| &p.start).copied().collect();
     let mut failures: Vec<Option<PlanFailure>> = device

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
@@ -250,7 +250,11 @@ impl Field for batchplan::Goal {
         // A nested iterable can be either an array-like configuration or one route per hand.
         // Materialize each row once, since looking for a Stop consumes a generator.
         let mut items = items;
-        if items.first().is_some_and(|v| v.try_iter().is_ok()) {
+        if items.first().is_some_and(|v| {
+            !v.is_instance_of::<PyString>()
+                && !v.is_instance_of::<PyBytes>()
+                && v.try_iter().is_ok()
+        }) {
             let mut stops = false;
             for hand in &mut items {
                 let row = field::items(hand)?;

@@ -143,8 +143,16 @@ pub(super) fn motion_conflict(
     let involves = |h: Hand, part: &RobotPart| match part {
         RobotPart::Held(who) => *who == h,
         RobotPart::Link(name) => {
-            robot.hand_chain(h).contains(&name.as_str())
-                || robot.hand_links(h).contains(&name.as_str())
+            robot.hand_links(h).contains(&name.as_str())
+                || robot
+                    .links
+                    .iter()
+                    .position(|l| l.name == *name)
+                    .is_some_and(|link| {
+                        robot
+                            .chain(link)
+                            .any(|(_, j)| robot.chain(robot.ee_links[h.0]).any(|(_, k)| k == j))
+                    })
         }
     };
     let involved = |h: Hand| {

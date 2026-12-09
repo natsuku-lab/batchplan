@@ -351,7 +351,9 @@ impl<'a> Job<'a> {
                 self.groups.sort_by_cached_key(|group| {
                     let left = group.iter().map(|&i| {
                         let legs = &tracks[i].legs[starts[i].len()..];
+                        // A ready hand has already served the dwell before its next leg.
                         legs.iter().map(|leg| leg.spans + leg.dwell).sum::<usize>()
+                            - legs.first().map_or(0, |leg| leg.dwell)
                     });
                     (std::cmp::Reverse(left.max()), group[0])
                 });

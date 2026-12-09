@@ -726,7 +726,8 @@ pub fn plan(
     {
         return plan_with(device, worlds, problems, &settings);
     }
-    crate::together::plan_coordinated(device, worlds, problems, o, &settings)
+    let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
+    crate::together::plan_coordinated(device, worlds, problems, o, &settings, deadline)
 }
 
 /// [`plan`] with the settings `o` fills in, the constants a caller cannot change among them.
@@ -776,8 +777,11 @@ pub(crate) fn check_problems<'a>(
     problems: &'a [PlanProblem],
     o: &PlanSettings,
 ) -> Result<Cow<'a, [PlanProblem]>> {
-    check(robot, worlds, problems, o)?;
-    hands_pinned(robot, problems)
+    check_problems_with_stops(robot, worlds, problems, o, |pi, _| {
+        Err(input!(
+            "problem {pi}: only `plan` itself takes a goal of stops"
+        ))
+    })
 }
 
 pub(crate) fn plan_from_starts(
@@ -989,7 +993,13 @@ fn accept_goal(robot: &Robot, p: &mut PlanProblem, solved: &IkResult, k: usize) 
 }
 
 /// Whether `problems` and `o` can be planned for `robot` in `worlds`.
-fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSettings) -> Result<()> {
+pub(crate) fn check_problems_with_stops<'a>(
+    robot: &Robot,
+    worlds: &Worlds,
+    problems: &'a [PlanProblem],
+    o: &PlanSettings,
+    mut stops: impl FnMut(usize, &'a PlanProblem) -> Result<()>,
+) -> Result<Cow<'a, [PlanProblem]>> {
     let n = robot.dof();
     // `o.check` has passed: neither product of the options alone overflows.
     ensure_input!(
@@ -1025,9 +1035,8 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
             }
             Goal::Poses(_) => &p.start,
             Goal::Stops(_) => {
-                return Err(input!(
-                    "problem {pi}: only `plan` itself takes a goal of stops"
-                ));
+                stops(pi, p)?;
+                continue;
             }
         };
         ensure_input!(
@@ -1092,7 +1101,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
             crate::together::check_ongoing(robot, p, pi)?;
         }
     }
-    Ok(())
+    hands_pinned(robot, problems)
 }
 
 /// Validates `tool_offsets` for problem `pi` against `robot` and `goal`.

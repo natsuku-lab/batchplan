@@ -24,24 +24,34 @@ pub(crate) fn plan_coordinated(
     problems: &[PlanProblem],
     o: &PlanOptions,
     settings: &trajopt::PlanSettings,
+    deadline: Option<Instant>,
 ) -> Result<PlanResult> {
+    let robot = device.robot();
+    let mut problems = trajopt::corrected_starts(robot, problems)?;
+    ongoing::free_starts(robot, &mut problems)?;
     if problems
         .iter()
         .any(|p| matches!(p.goal, crate::Goal::Stops(_)))
     {
-        return stops::plan_batch(device, worlds, problems, o, settings);
-    }
-    let robot = device.robot();
-    let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
-    let mut problems = trajopt::corrected_starts(robot, problems)?;
-    ongoing::free_starts(robot, &mut problems)?;
-    if !problems.iter().any(|p| p.ongoing.is_some()) {
-        let mut result = trajopt::plan_from_starts(device, worlds, &problems, settings, deadline)?;
-        plans::time_plans(device, worlds, &problems, &mut result, deadline)?;
-        return Ok(result);
+        return stops::plan_batch(device, worlds, &problems, o, settings, deadline);
     }
     let checked = trajopt::check_problems(robot, worlds, &problems, settings)?;
-    let problems = checked.as_ref();
+    plan_ordinary(device, worlds, &checked, o, settings, deadline)
+}
+
+fn plan_ordinary(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    o: &PlanOptions,
+    settings: &trajopt::PlanSettings,
+    deadline: Option<Instant>,
+) -> Result<PlanResult> {
+    if !problems.iter().any(|p| p.ongoing.is_some()) {
+        let mut result = trajopt::plan_checked(device, worlds, problems, settings, deadline)?;
+        plans::time_plans(device, worlds, problems, &mut result, deadline)?;
+        return Ok(result);
+    }
     let preflight = ongoing::preflight_conflicts(device, worlds, problems)?;
     let active: Vec<usize> = preflight
         .iter()

@@ -210,6 +210,8 @@ def test_goals_are_configurations_or_a_pose_per_hand(ur5e_robot):
     joints = bp.PlanProblem(0, start, list(start))
     assert isinstance(joints.goal, np.ndarray) and np.array_equal(joints.goal, start)
     assert bp.PlanProblem(0, start, iter(start)).goal.shape == start.shape
+    for strings in (["1.5", "2.5"], [b"1.5", b"2.5"]):
+        assert bp.PlanProblem(0, start, strings).goal.tolist() == [1.5, 2.5]
     assert bp.PlanProblem(0, [0.0], 0.5).goal.tolist() == [0.5], "one joint's configuration"
     assert bp.PlanProblem(0, [0.0], np.float32(0.5)).goal.tolist() == [0.5]
     poses = bp.PlanProblem(0, start, [target])
@@ -233,6 +235,11 @@ def test_a_hand_goes_through_its_stops_and_rests_at_each(ur5e_robot):
     assert problem.goal == (tuple(stops),) and stops[0].path is None
     device = bp.Device.cpu(ur5e_robot)
     worlds = device.upload([bp.World()])
+    plain = bp.PlanProblem(0, start, first)
+    with pytest.raises(bp.InputError, match=r"problem 1.*dwell"):
+        bp.plan(device, worlds, [plain, problem.replace(goal=[[stops[0].replace(dwell=-1.0)]])])
+    with pytest.raises(bp.InputError, match=r"problem 1.*goal"):
+        bp.plan(device, worlds, [problem, plain.replace(goal=[0.0])])
     alone = bp.plan(device, worlds, [bp.PlanProblem(0, start, first)])[0]
     assert not isinstance(alone, bp.PlanFailure), alone
     # The first leg as the caller had it planned, the second left to `plan`.

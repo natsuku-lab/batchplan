@@ -918,7 +918,7 @@ pub fn search(
     );
     let mut found = anneal(&tables, &best.1, effort);
     found.retain(|(cost, _)| *cost < DEADLOCK);
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     found.dedup_by(|a, b| a.1 == b.1);
     found.truncate(effort.certified);
     seconds[2] = clock.elapsed().as_secs_f64();
