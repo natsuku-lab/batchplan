@@ -150,14 +150,12 @@ impl Trajectory {
         let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
         self.native_travel_bounds_all(lo - delay, hi - delay, out);
         if let Some(r) = &self.remaining {
-            let lo_pos = lo.max(0.);
-            let hi_pos = hi.max(0.);
             for track in &r.tracks {
-                // IEEE-754 addition is monotone, so [lo_pos + shift, hi_pos + shift] encloses
-                // track.time(t) for every t in [lo, hi].
+                // Every clock step is monotonically non-decreasing in f32, so
+                // [track.time(lo), track.time(hi)] encloses track.time(t) for every t in [lo, hi].
                 track.source.native_travel_bounds_joints(
-                    lo_pos + track.shift,
-                    hi_pos + track.shift,
+                    track.time(lo),
+                    track.time(hi),
                     &track.joints,
                     out,
                 );

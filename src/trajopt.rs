@@ -1581,7 +1581,7 @@ fn next_fit(
 /// between the samples it is checked at; at most the shortcuts' clearance. Splines keep it between
 /// the robot's links too, for the same reason ([`spline_keeps`]): a curve cutting a corner past a
 /// link, or past what a hand holds, would pass into it between its samples.
-const SPLINE_MARGIN: f32 = 0.002;
+pub(crate) const SPLINE_MARGIN: f32 = 0.002;
 
 /// What a searched spline keeps away from `ends`, round by round, each clearance ramped to nothing
 /// over `o.clearance_ramp` toward them: from the world, the shortcuts' clearance, then

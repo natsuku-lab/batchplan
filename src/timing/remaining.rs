@@ -11,30 +11,84 @@ use crate::{Robot, spline};
 pub(crate) struct RetainedTrack {
     /// Native trajectory (`source.remaining.is_none()`).
     pub(crate) source: Arc<Trajectory>,
-    /// Offset from the owning trajectory's clock into `source`'s native clock (`t + shift`).
-    /// Negative when the retained track was still waiting to depart at `t = 0`.
-    pub(crate) shift: f32,
+    /// Clock shifts applied in order from the owning trajectory's clock back into `source`'s
+    /// native clock (`u = (u + step).max(0.)`), preserving the exact order of floating-point
+    /// additions across handoffs. Non-negative elapsed offsets come first; at most one trailing
+    /// negative step records a departure delay on `source`'s own joints.
+    pub(crate) steps: Vec<f32>,
     /// Joints driven by `source`. Disjoint across all tracks and `parked`.
     pub(crate) joints: Vec<usize>,
+}
+
+fn eval_steps(steps: &[f32], t: f32) -> f32 {
+    let mut u = if t <= 0. { 0. } else { t };
+    for &step in steps {
+        u = (u + step).max(0.);
+    }
+    u
 }
 
 impl RetainedTrack {
     pub(crate) fn duration(&self) -> f32 {
         let end = self.source.native_duration();
-        if self.shift >= end {
+        if self.time(0.) >= end {
             return 0.;
         }
-        let dt = end - self.shift;
-        if self.shift + dt < end {
-            dt.next_up()
-        } else {
-            dt
+        if self.time(f32::MAX) < end {
+            return f32::INFINITY;
         }
+        // Invert the step chain in f64 for an exact starting guess, then verify on the actual f32
+        // clock; fall back to bit-level binary search on non-negative f32s for edge cases.
+        let dt = (self.inverse_time(end) as f32).max(0.);
+        if dt.is_finite() {
+            if self.time(dt) >= end {
+                if dt == 0. || self.time(dt.next_down()) < end {
+                    return dt;
+                }
+            } else if dt < f32::MAX && self.time(dt.next_up()) >= end {
+                return dt.next_up();
+            }
+        }
+        let mut lo = 0.0f32.to_bits();
+        let mut hi = f32::MAX.to_bits();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.time(f32::from_bits(mid)) >= end {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        f32::from_bits(lo)
     }
 
     #[inline]
     pub(super) fn time(&self, t: f32) -> f32 {
-        (t.max(0.) + self.shift).clamp(0., self.source.native_duration())
+        eval_steps(&self.steps, t).clamp(0., self.source.native_duration())
+    }
+
+    fn unclamped_time(&self, t: f32) -> f32 {
+        eval_steps(&self.steps, t)
+    }
+
+    fn inverse_time(&self, target: f32) -> f64 {
+        let mut need = f64::from(target);
+        for &step in self.steps.iter().rev() {
+            need = (need - f64::from(step)).max(0.);
+        }
+        need
+    }
+
+    fn waits_at_start(&self) -> bool {
+        let mut u = 0.0f32;
+        for &step in &self.steps {
+            let next = u + step;
+            if next < 0. {
+                return true;
+            }
+            u = next;
+        }
+        false
     }
 }
 
@@ -56,7 +110,7 @@ impl Remaining {
         Self {
             tracks: vec![RetainedTrack {
                 source,
-                shift: 0.,
+                steps: Vec::new(),
                 joints,
             }],
             parked: Vec::new(),
@@ -113,29 +167,39 @@ impl Remaining {
                 if joints.is_empty() {
                     continue;
                 }
-                let shift = tr.shift + elapsed;
-                if shift >= tr.source.native_duration() {
+                let mut steps = Vec::with_capacity(tr.steps.len() + usize::from(elapsed != 0.));
+                if elapsed != 0. {
+                    steps.push(elapsed);
+                }
+                steps.extend_from_slice(&tr.steps);
+                if eval_steps(&steps, 0.) >= tr.source.native_duration() {
                     for j in joints {
                         parked.push((j, tr.source.native_end_joint(j)));
                     }
                 } else {
                     tracks.push(RetainedTrack {
                         source: Arc::clone(&tr.source),
-                        shift,
+                        steps,
                         joints,
                     });
                 }
             }
             if !own_joints.is_empty() {
-                let shift = elapsed - sr.delay;
-                if shift >= source.native_duration() {
+                let mut steps = Vec::with_capacity(2);
+                if elapsed != 0. {
+                    steps.push(elapsed);
+                }
+                if sr.delay != 0. {
+                    steps.push(-sr.delay);
+                }
+                if eval_steps(&steps, 0.) >= source.native_duration() {
                     for j in own_joints {
                         parked.push((j, source.native_end_joint(j)));
                     }
                 } else {
                     tracks.push(RetainedTrack {
                         source: Arc::new(source.clone_native()),
-                        shift,
+                        steps,
                         joints: own_joints,
                     });
                 }
@@ -146,9 +210,14 @@ impl Remaining {
                     parked.push((j, source.native_end_joint(j)));
                 }
             } else {
+                let steps = if elapsed != 0. {
+                    vec![elapsed]
+                } else {
+                    Vec::new()
+                };
                 tracks.push(RetainedTrack {
                     source: Arc::new(source.clone_native()),
-                    shift: elapsed,
+                    steps,
                     joints: hold.to_vec(),
                 });
             }
@@ -183,28 +252,32 @@ impl Remaining {
                 if joints.is_empty() {
                     continue;
                 }
-                if tr.shift >= tr.source.native_duration() {
+                if tr.unclamped_time(0.) >= tr.source.native_duration() {
                     for j in joints {
                         parked.push((j, tr.source.native_end_joint(j)));
                     }
                 } else {
                     tracks.push(RetainedTrack {
                         source: tr.source,
-                        shift: tr.shift,
+                        steps: tr.steps,
                         joints,
                     });
                 }
             }
             if !own_joints.is_empty() {
-                let shift = -prev_rem.delay;
-                if shift >= previous.native_duration() {
+                let steps = if prev_rem.delay != 0. {
+                    vec![-prev_rem.delay]
+                } else {
+                    Vec::new()
+                };
+                if eval_steps(&steps, 0.) >= previous.native_duration() {
                     for j in own_joints {
                         parked.push((j, previous.native_end_joint(j)));
                     }
                 } else {
                     tracks.push(RetainedTrack {
                         source: Arc::new(previous),
-                        shift,
+                        steps,
                         joints: own_joints,
                     });
                 }
@@ -217,7 +290,7 @@ impl Remaining {
             } else {
                 tracks.push(RetainedTrack {
                     source: Arc::new(previous),
-                    shift: 0.,
+                    steps: Vec::new(),
                     joints: owned.to_vec(),
                 });
             }
@@ -249,15 +322,21 @@ impl Remaining {
                 ensure_input!(!seen[j], "duplicate ongoing joint {j}");
                 seen[j] = true;
             }
-            ensure_input!(track.shift.is_finite(), "invalid ongoing time");
+            for (k, &step) in track.steps.iter().enumerate() {
+                ensure_input!(step.is_finite(), "invalid ongoing time");
+                ensure_input!(
+                    step >= 0. || k + 1 == track.steps.len(),
+                    "invalid ongoing time"
+                );
+            }
             if check_sources {
                 track.source.check_recording(robot)?;
             }
             ensure_input!(
-                track.shift <= track.source.native_duration(),
+                track.unclamped_time(0.) <= track.source.native_duration(),
                 "ongoing time exceeds the trajectory"
             );
-            if track.shift < 0. {
+            if track.waits_at_start() {
                 let cp = &track.source.control_points;
                 ensure_input!(
                     (0..3).all(|i| cp[i * dof..(i + 1) * dof] == cp[..dof]),
@@ -319,8 +398,7 @@ impl Trajectory {
             for track in &r.tracks {
                 let src = &track.source;
                 for k in 0..=src.time_points.len() - 3 {
-                    let t =
-                        (f64::from(k as f32 * src.knot_interval) - f64::from(track.shift)) as f32;
+                    let t = track.inverse_time(k as f32 * src.knot_interval) as f32;
                     if t > 0. && t < end {
                         knots.push(t);
                     }

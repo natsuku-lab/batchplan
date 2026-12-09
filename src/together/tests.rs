@@ -1113,7 +1113,7 @@ fn ongoing_fit_respects_per_link_rest_time() {
         ongoing: Some((source.clone(), 0.)),
         ..PlanProblem::new(&s0[..], g1_clear.clone())
     };
-    let ok = super::ongoing::fit(&d, &w, &p_clear, &line(&s0, &g1_clear), None, None)
+    let ok = super::ongoing::fit(&d, &w, &p_clear, &line(&s0, &g1_clear), None, None, None)
         .expect("cart1 must delay past cart0's crossing and succeed");
     assert!(
         ok.remaining.as_ref().expect("retained").delay > 0.,
@@ -1144,6 +1144,7 @@ fn ongoing_fit_respects_per_link_rest_time() {
         &line(&s1_blocked, &g1_blocked),
         None,
         None,
+        None,
     )
     .unwrap_err();
     assert!(
@@ -1153,7 +1154,8 @@ fn ongoing_fit_respects_per_link_rest_time() {
 
     // Case C: at `elapsed = 0.0`, cart0 is still at (-0.5, 0.0) so cart1's goal (0.5, 0.0) is
     // clear at t = 0, but coincides with cart0's FINAL resting pose (0.5, 0.0). Preflight must
-    // reject it with MotionConflict before geometric search runs.
+    // reject it with GoalCollides before geometric search runs (reserving timed MotionConflict
+    // for evaluated trajectories).
     let mut s1_end = s0;
     s1_end[c1[0]] = 0.5;
     let mut g1_end_hit = s1_end.clone();
@@ -1165,8 +1167,8 @@ fn ongoing_fit_respects_per_link_rest_time() {
     };
     let preflight = super::ongoing::preflight_conflicts(&d, &w, &[p_end_hit]).unwrap();
     assert!(
-        matches!(preflight[0], Some(PlanFailure::MotionConflict { .. })),
-        "colliding combined final pose must be caught in preflight, got {:?}",
+        matches!(preflight[0], Some(PlanFailure::GoalCollides { .. })),
+        "colliding combined final pose must be caught in preflight with GoalCollides, got {:?}",
         preflight[0]
     );
 }
@@ -1435,4 +1437,465 @@ fn sweep_stationary_bounds_round_outward_at_large_coordinates() {
             "clustered={clustered}: contacts must catch parked world collision at x=65536"
         );
     }
+}
+
+#[test]
+fn ongoing_straight_retry_enforces_clearance_floor() {
+    use crate::{
+        CollisionModel, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, Trajectory,
+    };
+
+    // Part 1 (end-to-end through `plan`): cart1 starts at cart0's goal (1.2, 0) so phase 0's
+    // static snapshot fails GoalCollides and triggers the straight retry at ongoing.rs. A world
+    // obstacle sits 0.5 mm off the straight line at x = 0.6 (> 0.5 ramp from both ends). Without
+    // the 2 mm clearance floor on the straight retry, `plan` returns the 0.5 mm-grazing straight
+    // line instead of letting phase 1 route around with >= 2 mm clearance.
+    let carts =
+        common::planar_carts(&[(0., 0.), (0., 0.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d_carts = Device::cpu(&carts).unwrap();
+    let c0 = carts.hand_joints(Hand(0));
+    let c1 = carts.hand_joints(Hand(1));
+    let mut s_c1 = vec![0.0f32; carts.dof()];
+    s_c1[c1[0]] = 1.2;
+    let mut g_c1 = s_c1.clone();
+    g_c1[c1[1]] = 1.0;
+    let mut cp_c1 = s_c1.repeat(3);
+    cp_c1.extend(s_c1.iter().zip(&g_c1).map(|(a, b)| a.midpoint(*b)));
+    cp_c1.extend(g_c1.repeat(3));
+    let src_c1 = Trajectory::time(&carts, &cp_c1, &Default::default()).unwrap();
+
+    // Cart radius is 0.11; obstacle radius is 0.11 at y = 0.2205 -> 0.5 mm gap at (0.6, 0).
+    let graze = Obstacle::sphere(glam::Vec3::new(0.6, 0.2205, 0.0), 0.11);
+    let w_carts = d_carts.upload(&[World::new(vec![graze])]).unwrap();
+    let mut goal_c0 = s_c1.clone();
+    goal_c0[c0[0]] = 1.2;
+    let p_carts = PlanProblem {
+        hold: c1.clone(),
+        ongoing: Some((src_c1, 0.0)),
+        ..PlanProblem::new(&s_c1[..], goal_c0)
+    };
+    let ans = crate::plan(&d_carts, &w_carts, &[p_carts], &PlanOptions::default()).unwrap();
+    let traj = ans
+        .at(0)
+        .expect("phase 1 should detour around obstacle with >= 2 mm clearance")
+        .trajectory
+        .expect("ongoing plan returns a trajectory");
+    let mut q = vec![0.0f32; carts.dof()];
+    let mut min_mid_world = f32::INFINITY;
+    for k in 0..=100 {
+        let tau = traj.duration() * k as f32 / 100.0;
+        traj.position_into(tau, &mut q);
+        let d_start = crate::rrt::distance(&q, &traj.start());
+        let d_end = crate::rrt::distance(&q, &traj.end());
+        if d_start >= 0.5 && d_end >= 0.5 {
+            let c = d_carts.clearance(&w_carts, &[WorldId(0)], &q, &[]).unwrap()[0].world;
+            min_mid_world = min_mid_world.min(c);
+        }
+    }
+    assert!(
+        min_mid_world >= 0.002 - 1e-5,
+        "straight retry dropped the 2 mm spline clearance floor: min mid-stroke world clearance was {:.4} m",
+        min_mid_world
+    );
+
+    // Part 2 (1-DOF slider directly through `ongoing::fit`): the tapered floor rejects a 0.5 mm
+    // mid-stroke graze, accepts when clearance == 0, and accepts a 0.5 mm gap near the start
+    // where the floor tapers to 0.2 mm.
+    let urdf = r#"<robot name="sliders"><link name="base"/>
+        <link name="s0"/><joint name="x0" type="prismatic"><parent link="base"/><child link="s0"/>
+        <origin xyz="0 0 0"/><axis xyz="1 0 0"/><limit lower="-1.5" upper="1.5" effort="1" velocity="2"/></joint>
+        <link name="s1"/><joint name="x1" type="prismatic"><parent link="base"/><child link="s1"/>
+        <origin xyz="0 2 0"/><axis xyz="1 0 0"/><limit lower="-1.5" upper="1.5" effort="1" velocity="2"/></joint>
+    </robot>"#;
+    let mut model = CollisionModel::default();
+    model.spheres.insert("s0".into(), vec![[0., 0., 0., 0.1]]);
+    model.spheres.insert("s1".into(), vec![[0., 0., 0., 0.1]]);
+    let robot = Robot::from_urdf(
+        urdf,
+        &RobotOptions {
+            ee_links: vec!["s0".into(), "s1".into()],
+            collision_model: Some(model),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let mid_graze = Obstacle::sphere(glam::Vec3::new(0.6, 0.2005, 0.0), 0.1);
+    let end_graze = Obstacle::sphere(glam::Vec3::new(0.05, 0.2005, 0.0), 0.1);
+    let w = d
+        .upload(&[World::new(vec![mid_graze]), World::new(vec![end_graze])])
+        .unwrap();
+    let mut cp_src = vec![0.0f32, 0.0].repeat(3);
+    cp_src.extend([0.0, 0.5]);
+    cp_src.extend([0.0f32, 1.0].repeat(3));
+    let source = Trajectory::time(&robot, &cp_src, &Default::default()).unwrap();
+    let mut cp_line = vec![0.0f32, 0.0].repeat(3);
+    cp_line.extend([0.6, 0.0]);
+    cp_line.extend([1.2f32, 0.0].repeat(3));
+    let p_mid = PlanProblem {
+        world: WorldId(0),
+        hold: vec![1],
+        ongoing: Some((source.clone(), 0.0)),
+        ..PlanProblem::new([0.0, 0.0], [1.2, 0.0])
+    };
+    let default_shortcut = PlanOptions::default().settings().shortcut;
+    let zero_shortcut = PlanOptions {
+        clearance: 0.0,
+        ..Default::default()
+    }
+    .settings()
+    .shortcut;
+    assert!(
+        super::ongoing::fit(
+            &d,
+            &w,
+            &p_mid,
+            &cp_line,
+            None,
+            Some(&default_shortcut),
+            None
+        )
+        .is_err(),
+        "default 2 mm clearance floor must reject 0.5 mm mid-stroke graze"
+    );
+    assert!(
+        super::ongoing::fit(&d, &w, &p_mid, &cp_line, None, Some(&zero_shortcut), None).is_ok(),
+        "zero clearance floor must accept 0.5 mm graze"
+    );
+    let p_end = PlanProblem {
+        world: WorldId(1),
+        hold: vec![1],
+        ongoing: Some((source, 0.0)),
+        ..PlanProblem::new([0.0, 0.0], [1.2, 0.0])
+    };
+    assert!(
+        super::ongoing::fit(
+            &d,
+            &w,
+            &p_end,
+            &cp_line,
+            None,
+            Some(&default_shortcut),
+            None
+        )
+        .is_ok(),
+        "tapered clearance floor near start must accept 0.5 mm gap"
+    );
+}
+
+#[test]
+fn ongoing_second_handoff_preserves_busy_clock_bits() {
+    use crate::{JointState, PlanOptions, PlanProblem, Timing, Trajectory};
+
+    let robot = common::planar_carts(
+        &[(0., 0.), (0., 2.), (0., 4.)],
+        vec!["cart0".into(), "cart1".into(), "cart2".into()],
+    )
+    .unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let n = robot.dof();
+    let c0 = robot.hand_joints(Hand(0));
+    let c1 = robot.hand_joints(Hand(1));
+    let c2 = robot.hand_joints(Hand(2));
+
+    // Native trajectory on cart0 with duration > 2.0 s so cart0 is moving smoothly around t = 1.0.
+    let start0 = robot.default_q().to_vec();
+    let mut goal0 = start0.clone();
+    goal0[c0[0]] = 1.2;
+    let mut cp0 = start0.repeat(3);
+    cp0.extend(start0.iter().zip(&goal0).map(|(a, b)| a.midpoint(*b)));
+    cp0.extend(goal0.repeat(3));
+    let t0 = Trajectory::time(
+        &robot,
+        &cp0,
+        &Timing {
+            speed_scale: 0.2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        t0.duration() > 2.0,
+        "expected long trajectory, got {}",
+        t0.duration()
+    );
+
+    // First handoff at elapsed1 = 1.0: hold cart0 (and cart2), move cart1.
+    let mut s1 = JointState::new(n);
+    t0.at(1.0, &mut s1);
+    assert!(
+        s1.velocity[c0[0]].abs() > 1e-3,
+        "cart0 must be moving at t=1.0"
+    );
+    let mut g1 = s1.position.clone();
+    g1[c1[0]] = 0.6;
+    let t1 = crate::plan(
+        &d,
+        &w,
+        &[PlanProblem {
+            hold: [c0.as_slice(), c2.as_slice()].concat(),
+            ongoing: Some((t0.clone(), 1.0)),
+            ..PlanProblem::new(&s1.position[..], g1)
+        }],
+        &PlanOptions::default(),
+    )
+    .unwrap()
+    .at(0)
+    .unwrap()
+    .trajectory
+    .unwrap()
+    .clone();
+
+    // Second handoff at elapsed2 = 2^-24: hold cart0 and cart1, move cart2.
+    let eps = 2.0f32.powi(-24);
+    let mut s2 = JointState::new(n);
+    t1.at(eps, &mut s2);
+    let mut g2 = s2.position.clone();
+    g2[c2[0]] = 0.6;
+    let t2 = crate::plan(
+        &d,
+        &w,
+        &[PlanProblem {
+            hold: [c0.as_slice(), c1.as_slice()].concat(),
+            ongoing: Some((t1.clone(), eps)),
+            ..PlanProblem::new(&s2.position[..], g2)
+        }],
+        &PlanOptions::default(),
+    )
+    .unwrap()
+    .at(0)
+    .unwrap()
+    .trajectory
+    .unwrap()
+    .clone();
+
+    // At t = 2^-24 (and several other nonzero times), t2.at(t) must match t1.at(elapsed2 + t)
+    // bit for bit on every held joint (including cart0 across two handoffs).
+    let mut expected = JointState::new(n);
+    let mut actual = JointState::new(n);
+    for t in [0.0f32, eps, 2.0 * eps, 0.001, 0.125, t2.duration()] {
+        t1.at(eps + t, &mut expected);
+        t2.at(t, &mut actual);
+        for &j in c0.iter().chain(&c1) {
+            assert_eq!(
+                actual.position[j].to_bits(),
+                expected.position[j].to_bits(),
+                "position bits differ at t={t} joint {j}: {} vs {}",
+                actual.position[j],
+                expected.position[j]
+            );
+            assert_eq!(
+                actual.velocity[j].to_bits(),
+                expected.velocity[j].to_bits(),
+                "velocity bits differ at t={t} joint {j}"
+            );
+            assert_eq!(
+                actual.acceleration[j].to_bits(),
+                expected.acceleration[j].to_bits(),
+                "acceleration bits differ at t={t} joint {j}"
+            );
+        }
+    }
+
+    // Also test handing off a delayed own-arm track (`elapsed = 1.0`, `delay = 2^-24`, `t = 2^-24`):
+    // `(1.0 + 2^-24) - 2^-24` differs from `2^-24 + (1.0 - 2^-24)` if collapsed into one shift.
+    let mut delayed = t1.clone();
+    delayed.remaining.as_mut().unwrap().delay = eps;
+    let mut s_del = JointState::new(n);
+    delayed.at(1.0, &mut s_del);
+    let mut g_del = s_del.position.clone();
+    g_del[c2[0]] = 0.4;
+    let t_del = crate::plan(
+        &d,
+        &w,
+        &[PlanProblem {
+            hold: [c0.as_slice(), c1.as_slice()].concat(),
+            ongoing: Some((delayed.clone(), 1.0)),
+            ..PlanProblem::new(&s_del.position[..], g_del)
+        }],
+        &PlanOptions::default(),
+    )
+    .unwrap()
+    .at(0)
+    .unwrap()
+    .trajectory
+    .unwrap()
+    .clone();
+    for t in [0.0f32, eps, 2.0 * eps, 0.01, t_del.duration()] {
+        delayed.at(1.0 + t, &mut expected);
+        t_del.at(t, &mut actual);
+        for &j in c0.iter().chain(&c1) {
+            assert_eq!(
+                actual.position[j].to_bits(),
+                expected.position[j].to_bits(),
+                "delayed handoff position bits differ at t={t} joint {j}"
+            );
+            assert_eq!(
+                actual.velocity[j].to_bits(),
+                expected.velocity[j].to_bits(),
+                "delayed handoff velocity bits differ at t={t} joint {j}"
+            );
+            assert_eq!(
+                actual.acceleration[j].to_bits(),
+                expected.acceleration[j].to_bits(),
+                "delayed handoff acceleration bits differ at t={t} joint {j}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ongoing_invalid_inputs_return_error_instead_of_panicking() {
+    use crate::{
+        Error, Grip, HandConstraint, Held, JointState, Obstacle, PlanOptions, PlanProblem, Pose,
+        StartMotion, Trajectory,
+    };
+
+    let robot =
+        common::planar_carts(&[(0., 0.), (0., 2.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d_cpu = Device::cpu(&robot).unwrap();
+    let w_cpu = d_cpu.upload(&[World::default()]).unwrap();
+    let n = robot.dof();
+    let c0 = robot.hand_joints(Hand(0));
+    let c1 = robot.hand_joints(Hand(1));
+
+    let s0 = robot.default_q().to_vec();
+    let mut g0 = s0.clone();
+    g0[c0[0]] = 1.0;
+    let mut cp0 = s0.repeat(3);
+    cp0.extend(s0.iter().zip(&g0).map(|(a, b)| a.midpoint(*b)));
+    cp0.extend(g0.repeat(3));
+    let source = Trajectory::time(&robot, &cp0, &Default::default()).unwrap();
+    let elapsed = source.duration() * 0.25;
+    let mut st = JointState::new(n);
+    source.at(elapsed, &mut st);
+    assert!(st.velocity[c0[0]].abs() > 1e-3);
+    let mut goal = st.position.clone();
+    goal[c1[0]] = 0.5;
+
+    let base_prob = PlanProblem {
+        hold: c0.clone(),
+        ongoing: Some((source, elapsed)),
+        ..PlanProblem::new(&st.position[..], goal)
+    };
+
+    // 1) Worlds from a CPU device passed to another device (second CPU device, plus GPU if present).
+    let d_cpu2 = Device::cpu(&robot).unwrap();
+    let err_cpu = crate::plan(
+        &d_cpu2,
+        &w_cpu,
+        &[base_prob.clone()],
+        &PlanOptions::default(),
+    );
+    assert!(
+        matches!(err_cpu, Err(Error::Input(_))),
+        "mismatched CPU worlds must return Error::Input, got {err_cpu:?}"
+    );
+    if let Ok(d_gpu) = Device::gpu(&robot) {
+        let err_gpu = crate::plan(
+            &d_gpu,
+            &w_cpu,
+            &[base_prob.clone()],
+            &PlanOptions::default(),
+        );
+        assert!(
+            matches!(err_gpu, Err(Error::Input(_))),
+            "CPU worlds on GPU device must return Error::Input without panicking, got {err_gpu:?}"
+        );
+    }
+
+    // 2) Nonzero held velocity + invalid constraint hand (and invalid relative_to / holding hand).
+    let measured = Some(StartMotion {
+        velocity: st.velocity.clone(),
+        acceleration: st.acceleration.clone(),
+    });
+    let bad_hand = PlanProblem {
+        start_motion: measured.clone(),
+        constraints: vec![HandConstraint::new(Hand(99), Pose::IDENTITY)],
+        ..base_prob.clone()
+    };
+    let res = crate::plan(&d_cpu, &w_cpu, &[bad_hand], &PlanOptions::default());
+    assert!(
+        matches!(res, Err(Error::Input(_))),
+        "invalid constraint hand with measured held velocity must return Error::Input, got {res:?}"
+    );
+
+    let bad_rel = PlanProblem {
+        start_motion: measured.clone(),
+        constraints: vec![HandConstraint {
+            relative_to: Some(Hand(99)),
+            ..HandConstraint::new(Hand(0), Pose::IDENTITY)
+        }],
+        ..base_prob.clone()
+    };
+    let res_rel = crate::plan(&d_cpu, &w_cpu, &[bad_rel], &PlanOptions::default());
+    assert!(
+        matches!(res_rel, Err(Error::Input(_))),
+        "invalid relative_to hand must return Error::Input, got {res_rel:?}"
+    );
+
+    let bad_hold = PlanProblem {
+        start_motion: measured,
+        holding: vec![Held {
+            hand: Hand(0),
+            object: Obstacle::sphere(glam::Vec3::ZERO, 0.02),
+            grasp: Pose::IDENTITY,
+            also: vec![Grip {
+                hand: Hand(99),
+                grasp: Pose::IDENTITY,
+            }],
+            parts: Vec::new(),
+            touch_links: Vec::new(),
+            locked: Default::default(),
+            spheres: Default::default(),
+            carries: Vec::new(),
+            payload: None,
+        }],
+        ..base_prob
+    };
+    let res_hold = crate::plan(&d_cpu, &w_cpu, &[bad_hold], &PlanOptions::default());
+    assert!(
+        matches!(res_hold, Err(Error::Input(_))),
+        "invalid partner hand in holding must return Error::Input, got {res_hold:?}"
+    );
+}
+
+#[test]
+fn ongoing_completed_source_colliding_goal_reports_goal_collides() {
+    use crate::{Obstacle, PlanFailure, PlanOptions, PlanProblem, Trajectory};
+
+    let robot =
+        common::planar_carts(&[(0., 0.), (0., 2.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let c0 = robot.hand_joints(Hand(0));
+    let c1 = robot.hand_joints(Hand(1));
+
+    let s0 = robot.default_q().to_vec();
+    let mut g0 = s0.clone();
+    g0[c0[0]] = 0.8;
+    let mut cp0 = s0.repeat(3);
+    cp0.extend(s0.iter().zip(&g0).map(|(a, b)| a.midpoint(*b)));
+    cp0.extend(g0.repeat(3));
+    let source = Trajectory::time(&robot, &cp0, &Default::default()).unwrap();
+
+    // At elapsed == source.duration(), cart0 is already at rest; cart1 starts clear at (0, 2)
+    // and aims at (0.8, 2), which directly collides with a world obstacle.
+    let start = source.end();
+    let mut goal = start.clone();
+    goal[c1[0]] = 0.8;
+    let obs = Obstacle::sphere(glam::Vec3::new(0.8, 2.0, 0.0), 0.12);
+    let w = d.upload(&[World::new(vec![obs])]).unwrap();
+
+    let p = PlanProblem {
+        hold: c0,
+        ongoing: Some((source.clone(), source.duration())),
+        ..PlanProblem::new(start, goal)
+    };
+    let res = crate::plan(&d, &w, &[p], &PlanOptions::default()).unwrap();
+    assert!(
+        matches!(res.at(0), Err(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty()),
+        "completed ongoing source with colliding goal must report GoalCollides, got {:?}",
+        res.at(0)
+    );
 }

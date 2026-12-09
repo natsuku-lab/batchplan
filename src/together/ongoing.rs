@@ -1,13 +1,16 @@
 //! Route the free joints and fit their departure against the busy joints' original clock.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::sweep;
+use crate::edges::{EdgeQuery, Keep, Search};
 use crate::error::{Result, ensure_input};
+use crate::shortcut::ShortcutOptions;
 use crate::timing::Remaining;
 use crate::{
     Contact, Device, Goal, Hand, JointState, PlanFailure, PlanOptions, PlanProblem, PlanResult,
-    Robot, RobotPart, Timing, Trajectory, Worlds, held, trajopt,
+    Robot, RobotPart, Timing, Trajectory, WorldId, Worlds, held, trajopt,
 };
 
 /// A measured state may include the velocities of busy joints. The new geometric search
@@ -101,6 +104,13 @@ pub(crate) fn check_ongoing(robot: &Robot, p: &PlanProblem, i: usize) -> Result<
     // A tie may stay entirely on either clock. Taking only part of its joints would
     // separate the motions that keep the tie.
     for c in pins.iter() {
+        robot.check_hand(c.hand, format_args!("problem {i} constraint names "))?;
+        if let Some(other) = c.relative_to {
+            robot.check_hand(
+                other,
+                format_args!("problem {i} constraint relative_to names "),
+            )?;
+        }
         let joints = std::iter::once(c.hand)
             .chain(c.relative_to)
             .flat_map(|h| robot.hand_joints(h));
@@ -152,6 +162,7 @@ pub(crate) fn preflight_conflicts(
     worlds: &Worlds,
     problems: &[PlanProblem],
 ) -> Result<Vec<Option<PlanFailure>>> {
+    device.check_worlds(worlds)?;
     let mut conflicts = vec![None; problems.len()];
     let candidates: Vec<usize> = problems
         .iter()
@@ -177,10 +188,16 @@ pub(crate) fn preflight_conflicts(
         for &k in items {
             let i = candidates[k];
             let p = &problems[i];
-            let (source, elapsed) = p.ongoing.as_ref().expect("ongoing candidate");
+            let (source, _) = p.ongoing.as_ref().expect("ongoing candidate");
             let Goal::Joints(goal) = &p.goal else {
                 continue;
             };
+            ensure_input!(
+                p.world.0 < worlds.len(),
+                "problem {i} asks for world {}, but only {} are uploaded",
+                p.world.0,
+                worlds.len()
+            );
             let scene = on.contact_world(worlds, p.world);
             // If the start itself collides, let `trajopt` report `StartCollides` rather than
             // masking it with a final-pose conflict.
@@ -196,11 +213,7 @@ pub(crate) fn preflight_conflicts(
             robot.fk_into(&q_end, &mut fk);
             let contacts = crate::cpu::contacts(robot, scene, &fk, 0.);
             if !contacts.is_empty() {
-                let time = (source.duration() - *elapsed).max(0.);
-                found.push((
-                    i,
-                    failure(robot, p, sweep::Failure::Collision { time, contacts }),
-                ));
+                found.push((i, PlanFailure::GoalCollides { contacts }));
             }
         }
         Ok(found)
@@ -213,12 +226,75 @@ pub(crate) fn preflight_conflicts(
     Ok(conflicts)
 }
 
+/// Checks the executed composite trajectory against the planner's tapered clearance floor using
+/// `Lanes::keeps_with` (via `Device::search`) at samples spaced no farther than `spacing` apart.
+fn keeps_clearance(
+    on: &Device,
+    worlds: &Worlds,
+    world: WorldId,
+    t: &Trajectory,
+    keep: &Keep,
+    spacing: f32,
+    deadline: Option<Instant>,
+) -> bool {
+    let end = t.duration();
+    let dof = t.dof;
+    let knots = t.clock_knots();
+    let mut samples = Vec::new();
+    let mut travel = vec![0.0f64; dof];
+    for w in knots.windows(2) {
+        travel.fill(0.0);
+        t.travel_bounds(w[0], w[1], &mut travel);
+        let span = travel.iter().map(|&d| d * d).sum::<f64>().sqrt() as f32;
+        let sub = if span > 0.0 {
+            ((span / spacing).ceil() as usize).max(4)
+        } else {
+            1
+        };
+        for k in 0..sub {
+            let tau = w[0] + (w[1] - w[0]) * (k as f32 / sub as f32);
+            let row = samples.len();
+            samples.resize(row + dof, 0.0);
+            t.position_into(tau, &mut samples[row..]);
+        }
+    }
+    let row = samples.len();
+    samples.resize(row + dof, 0.0);
+    t.position_into(end, &mut samples[row..]);
+    let total = samples.len() / dof;
+
+    struct StatesCheck {
+        query: Option<EdgeQuery>,
+        total: usize,
+        ok: bool,
+    }
+    impl Search for StatesCheck {
+        fn request(&mut self, _: &mut Vec<f32>) -> Option<EdgeQuery> {
+            self.query.take()
+        }
+        fn answer(&mut self, answer: usize) {
+            self.ok = answer == self.total;
+        }
+    }
+
+    let mut check = StatesCheck {
+        query: Some(EdgeQuery {
+            keep: Some(Arc::new(keep.clone())),
+            ..EdgeQuery::states(world.0, samples)
+        }),
+        total,
+        ok: false,
+    };
+    on.search(worlds, &mut [&mut check], deadline).is_ok() && check.ok
+}
+
 pub(super) fn fit(
     on: &Device,
     worlds: &Worlds,
     p: &PlanProblem,
     path: &[f32],
     timed: Option<&Trajectory>,
+    clearance: Option<&ShortcutOptions>,
     deadline: Option<Instant>,
 ) -> std::result::Result<Trajectory, PlanFailure> {
     let (source, elapsed) = p.ongoing.as_ref().expect("ongoing job");
@@ -335,6 +411,20 @@ pub(super) fn fit(
             return Err(PlanFailure::GoalUnreachable { hands });
         }
     }
+    let floor = clearance.and_then(|s| {
+        let c = s.clearance.min(trajopt::SPLINE_MARGIN);
+        (c > 0.0).then(|| {
+            (
+                Keep {
+                    clearance: c,
+                    apart: 0.0,
+                    ramp: s.clearance_ramp,
+                    ends: vec![t.start(), t.end()],
+                },
+                s.resolution,
+            )
+        })
+    });
     let pins = held::pinned(&p.holding, &p.constraints);
     let region = (!pins.is_empty()).then(|| crate::constraint::Region::new(on.robot(), &pins));
     let mut checker = sweep::Sweep::for_curve(on, worlds, p.world, &t, region.as_ref())
@@ -376,7 +466,13 @@ pub(super) fn fit(
             }
         }
         match checker.check(&t) {
-            Ok(()) if t.check_attached(on.robot(), &state).is_ok() => return Ok(t),
+            Ok(()) if t.check_attached(on.robot(), &state).is_ok() => {
+                if floor.as_ref().is_none_or(|(keep, spacing)| {
+                    keeps_clearance(on, worlds, p.world, &t, keep, *spacing, deadline)
+                }) {
+                    return Ok(t);
+                }
+            }
             Err(sweep::Failure::Collision { time, contacts }) => {
                 // Once the colliding held links rest, shifting the active arm later reproduces
                 // its contact at the shifted time. Contacts at or before `delay`, or entirely on
@@ -483,6 +579,7 @@ pub(crate) fn continue_plans(
             .iter()
             .map(|&i| problems[i].holding.as_slice())
             .collect();
+        let shortcut = options.settings().shortcut;
         let groups = held::by_hold(device, worlds, &holds, |on, items| {
             on.in_turns(&mut items.to_vec(), |_, &mut k| {
                 let i = work[k];
@@ -493,7 +590,10 @@ pub(crate) fn continue_plans(
                     let ix = row * paths.seeds + seed;
                     if paths.valid[ix] {
                         let timed = paths.timed.get(ix).and_then(Option::as_ref);
-                        answers.push((seed, fit(on, worlds, p, &paths.paths[ix], timed, deadline)));
+                        answers.push((
+                            seed,
+                            fit(on, worlds, p, &paths.paths[ix], timed, None, deadline),
+                        ));
                     }
                 }
                 if answers.is_empty()
@@ -505,11 +605,12 @@ pub(crate) fn continue_plans(
                     && let Goal::Joints(goal) = &p.goal
                 {
                     // A straight path can clear the moving obstacle even when its snapshot
-                    // rejects a geometric endpoint. Test it on the actual clock as well.
+                    // rejects a geometric endpoint. Test it on the actual clock as well,
+                    // keeping the planner's tapered clearance floor on the composite motion.
                     let mut cp = p.start.repeat(3);
                     cp.extend(p.start.iter().zip(goal).map(|(a, b)| a.midpoint(*b)));
                     cp.extend(goal.repeat(3));
-                    answers.push((0, fit(on, worlds, p, &cp, None, deadline)));
+                    answers.push((0, fit(on, worlds, p, &cp, None, Some(&shortcut), deadline)));
                 }
                 Ok((i, answers))
             })
