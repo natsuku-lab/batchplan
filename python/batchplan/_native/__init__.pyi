@@ -3267,7 +3267,7 @@ class PlanOptions:
 
 @final
 class PlanProblem:
-    """A path from a start to a goal, a configuration or a pose per hand, in one world."""
+    """A path from a start to a joint goal, hand poses or ordered stops in one world."""
     def __new__(
         cls,
         world: SupportsIndex,
@@ -3289,7 +3289,7 @@ class PlanProblem:
         """Where the path starts."""
     @property
     def goal(self) -> NDArray[np.float32] | tuple[Pose | None, ...] | tuple[tuple[Stop, ...], ...]:
-        """Where the path ends: a configuration, or a pose per hand.
+        """A joint configuration, hand poses or an ordered list of stops per hand.
 
         A configuration is reached up to whole turns: continuous joints turn the short way (or
         the long way, if that is the one that is free), and a joint whose range spans more than
@@ -3310,8 +3310,8 @@ class PlanProblem:
         keeps clear of where the other hands are by then, the hand with the most time left
         first. `Planned.trajectory` is the whole schedule, checked collision-free
         continuously. The hands' joints are disjoint, and the problem starts at rest with no
-        ongoing motion, constraints or held objects. Legs that block one another however they
-        are delayed fail with `PlanFailure.MotionConflict`.
+        ongoing motion, constraints or held objects. A witnessed collision gives
+        `PlanFailure.MotionConflict`. A fit that cannot be certified can give `PlanFailure.NoSpline`.
         """
     @property
     def start_motion(self) -> StartMotion | None:
@@ -4687,7 +4687,7 @@ class Stop:
     ) -> Self: ...
     @property
     def joints(self) -> NDArray[np.float32]:
-        """Where the hand's own joints rest, in `Robot.hand_joints`' order."""
+        """Where the hand's own joints rest, at the requested turns, in `Robot.hand_joints`' order."""
     @property
     def dwell(self) -> float:
         """Seconds the hand stays at rest here before it may leave, as a weld or a scan takes."""
@@ -4695,8 +4695,8 @@ class Stop:
     def path(self) -> NDArray[np.float32] | None:
         """The leg to here from the stop before, where the caller has it already: the hand's
         joints of a path `plan` returned, from the last stop (the start, for the first) to
-        `joints`. `plan` keeps it as it is, and its place in the schedule is still checked
-        against everything. `None`: `plan` routes the leg.
+        `joints`. The fitter times the route on the common knot grid and checks the
+        resulting spline. With `None`, `plan` routes the leg.
         """
     @override
     def __eq__(self, value: builtins.object, /) -> bool: ...

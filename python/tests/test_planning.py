@@ -229,7 +229,7 @@ def test_a_hand_goes_through_its_stops_and_rests_at_each(ur5e_robot):
     first[0] += 0.6
     second[1] -= 0.4
     stops = [bp.Stop(first, 0.3), bp.Stop(second, dwell=0.2)]
-    problem = bp.PlanProblem(0, start, [stops])
+    problem = bp.PlanProblem(0, start, iter([iter(stops)]))
     assert problem.goal == (tuple(stops),) and stops[0].path is None
     device = bp.Device.cpu(ur5e_robot)
     worlds = device.upload([bp.World()])
