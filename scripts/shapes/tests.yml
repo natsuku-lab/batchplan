@@ -51,3 +51,16 @@ rule:
     kind: parameter
     regex: '&\s*\[\s*Together\s*\]'
     stopBy: end
+---
+id: coordinated-fallback-compared-again
+language: rust
+severity: error
+message: Use check_incumbent to verify both the fallback path and the coordinated duration.
+files:
+  - src/together/tests.rs
+rule:
+  pattern: 'match $ANSWER.trajectory { $$$ARMS }'
+  has:
+    kind: macro_invocation
+    regex: 'assert_eq!\(\s*\w+\.path,\s*\w+\.path\s*[,)]'
+    stopBy: end
