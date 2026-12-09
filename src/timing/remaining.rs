@@ -51,7 +51,7 @@ pub(crate) struct Remaining {
 }
 
 impl Remaining {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "plan"))]
     pub(crate) fn single(source: Arc<Trajectory>, joints: Vec<usize>, delay: f32) -> Self {
         Self {
             tracks: vec![RetainedTrack {
@@ -69,20 +69,6 @@ impl Remaining {
             .iter()
             .map(RetainedTrack::duration)
             .fold(0.0f32, f32::max)
-    }
-
-    #[cfg(feature = "plan")]
-    pub(crate) fn all_joints(&self) -> Vec<usize> {
-        let mut joints = Vec::with_capacity(
-            self.tracks.iter().map(|t| t.joints.len()).sum::<usize>() + self.parked.len(),
-        );
-        for track in &self.tracks {
-            joints.extend_from_slice(&track.joints);
-        }
-        for &(j, _) in &self.parked {
-            joints.push(j);
-        }
-        joints
     }
 
     #[cfg(feature = "plan")]

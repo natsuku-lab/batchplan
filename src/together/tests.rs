@@ -999,3 +999,174 @@ fn tightened_sweep_catches_grazing_mid_interval_collision() {
         "tightened continuous sweep must still catch the mid-interval graze, got {result:?}"
     );
 }
+
+#[test]
+fn sweep_bfs_catches_late_collision_despite_early_subfloor_graze() {
+    use crate::{Obstacle, Trajectory};
+    let robot = common::planar_carts(&[(0., 0.)], vec!["cart0".into()]).unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let start = robot.default_q().to_vec();
+    let mut goal = start.clone();
+    goal[0] = 1.0;
+    let mid_q: Vec<f32> = start
+        .iter()
+        .zip(&goal)
+        .map(|(a, b)| a.midpoint(*b))
+        .collect();
+    let mut cp = start.repeat(3);
+    cp.extend_from_slice(&mid_q);
+    cp.extend(goal.repeat(3));
+    let curve = Trajectory::time(&robot, &cp, &Default::default()).unwrap();
+    let link = (0..robot.links.len())
+        .find(|&l| robot.sphere_ranges[l][1] > 0 && !robot.links[l].chain.is_empty())
+        .expect("moving sphere link");
+    let sp = robot.spheres[robot.sphere_ranges[link][0] as usize];
+    let obs_r = 0.05_f32;
+    let sphere_world = |t: f32| {
+        let mut q = vec![0.; robot.dof()];
+        curve.position_into(t, &mut q);
+        let fk = robot.fk(&q);
+        fk.rot[link] * sp.center + fk.pos[link]
+    };
+    let early_t = curve.duration() * 0.25;
+    let late_t = curve.duration() * 0.75;
+    let c_early = sphere_world(early_t);
+    let c_late = sphere_world(late_t);
+    // Early obstacle sits `+1e-6 m` clear in +Y (strictly below the sweep precision floor `pad`),
+    // while the late obstacle penetrates by 5 mm at `0.75 * duration`. BFS must catch the late
+    // collision rather than diving on the early sub-floor graze.
+    let mut world = World::default();
+    world.add(Obstacle::sphere(
+        c_early + glam::Vec3::Y * (sp.radius + obs_r + 1e-6),
+        obs_r,
+    ));
+    world.add(Obstacle::sphere(
+        c_late + glam::Vec3::Y * (sp.radius + obs_r - 0.005),
+        obs_r,
+    ));
+    let worlds = device.upload(&[world]).unwrap();
+    let scene = device.contact_world(&worlds, WorldId(0));
+    for t in [0., early_t, curve.duration() * 0.5, curve.duration()] {
+        let mut q = vec![0.; robot.dof()];
+        curve.position_into(t, &mut q);
+        assert!(
+            crate::cpu::contacts(&robot, scene, &robot.fk(&q), 0.).is_empty(),
+            "probe at t={t} must not penetrate"
+        );
+    }
+    let result = super::sweep::certify_region(&device, &worlds, WorldId(0), &curve, None);
+    match result {
+        Err(super::sweep::Failure::Collision { time, .. }) => {
+            assert!(
+                (time - late_t).abs() < curve.duration() * 0.1,
+                "expected collision near late_t={late_t}, got {time}"
+            );
+        }
+        other => panic!("expected late Collision, got {other:?}"),
+    }
+}
+
+#[test]
+fn ongoing_fit_respects_per_link_rest_time() {
+    use crate::{PlanFailure, PlanProblem, Trajectory};
+    // Three carts: cart0 crosses (0, 0) from (-0.5, 0) to (0.5, 0) quickly, cart2 runs much
+    // longer (x: 0 -> 1.8 at y = 2), while cart1 tries to cross cart0's track.
+    let robot = common::planar_carts(
+        &[(-0.5, 0.), (0., -0.5), (0., 2.0)],
+        vec!["cart0".into(), "cart1".into(), "cart2".into()],
+    )
+    .unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let c0 = robot.hand_joints(Hand(0));
+    let c1 = robot.hand_joints(Hand(1));
+    let c2 = robot.hand_joints(Hand(2));
+
+    let line = |start: &[f32], goal: &[f32]| {
+        let mut cp = start.repeat(3);
+        cp.extend(start.iter().zip(goal).map(|(a, b)| a.midpoint(*b)));
+        cp.extend(goal.repeat(3));
+        cp
+    };
+    let s0 = robot.default_q().to_vec();
+    let mut g0 = s0.clone();
+    g0[c0[0]] = 1.0; // cart0 moves from (-0.5, 0) through (0, 0) to (0.5, 0)
+    let t0 = Trajectory::time(&robot, &line(&s0, &g0), &Default::default()).unwrap();
+
+    let mut g2 = s0.clone();
+    g2[c2[0]] = 1.8;
+    let mut source = Trajectory::time(&robot, &line(&s0, &g2), &Default::default()).unwrap();
+    let t0_dur = t0.duration();
+    assert!(
+        source.duration() > t0_dur * 1.2,
+        "cart2 must keep moving past cart0's rest time"
+    );
+    crate::timing::Remaining::merge_prior(&mut source, t0, &c0);
+    let hold: Vec<usize> = c0.iter().chain(&c2).copied().collect();
+
+    // Case A: cart1 crosses (0, 0) at the same midpoint as cart0 (before cart0 rests). Delaying
+    // cart1 lets cart0 clear (0, 0), so ongoing::fit MUST succeed with delay > 0.
+    let mut g1_clear = s0.clone();
+    g1_clear[c1[1]] = 1.0;
+    let p_clear = PlanProblem {
+        hold: hold.clone(),
+        ongoing: Some((source.clone(), 0.)),
+        ..PlanProblem::new(&s0[..], g1_clear.clone())
+    };
+    let ok = super::ongoing::fit(&d, &w, &p_clear, &line(&s0, &g1_clear), None, None)
+        .expect("cart1 must delay past cart0's crossing and succeed");
+    assert!(
+        ok.remaining.as_ref().expect("retained").delay > 0.,
+        "cart1 had to wait for cart0 to vacate (0, 0)"
+    );
+
+    // Case B: at `elapsed = t0_dur`, cart0 is already parked at (0.5, 0.0) while cart2 is
+    // still moving. Crossing straight through (0.5, 0.0) hits parked cart0 and must fail
+    // immediately with MotionConflict rather than scanning every 5 ms tick through cart2's end.
+    let mut s1_blocked = s0.clone();
+    s1_blocked[c1[0]] = 0.5;
+    let mut state_at_t0 = crate::JointState::new(robot.dof());
+    source.at(t0_dur, &mut state_at_t0);
+    for &j in &hold {
+        s1_blocked[j] = state_at_t0.position[j];
+    }
+    let mut g1_blocked = s1_blocked.clone();
+    g1_blocked[c1[1]] = 1.0;
+    let p_blocked = PlanProblem {
+        hold: hold.clone(),
+        ongoing: Some((source.clone(), t0_dur)),
+        ..PlanProblem::new(&s1_blocked[..], g1_blocked.clone())
+    };
+    let err = super::ongoing::fit(
+        &d,
+        &w,
+        &p_blocked,
+        &line(&s1_blocked, &g1_blocked),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, PlanFailure::MotionConflict { .. }),
+        "hitting already-parked cart0 must fail with MotionConflict, got {err:?}"
+    );
+
+    // Case C: at `elapsed = 0.0`, cart0 is still at (-0.5, 0.0) so cart1's goal (0.5, 0.0) is
+    // clear at t = 0, but coincides with cart0's FINAL resting pose (0.5, 0.0). Preflight must
+    // reject it with MotionConflict before geometric search runs.
+    let mut s1_end = s0.clone();
+    s1_end[c1[0]] = 0.5;
+    let mut g1_end_hit = s1_end.clone();
+    g1_end_hit[c1[1]] = 0.5;
+    let p_end_hit = PlanProblem {
+        hold,
+        ongoing: Some((source, 0.)),
+        ..PlanProblem::new(&s1_end[..], g1_end_hit)
+    };
+    let preflight = super::ongoing::preflight_conflicts(&d, &w, &[p_end_hit]).unwrap();
+    assert!(
+        matches!(preflight[0], Some(PlanFailure::MotionConflict { .. })),
+        "colliding combined final pose must be caught in preflight, got {:?}",
+        preflight[0]
+    );
+}

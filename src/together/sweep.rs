@@ -14,8 +14,16 @@ const FAR: f32 = 1e6;
 
 #[derive(Debug)]
 pub(super) enum Failure {
-    Collision { time: f32, contacts: Vec<Contact> },
-    Precision { time: f32, pair: Contact },
+    Collision {
+        time: f32,
+        contacts: Vec<Contact>,
+    },
+    Precision {
+        time: f32,
+        lo: f32,
+        below_floor: bool,
+        pair: Contact,
+    },
     Uncertified,
 }
 
@@ -272,6 +280,16 @@ pub(super) enum WitnessPair {
     SelfPair { a: usize, b: usize },
 }
 
+#[derive(Clone, Copy)]
+struct IntervalNode {
+    lo: f32,
+    hi: f32,
+    self_start: usize,
+    self_end: usize,
+    world_start: usize,
+    world_end: usize,
+}
+
 /// Bounds for the sphere centers on each link, including the device's attached shapes.
 pub(super) struct Sweep<'a> {
     robot: &'a Robot,
@@ -296,8 +314,12 @@ pub(super) struct Sweep<'a> {
     clusters: Vec<Vec3>,
     stamp: u32,
     branch_aabb: Vec<(Vec3, Vec3)>,
-    self_stack: Vec<u32>,
-    world_stack: Vec<(u32, u32)>,
+    cur_level: Vec<IntervalNode>,
+    next_level: Vec<IntervalNode>,
+    cur_self: Vec<u32>,
+    next_self: Vec<u32>,
+    cur_world: Vec<(u32, u32)>,
+    next_world: Vec<(u32, u32)>,
     last_t0_pos: Vec<f32>,
     last_end_pos: Vec<f32>,
     stationary_ready: bool,
@@ -465,8 +487,12 @@ impl<'a> Sweep<'a> {
             clusters: vec![Vec3::ZERO; robot.link_clusters.len()],
             stamp: 1,
             branch_aabb: vec![(Vec3::ZERO, Vec3::ZERO); branch_count],
-            self_stack: Vec::with_capacity(256),
-            world_stack: Vec::with_capacity(256),
+            cur_level: Vec::with_capacity(64),
+            next_level: Vec::with_capacity(64),
+            cur_self: Vec::with_capacity(256),
+            next_self: Vec::with_capacity(256),
+            cur_world: Vec::with_capacity(256),
+            next_world: Vec::with_capacity(256),
             last_t0_pos: Vec::new(),
             last_end_pos: Vec::new(),
             stationary_ready: false,
@@ -833,6 +859,10 @@ impl<'a> Sweep<'a> {
         if self.region.is_some_and(|r| !r.contains(&self.fk)) {
             return Err(Failure::Uncertified);
         }
+        self.check_instant_collisions(time, moving_only)
+    }
+
+    fn check_instant_collisions(&mut self, time: f32, moving_only: bool) -> Result<(), Failure> {
         let guarded = self.scene.touch.has_guards();
         for bi in 0..self.model.branches.len() {
             if moving_only && !self.branch_moving[bi] {
@@ -897,6 +927,30 @@ impl<'a> Sweep<'a> {
         Ok(())
     }
 
+    fn probe_instant(&mut self, curve: &Trajectory, at: f32) -> Result<(), Failure> {
+        curve.position_into(at, &mut self.pos);
+        self.robot
+            .fk_subset(&self.pos, &self.moving_links, &mut self.fk);
+        self.update_moving_bounds();
+        self.next_stamp();
+        self.check_instant_collisions(at, /* moving_only */ true)
+    }
+
+    #[inline]
+    fn world_floor(&self, obs: WorldObs) -> f32 {
+        let (slope, rounding) = if obs.is_grid {
+            self.grid_slopes[obs.local_idx]
+        } else {
+            (1., 0.)
+        };
+        ((self.pad * slope + rounding) as f32).next_up()
+    }
+
+    #[inline]
+    fn self_floor(&self) -> f32 {
+        (self.pad as f32).next_up()
+    }
+
     fn world_limit(&self, link: usize, obs: WorldObs) -> f32 {
         let m = self.motion(link);
         if m == 0. {
@@ -921,31 +975,11 @@ impl<'a> Sweep<'a> {
         ((pa + pb + self.pad) as f32).next_up()
     }
 
-    fn interval(
-        &mut self,
-        curve: &Trajectory,
-        lo: f32,
-        hi: f32,
-        depth: u32,
-        self_range: Option<(usize, usize)>,
-        world_range: Option<(usize, usize)>,
-    ) -> Result<(), Failure> {
-        let mid = lo.midpoint(hi);
-        curve.travel_from_mid(lo, mid, hi, &mut self.travel, &mut self.travel_scratch);
-        curve.position_into(mid, &mut self.pos);
-        self.robot
-            .fk_subset(&self.pos, &self.moving_links, &mut self.fk);
-        if self.region.is_some_and(|region| !region.contains(&self.fk)) {
-            return Err(Failure::Uncertified);
-        }
-        self.update_moving_bounds();
-        self.next_stamp();
-
+    fn compute_prefix(&mut self) -> f64 {
         // Compute per-link displacement prefix sums using the exact midpoint-axis lever arm
         // theorem (rigid-isometry telescoping), clamped to static reach where finite.
         let mut largest = 0.0_f64;
-        let pad = self.pad;
-        let axis_pad = 2.0 * pad;
+        let axis_pad = 2.0 * self.pad;
         for &link in &self.moving_sphere_links {
             let (c_start, c_end) = self.model.chain_ranges[link];
             let p_off = self.model.prefix_offsets[link];
@@ -975,204 +1009,351 @@ impl<'a> Sweep<'a> {
             }
             largest = largest.max(sum);
         }
+        largest
+    }
 
-        let check_pins =
-            self.region.is_some() && (hi - lo > 0.005 || self.travel.iter().any(|&v| v > 0.02));
-        let child_self_start = self.self_stack.len();
-        let child_world_start = self.world_stack.len();
-        let mut nearest: Option<(f32, UnresolvedKind)> = None;
-        let mut record_unresolved = |dist: f32, kind: UnresolvedKind| {
-            if nearest.is_none_or(|(best, _)| dist < best) {
-                nearest = Some((dist, kind));
-            }
+    fn precision_at(
+        &self,
+        time: f32,
+        lo: f32,
+        below_floor: bool,
+        distance: f32,
+        kind: UnresolvedKind,
+    ) -> Failure {
+        let part = |link: usize| crate::held::part(&self.robot.links[link].name);
+        let pair = match kind {
+            UnresolvedKind::World { link, obs_id } => Contact::World {
+                part: part(link),
+                against: WorldPart::Obstacle(ObstacleId(obs_id)),
+                distance,
+            },
+            UnresolvedKind::SelfPair { a, b } => Contact::SelfCollision {
+                parts: [part(a), part(b)],
+                distance,
+            },
         };
+        Failure::Precision {
+            time,
+            lo,
+            below_floor,
+            pair,
+        }
+    }
 
-        if let (Some((ws, we)), Some((ss, se))) = (world_range, self_range) {
-            for idx in ws..we {
-                let (link_u32, obs_u32) = self.world_stack[idx];
-                let link = link_u32 as usize;
-                let obs = self.world_obs[obs_u32 as usize];
-                let within = self.world_limit(link, obs);
-                let dist = self.world_pair_distance(link, obs, within);
-                if dist < 0.0 {
-                    self.last_hit = Some(WitnessPair::World {
-                        link,
-                        obs_slot: obs_u32 as usize,
-                    });
-                    self.self_stack.truncate(child_self_start);
-                    self.world_stack.truncate(child_world_start);
-                    return Err(self.collision_at(mid));
+    fn precision_or_uncertified(
+        &self,
+        time: f32,
+        lo: f32,
+        nearest: Option<(f32, UnresolvedKind)>,
+    ) -> Failure {
+        match nearest {
+            None => Failure::Uncertified,
+            Some((distance, kind)) => {
+                self.precision_at(time, lo, /* below_floor */ false, distance, kind)
+            }
+        }
+    }
+
+    /// Breadth-first (level-order) interval certification across `[0, end]`.
+    /// Evaluating coarse levels first catches real collisions anywhere on the timeline before
+    /// subdividing near-grazes, and exits immediately whenever a moving pair's midpoint distance
+    /// is already below the irreducible floating-point floor (`pad`).
+    fn check_intervals(&mut self, curve: &Trajectory, end: f32) -> Result<(), Failure> {
+        let self_floor = self.self_floor();
+        let mid = 0.0_f32.midpoint(end);
+        curve.travel_from_mid(0., mid, end, &mut self.travel, &mut self.travel_scratch);
+        curve.position_into(mid, &mut self.pos);
+        self.robot
+            .fk_subset(&self.pos, &self.moving_links, &mut self.fk);
+        if self.region.is_some_and(|region| !region.contains(&self.fk)) {
+            return Err(Failure::Uncertified);
+        }
+        self.update_moving_bounds();
+        self.next_stamp();
+        let largest = self.compute_prefix();
+        let check_pins =
+            self.region.is_some() && (end > 0.005 || self.travel.iter().any(|&v| v > 0.02));
+
+        self.cur_level.clear();
+        self.cur_self.clear();
+        self.cur_world.clear();
+        let mut nearest: Option<(f32, UnresolvedKind)> = None;
+        let mut floor_hit: Option<(f32, UnresolvedKind)> = None;
+
+        // Root interval: use swept per-branch AABBs to certify whole separated arms in one
+        // test, and drop stationary-world / stationary-stationary pairs (certified at t = 0).
+        let n_branches = self.model.branches.len();
+        for bi in 0..n_branches {
+            if self.branch_moving[bi] {
+                self.update_branch_aabb(bi, /* swept */ true);
+            }
+        }
+        let guarded = self.scene.touch.has_guards();
+        let n_obs = self.world_obs.len();
+        for bi in 0..n_branches {
+            if !self.branch_moving[bi] {
+                continue;
+            }
+            let world_links_len = self.model.branches[bi].world_links.len();
+            if world_links_len == 0 {
+                continue;
+            }
+            let baabb = self.branch_aabb[bi];
+            for oi in 0..n_obs {
+                let obs = self.world_obs[oi];
+                if !obs.is_grid && !guarded && aabb_disjoint(baabb, self.scene.aabbs[obs.local_idx])
+                {
+                    continue;
                 }
-                if dist < within {
-                    self.world_stack.push((link_u32, obs_u32));
-                    record_unresolved(
-                        dist,
-                        UnresolvedKind::World {
+                let w_floor = self.world_floor(obs);
+                for wl_i in 0..world_links_len {
+                    let link = self.model.branches[bi].world_links[wl_i];
+                    if !self.link_moving[link] {
+                        continue;
+                    }
+                    let within = self.world_limit(link, obs);
+                    let dist = self.world_pair_distance(link, obs, within);
+                    if dist < 0.0 {
+                        self.last_hit = Some(WitnessPair::World { link, obs_slot: oi });
+                        return Err(self.collision_at(mid));
+                    }
+                    if dist < within {
+                        self.cur_world.push((link as u32, oi as u32));
+                        let kind = UnresolvedKind::World {
                             link,
                             obs_id: obs.obs_id,
-                        },
-                    );
+                        };
+                        if nearest.is_none_or(|(best, _)| dist < best) {
+                            nearest = Some((dist, kind));
+                        }
+                        if within > 0.0
+                            && dist < w_floor
+                            && floor_hit.is_none_or(|(best, _)| dist < best)
+                        {
+                            floor_hit = Some((dist, kind));
+                        }
+                    }
                 }
             }
-            for idx in ss..se {
-                let pair_u32 = self.self_stack[idx];
+        }
+        let n_bp = self.model.branch_pairs.len();
+        for bpi in 0..n_bp {
+            let (ba, bb, pairs_len) = {
+                let bp = &self.model.branch_pairs[bpi];
+                (bp.ba, bp.bb, bp.pairs.len())
+            };
+            if !self.branch_moving[ba] && !self.branch_moving[bb] {
+                continue;
+            }
+            if ba != bb && aabb_disjoint(self.branch_aabb[ba], self.branch_aabb[bb]) {
+                continue;
+            }
+            for pi in 0..pairs_len {
+                let pair_u32 = self.model.branch_pairs[bpi].pairs[pi];
                 let pair_idx = pair_u32 as usize;
                 let lp = &self.robot.self_link_pairs[pair_idx];
                 let (a, b) = (lp.a as usize, lp.b as usize);
+                if !self.link_moving[a] && !self.link_moving[b] {
+                    continue;
+                }
                 let within = self.self_limit(pair_idx, a, b);
                 let dist = self.self_pair_distance(a, b, within);
                 if dist < 0.0 {
                     self.last_hit = Some(WitnessPair::SelfPair { a, b });
-                    self.self_stack.truncate(child_self_start);
-                    self.world_stack.truncate(child_world_start);
                     return Err(self.collision_at(mid));
                 }
                 if dist < within {
-                    self.self_stack.push(pair_u32);
-                    record_unresolved(dist, UnresolvedKind::SelfPair { a, b });
-                }
-            }
-        } else {
-            // Root interval: use swept per-branch AABBs to certify whole separated arms in one
-            // test, and drop stationary-world / stationary-stationary pairs (certified at t = 0).
-            let n_branches = self.model.branches.len();
-            for bi in 0..n_branches {
-                if self.branch_moving[bi] {
-                    self.update_branch_aabb(bi, /* swept */ true);
-                }
-            }
-            let guarded = self.scene.touch.has_guards();
-            let n_obs = self.world_obs.len();
-            for bi in 0..n_branches {
-                if !self.branch_moving[bi] {
-                    continue;
-                }
-                let world_links_len = self.model.branches[bi].world_links.len();
-                if world_links_len == 0 {
-                    continue;
-                }
-                let baabb = self.branch_aabb[bi];
-                for oi in 0..n_obs {
-                    let obs = self.world_obs[oi];
-                    if !obs.is_grid
-                        && !guarded
-                        && aabb_disjoint(baabb, self.scene.aabbs[obs.local_idx])
+                    self.cur_self.push(pair_u32);
+                    let kind = UnresolvedKind::SelfPair { a, b };
+                    if nearest.is_none_or(|(best, _)| dist < best) {
+                        nearest = Some((dist, kind));
+                    }
+                    if within > 0.0
+                        && dist < self_floor
+                        && floor_hit.is_none_or(|(best, _)| dist < best)
                     {
-                        continue;
-                    }
-                    for wl_i in 0..world_links_len {
-                        let link = self.model.branches[bi].world_links[wl_i];
-                        if !self.link_moving[link] {
-                            continue;
-                        }
-                        let within = self.world_limit(link, obs);
-                        let dist = self.world_pair_distance(link, obs, within);
-                        if dist < 0.0 {
-                            self.last_hit = Some(WitnessPair::World { link, obs_slot: oi });
-                            self.self_stack.truncate(child_self_start);
-                            self.world_stack.truncate(child_world_start);
-                            return Err(self.collision_at(mid));
-                        }
-                        if dist < within {
-                            self.world_stack.push((link as u32, oi as u32));
-                            record_unresolved(
-                                dist,
-                                UnresolvedKind::World {
-                                    link,
-                                    obs_id: obs.obs_id,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            let n_bp = self.model.branch_pairs.len();
-            for bpi in 0..n_bp {
-                let (ba, bb, pairs_len) = {
-                    let bp = &self.model.branch_pairs[bpi];
-                    (bp.ba, bp.bb, bp.pairs.len())
-                };
-                if !self.branch_moving[ba] && !self.branch_moving[bb] {
-                    continue;
-                }
-                if ba != bb && aabb_disjoint(self.branch_aabb[ba], self.branch_aabb[bb]) {
-                    continue;
-                }
-                for pi in 0..pairs_len {
-                    let pair_u32 = self.model.branch_pairs[bpi].pairs[pi];
-                    let pair_idx = pair_u32 as usize;
-                    let lp = &self.robot.self_link_pairs[pair_idx];
-                    let (a, b) = (lp.a as usize, lp.b as usize);
-                    if !self.link_moving[a] && !self.link_moving[b] {
-                        continue;
-                    }
-                    let within = self.self_limit(pair_idx, a, b);
-                    let dist = self.self_pair_distance(a, b, within);
-                    if dist < 0.0 {
-                        self.last_hit = Some(WitnessPair::SelfPair { a, b });
-                        self.self_stack.truncate(child_self_start);
-                        self.world_stack.truncate(child_world_start);
-                        return Err(self.collision_at(mid));
-                    }
-                    if dist < within {
-                        self.self_stack.push(pair_u32);
-                        record_unresolved(dist, UnresolvedKind::SelfPair { a, b });
+                        floor_hit = Some((dist, kind));
                     }
                 }
             }
         }
 
-        let child_self_end = self.self_stack.len();
-        let child_world_end = self.world_stack.len();
         if nearest.is_none() && !check_pins {
             return Ok(());
         }
-        if (largest <= pad && !check_pins) || mid == lo || mid == hi || depth == 32 {
-            self.self_stack.truncate(child_self_start);
-            self.world_stack.truncate(child_world_start);
-            return Err(match nearest {
-                None => Failure::Uncertified,
-                Some((distance, kind)) => {
-                    let part = |link: usize| crate::held::part(&self.robot.links[link].name);
-                    let pair = match kind {
-                        UnresolvedKind::World { link, obs_id } => Contact::World {
-                            part: part(link),
-                            against: WorldPart::Obstacle(ObstacleId(obs_id)),
-                            distance,
-                        },
-                        UnresolvedKind::SelfPair { a, b } => Contact::SelfCollision {
-                            parts: [part(a), part(b)],
-                            distance,
-                        },
-                    };
-                    Failure::Precision { time: mid, pair }
-                }
-            });
+        if let Some((dist, kind)) = floor_hit {
+            return Err(self.precision_at(mid, 0., /* below_floor */ true, dist, kind));
+        }
+        if (largest <= self.pad && !check_pins) || mid == 0. || mid == end {
+            return Err(self.precision_or_uncertified(mid, 0., nearest));
         }
 
-        // A pair ruled out anywhere on the parent interval stays ruled out on both halves.
-        let left = self.interval(
-            curve,
-            lo,
-            mid,
-            depth + 1,
-            Some((child_self_start, child_self_end)),
-            Some((child_world_start, child_world_end)),
-        );
-        let res = match left {
-            Ok(()) => self.interval(
-                curve,
-                mid,
-                hi,
-                depth + 1,
-                Some((child_self_start, child_self_end)),
-                Some((child_world_start, child_world_end)),
-            ),
-            err => err,
-        };
-        self.self_stack.truncate(child_self_start);
-        self.world_stack.truncate(child_world_start);
-        res
+        let self_end = self.cur_self.len();
+        let world_end = self.cur_world.len();
+        self.cur_level.push(IntervalNode {
+            lo: 0.,
+            hi: mid,
+            self_start: 0,
+            self_end,
+            world_start: 0,
+            world_end,
+        });
+        self.cur_level.push(IntervalNode {
+            lo: mid,
+            hi: end,
+            self_start: 0,
+            self_end,
+            world_start: 0,
+            world_end,
+        });
+
+        for depth in 1..=32u32 {
+            self.next_level.clear();
+            self.next_self.clear();
+            self.next_world.clear();
+            let mut precision: Option<Failure> = None;
+            for ni in 0..self.cur_level.len() {
+                let node = self.cur_level[ni];
+                let mid = node.lo.midpoint(node.hi);
+                curve.travel_from_mid(
+                    node.lo,
+                    mid,
+                    node.hi,
+                    &mut self.travel,
+                    &mut self.travel_scratch,
+                );
+                curve.position_into(mid, &mut self.pos);
+                self.robot
+                    .fk_subset(&self.pos, &self.moving_links, &mut self.fk);
+                if self.region.is_some_and(|region| !region.contains(&self.fk)) {
+                    return Err(Failure::Uncertified);
+                }
+                self.update_moving_bounds();
+                self.next_stamp();
+                let largest = if precision.is_none() {
+                    self.compute_prefix()
+                } else {
+                    0.0
+                };
+                let check_pins = precision.is_none()
+                    && self.region.is_some()
+                    && (node.hi - node.lo > 0.005 || self.travel.iter().any(|&v| v > 0.02));
+                let child_world_start = self.next_world.len();
+                let child_self_start = self.next_self.len();
+                let mut nearest: Option<(f32, UnresolvedKind)> = None;
+                let mut floor_hit: Option<(f32, UnresolvedKind)> = None;
+
+                for idx in node.world_start..node.world_end {
+                    let (link_u32, obs_u32) = self.cur_world[idx];
+                    let link = link_u32 as usize;
+                    let obs = self.world_obs[obs_u32 as usize];
+                    let within = if precision.is_none() {
+                        self.world_limit(link, obs)
+                    } else {
+                        0.0
+                    };
+                    let dist = self.world_pair_distance(link, obs, within);
+                    if dist < 0.0 {
+                        self.last_hit = Some(WitnessPair::World {
+                            link,
+                            obs_slot: obs_u32 as usize,
+                        });
+                        return Err(self.collision_at(mid));
+                    }
+                    if precision.is_none() && dist < within {
+                        self.next_world.push((link_u32, obs_u32));
+                        let kind = UnresolvedKind::World {
+                            link,
+                            obs_id: obs.obs_id,
+                        };
+                        if nearest.is_none_or(|(best, _)| dist < best) {
+                            nearest = Some((dist, kind));
+                        }
+                        if within > 0.0
+                            && dist < self.world_floor(obs)
+                            && floor_hit.is_none_or(|(best, _)| dist < best)
+                        {
+                            floor_hit = Some((dist, kind));
+                        }
+                    }
+                }
+                for idx in node.self_start..node.self_end {
+                    let pair_u32 = self.cur_self[idx];
+                    let pair_idx = pair_u32 as usize;
+                    let lp = &self.robot.self_link_pairs[pair_idx];
+                    let (a, b) = (lp.a as usize, lp.b as usize);
+                    let within = if precision.is_none() {
+                        self.self_limit(pair_idx, a, b)
+                    } else {
+                        0.0
+                    };
+                    let dist = self.self_pair_distance(a, b, within);
+                    if dist < 0.0 {
+                        self.last_hit = Some(WitnessPair::SelfPair { a, b });
+                        return Err(self.collision_at(mid));
+                    }
+                    if precision.is_none() && dist < within {
+                        self.next_self.push(pair_u32);
+                        let kind = UnresolvedKind::SelfPair { a, b };
+                        if nearest.is_none_or(|(best, _)| dist < best) {
+                            nearest = Some((dist, kind));
+                        }
+                        if within > 0.0
+                            && dist < self_floor
+                            && floor_hit.is_none_or(|(best, _)| dist < best)
+                        {
+                            floor_hit = Some((dist, kind));
+                        }
+                    }
+                }
+
+                if precision.is_none() {
+                    if let Some((dist, kind)) = floor_hit {
+                        precision =
+                            Some(self.precision_at(
+                                mid, node.lo, /* below_floor */ true, dist, kind,
+                            ));
+                    } else if nearest.is_some() || check_pins {
+                        if (largest <= self.pad && !check_pins)
+                            || mid == node.lo
+                            || mid == node.hi
+                            || depth == 32
+                        {
+                            precision = Some(self.precision_or_uncertified(mid, node.lo, nearest));
+                        } else {
+                            let child_self_end = self.next_self.len();
+                            let child_world_end = self.next_world.len();
+                            self.next_level.push(IntervalNode {
+                                lo: node.lo,
+                                hi: mid,
+                                self_start: child_self_start,
+                                self_end: child_self_end,
+                                world_start: child_world_start,
+                                world_end: child_world_end,
+                            });
+                            self.next_level.push(IntervalNode {
+                                lo: mid,
+                                hi: node.hi,
+                                self_start: child_self_start,
+                                self_end: child_self_end,
+                                world_start: child_world_start,
+                                world_end: child_world_end,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(err) = precision {
+                return Err(err);
+            }
+            if self.next_level.is_empty() {
+                return Ok(());
+            }
+            std::mem::swap(&mut self.cur_level, &mut self.next_level);
+            std::mem::swap(&mut self.cur_self, &mut self.next_self);
+            std::mem::swap(&mut self.cur_world, &mut self.next_world);
+        }
+        Ok(())
     }
 }
 
@@ -1225,40 +1406,29 @@ impl<'a> Sweep<'a> {
             self.last_end_pos.clone_from(&self.pos);
             self.end_checked = true;
         }
-        self.self_stack.clear();
-        self.world_stack.clear();
-        let result = self.interval(curve, 0., end, 0, None, None);
-        if matches!(result, Err(Failure::Precision { .. })) {
+        let result = self.check_intervals(curve, end);
+        if let Err(Failure::Precision { time, .. }) = &result {
             // A near-tangent interval can reach floating-point resolution. Once that happens no
             // other interval can certify the path. Look for a named contact on the remaining
             // clock, but never accept a path on these probes.
-            let mut q = vec![0.; curve.dof];
-            if let Err(Failure::Precision { time, .. }) = &result {
-                // Search both sides of the unresolved time for a penetrating witness, from one
-                // representable time step out to the ends of the command.
-                let mut delta = time.next_up() - time;
-                while delta.is_finite() && delta <= end {
-                    for at in [time - delta, time + delta] {
-                        if !(0. ..=end).contains(&at) {
-                            continue;
-                        }
-                        curve.position_into(at, &mut q);
-                        let contacts =
-                            cpu::contacts(self.robot, self.scene, &self.robot.fk(&q), 0.);
-                        if !contacts.is_empty() {
-                            return Err(Failure::Collision { time: at, contacts });
-                        }
+            let time = *time;
+            let mut delta = time.next_up() - time;
+            while delta.is_finite() && delta <= end {
+                for at in [time - delta, time + delta] {
+                    if !(0. ..=end).contains(&at) {
+                        continue;
                     }
-                    delta *= 2.;
+                    if let Err(err @ Failure::Collision { .. }) = self.probe_instant(curve, at) {
+                        return Err(err);
+                    }
                 }
+                delta *= 2.;
             }
             for span in curve.clock_knots().windows(2) {
                 for k in 0..4 {
-                    let time = span[0] + (span[1] - span[0]) * (k as f32 * 0.25);
-                    curve.position_into(time, &mut q);
-                    let contacts = cpu::contacts(self.robot, self.scene, &self.robot.fk(&q), 0.);
-                    if !contacts.is_empty() {
-                        return Err(Failure::Collision { time, contacts });
+                    let at = span[0] + (span[1] - span[0]) * (k as f32 * 0.25);
+                    if let Err(err @ Failure::Collision { .. }) = self.probe_instant(curve, at) {
+                        return Err(err);
                     }
                 }
             }

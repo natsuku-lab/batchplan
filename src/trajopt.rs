@@ -734,6 +734,16 @@ pub(crate) fn corrected_starts<'a>(
     Ok(corrected)
 }
 
+pub(crate) fn check_problems<'a>(
+    robot: &Robot,
+    worlds: &Worlds,
+    problems: &'a [PlanProblem],
+    o: &PlanSettings,
+) -> Result<Cow<'a, [PlanProblem]>> {
+    check(robot, worlds, problems, o)?;
+    hands_pinned(robot, problems)
+}
+
 pub(crate) fn plan_from_starts(
     device: &Device,
     worlds: &Worlds,
@@ -741,10 +751,17 @@ pub(crate) fn plan_from_starts(
     o: &PlanSettings,
     deadline: Option<Instant>,
 ) -> Result<PlanResult> {
-    let robot = device.robot();
-    check(robot, worlds, problems, o)?;
-    let pinned = hands_pinned(robot, problems)?;
-    let problems = pinned.as_ref();
+    let pinned = check_problems(device.robot(), worlds, problems, o)?;
+    plan_checked(device, worlds, pinned.as_ref(), o, deadline)
+}
+
+pub(crate) fn plan_checked(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    o: &PlanSettings,
+    deadline: Option<Instant>,
+) -> Result<PlanResult> {
     let goals = resolve(device, worlds, problems, o, deadline)?;
     // Problems whose pose goals IK found no way to reach fail before planning.
     let planning: Vec<usize> = (0..problems.len())

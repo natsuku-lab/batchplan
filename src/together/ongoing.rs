@@ -144,7 +144,76 @@ fn failure(robot: &Robot, p: &PlanProblem, why: sweep::Failure) -> PlanFailure {
     }
 }
 
-fn fit(
+/// Rejects ongoing joint-goal problems whose inevitable combined final pose
+/// (`free = goal`, `held = source.end()`) already collides, avoiding futile geometric search and
+/// rerouting across phases when no path or delay can ever pass the sweep's end check.
+pub(crate) fn preflight_conflicts(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+) -> Result<Vec<Option<PlanFailure>>> {
+    let mut conflicts = vec![None; problems.len()];
+    let candidates: Vec<usize> = problems
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            (p.ongoing.is_some() && matches!(p.goal, Goal::Joints(_))).then_some(i)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(conflicts);
+    }
+    let holds: Vec<_> = candidates
+        .iter()
+        .map(|&i| problems[i].holding.as_slice())
+        .collect();
+    let groups = held::by_hold(device, worlds, &holds, |on, items| {
+        let robot = on.robot();
+        let dof = robot.dof();
+        let mut q_end = vec![0.; dof];
+        let mut source_end = vec![0.; dof];
+        let mut fk = crate::robot::Fk::new(robot.links.len());
+        let mut found = Vec::new();
+        for &k in items {
+            let i = candidates[k];
+            let p = &problems[i];
+            let (source, elapsed) = p.ongoing.as_ref().expect("ongoing candidate");
+            let Goal::Joints(goal) = &p.goal else {
+                continue;
+            };
+            let scene = on.contact_world(worlds, p.world);
+            // If the start itself collides, let `trajopt` report `StartCollides` rather than
+            // masking it with a final-pose conflict.
+            robot.fk_into(&p.start, &mut fk);
+            if !crate::cpu::contacts(robot, scene, &fk, 0.).is_empty() {
+                continue;
+            }
+            source.position_into(source.duration(), &mut source_end);
+            q_end.copy_from_slice(goal);
+            for &j in &p.hold {
+                q_end[j] = source_end[j];
+            }
+            robot.fk_into(&q_end, &mut fk);
+            let contacts = crate::cpu::contacts(robot, scene, &fk, 0.);
+            if !contacts.is_empty() {
+                let time = (source.duration() - *elapsed).max(0.);
+                found.push((
+                    i,
+                    failure(robot, p, sweep::Failure::Collision { time, contacts }),
+                ));
+            }
+        }
+        Ok(found)
+    })?;
+    for (_, group) in groups {
+        for (i, why) in group {
+            conflicts[i] = Some(why);
+        }
+    }
+    Ok(conflicts)
+}
+
+pub(super) fn fit(
     on: &Device,
     worlds: &Worlds,
     p: &PlanProblem,
@@ -165,7 +234,6 @@ fn fit(
     Remaining::attach(&mut t, source, *elapsed, &p.hold);
     let retained = t.remaining.as_ref().expect("attached busy clock");
     let end = retained.duration();
-    let fixed = retained.all_joints();
     let mut state = JointState::new(t.dof);
     t.at(0., &mut state);
     // Test every 5 ms departure through the busy motion's exact endpoint. A later departure
@@ -176,19 +244,75 @@ fn fit(
     } else {
         (end / 0.005).ceil() as usize
     };
-    let one_clock = |part: &RobotPart, busy: bool| {
+    #[derive(Clone, Copy)]
+    enum LinkClock {
+        /// Driven by `t`'s own delayed spline (and optionally stationary ancestors).
+        New,
+        /// Every actuated joint on the chain is held or stationary; every moving retained track
+        /// on the chain finishes by `rest_time` (`0.0` when parked, fixed, or stationary).
+        Held { rest_time: f32 },
+        /// Chain mixes moving `New` joints with moving retained tracks.
+        Mixed,
+    }
+    let mut joint_clocks = vec![LinkClock::Held { rest_time: 0. }; t.dof];
+    for (j, slot) in joint_clocks.iter_mut().enumerate() {
+        if let Some(track) = retained.tracks.iter().find(|tr| tr.joints.contains(&j)) {
+            *slot = LinkClock::Held {
+                rest_time: track.duration().max(0.),
+            };
+        } else if retained.parked.iter().any(|&(k, _)| k == j) {
+            *slot = LinkClock::Held { rest_time: 0. };
+        } else if path.chunks_exact(t.dof).any(|q| q[j] != path[j]) {
+            *slot = LinkClock::New;
+        }
+    }
+    let link_clocks: Vec<LinkClock> = (0..on.robot().links.len())
+        .map(|l| {
+            let mut has_new = false;
+            let mut has_moving_held = false;
+            let mut max_rest = 0.0_f32;
+            for (_, j) in on.robot().chain(l) {
+                match joint_clocks[j] {
+                    LinkClock::New => has_new = true,
+                    LinkClock::Held { rest_time } => {
+                        if rest_time > 0. {
+                            has_moving_held = true;
+                            max_rest = max_rest.max(rest_time);
+                        }
+                    }
+                    LinkClock::Mixed => unreachable!("joint clocks are never mixed"),
+                }
+            }
+            match (has_new, has_moving_held) {
+                (true, true) => LinkClock::Mixed,
+                (true, false) => LinkClock::New,
+                (false, _) => LinkClock::Held {
+                    rest_time: max_rest,
+                },
+            }
+        })
+        .collect();
+    let link_clock = |part: &RobotPart| -> LinkClock {
         let name = held::link_of(part);
         on.robot()
             .links
             .iter()
             .position(|l| l.name == name)
-            .is_some_and(|l| on.robot().chain(l).all(|(_, j)| fixed.contains(&j) == busy))
+            .map_or(LinkClock::Mixed, |l| link_clocks[l])
     };
-    let invariant = |c: &Contact| {
-        [false, true].into_iter().any(|busy| match c {
-            Contact::World { part, .. } => one_clock(part, busy),
-            Contact::SelfCollision { parts, .. } => parts.iter().all(|p| one_clock(p, busy)),
-        })
+    let is_immutable = |c: &Contact, rest_cutoff: f32| -> bool {
+        match c {
+            Contact::World { part, .. } => {
+                matches!(link_clock(part), LinkClock::New | LinkClock::Held { .. })
+            }
+            Contact::SelfCollision { parts: [a, b], .. } => match (link_clock(a), link_clock(b)) {
+                (LinkClock::New, LinkClock::New)
+                | (LinkClock::Held { .. }, LinkClock::Held { .. }) => true,
+                (LinkClock::New, LinkClock::Held { rest_time })
+                | (LinkClock::Held { rest_time }, LinkClock::New) => rest_time <= rest_cutoff,
+                _ => false,
+            },
+        }
     };
     if let Goal::Poses(goals) = &p.goal {
         let fk = on.robot().fk(&t.end());
@@ -216,15 +340,15 @@ fn fit(
     let mut checker = sweep::Sweep::for_curve(on, worlds, p.world, &t, region.as_ref())
         .map_err(|e| failure(on.robot(), p, e))?;
     let mut witness = None;
-    let mut last_time: Option<(f32, f32, Option<sweep::WitnessPair>)> = None;
-    for k in 0..=ticks {
+    let mut recent: Vec<(f32, f32, Option<sweep::WitnessPair>)> = Vec::with_capacity(4);
+    'ticks: for k in 0..=ticks {
         if k > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(PlanFailure::OutOfTime);
         }
         let delay = (k as f32 * 0.005).min(end);
         t.remaining.as_mut().expect("retained clock").delay = delay;
-        if let Some((at, old_delay, pair)) = last_time {
-            // Keep each side of the last contact fixed in turn. A witnessed penetration
+        for &(at, old_delay, pair) in recent.iter().rev() {
+            // Keep each side of a recent contact fixed in turn. A witnessed penetration
             // excludes this departure without another proof over the whole spline.
             let hit = |checker: &mut sweep::Sweep<'_>, time: f32| {
                 if let Some(wp) = pair {
@@ -243,24 +367,29 @@ fn fit(
             };
             if hit(&mut checker, at) {
                 if delay >= at {
-                    break;
+                    break 'ticks;
                 }
-                continue;
+                continue 'ticks;
             }
             if hit(&mut checker, at + (delay - old_delay)) {
-                continue;
+                continue 'ticks;
             }
         }
         match checker.check(&t) {
             Ok(()) if t.check_attached(on.robot(), &state).is_ok() => return Ok(t),
             Err(sweep::Failure::Collision { time, contacts }) => {
-                // Once the source rests, shifting the active arm later reproduces its contact
-                // at the shifted time. Contacts entirely on either clock also shift rigidly.
-                let immutable = time == 0.
+                // Once the colliding held links rest, shifting the active arm later reproduces
+                // its contact at the shifted time. Contacts at or before `delay`, or entirely on
+                // one clock, cannot be separated by waiting longer either.
+                let immutable = time <= delay
                     || time >= end
                     || time == t.duration()
-                    || contacts.iter().any(invariant);
-                last_time = Some((time, delay, checker.last_witness()));
+                    || contacts.iter().any(|c| is_immutable(c, time));
+                let entry = (time, delay, checker.last_witness());
+                if recent.len() == 4 {
+                    recent.remove(0);
+                }
+                recent.push(entry);
                 witness = Some(failure(
                     on.robot(),
                     p,
@@ -270,9 +399,14 @@ fn fit(
                     break;
                 }
             }
-            Err(sweep::Failure::Precision { pair, .. }) if invariant(&pair) => {
-                // Translating a whole link-world or same-clock link pair in time cannot
-                // separate its geometry. Try the next route if this one cannot be certified.
+            Err(sweep::Failure::Precision {
+                time,
+                lo,
+                below_floor,
+                pair,
+            }) if is_immutable(&pair, if below_floor { time } else { lo }) => {
+                // Translating a link-world, same-clock, or already-parked link pair in time
+                // cannot separate its geometry. Try the next route if this one cannot certify.
                 return Err(PlanFailure::NoSpline);
             }
             _ => {}
@@ -404,7 +538,7 @@ pub(crate) fn continue_plans(
                 }
                 if valid {
                     out.failures[i] = None;
-                } else {
+                } else if !matches!(out.failures[i], Some(PlanFailure::StartCollides { .. })) {
                     pending.push(i);
                 }
             }
