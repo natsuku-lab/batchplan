@@ -80,7 +80,7 @@ batch of changes rather than for each one.
   crate in `datagen/` carry one version and ship together under one tag. The perception crate's
   package is `batchplan-miru`, as `miru` was taken on crates.io, and its library is still `miru`:
   code writes `use miru::..`. A dependent names it
-  `miru = { package = "batchplan-miru", version = "0.20.1" }`. The training-data crate's package
+  `miru = { package = "batchplan-miru", version = "0.20" }`. The training-data crate's package
   is `batchplan-data` and its library `batchplan_data`.
 - **Cutting one.**
   1. Set `version` under `[workspace.package]` in `Cargo.toml`, which every crate takes, the

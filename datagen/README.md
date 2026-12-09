@@ -15,8 +15,8 @@ Add both crates to your project. Enable `lerobot` for LeRobot exports.
 
 ```toml
 [dependencies]
-batchplan = "0.20.1"
-batchplan-data = { version = "0.20.1", features = ["lerobot"] }
+batchplan = "0.20"
+batchplan-data = { version = "0.20", features = ["lerobot"] }
 ```
 
 The library is `batchplan_data`: the generators are in `batchplan_data::datagen`, the exports in
