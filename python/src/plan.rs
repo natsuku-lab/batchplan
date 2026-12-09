@@ -145,7 +145,7 @@ value_class! {
         /// first. `Planned.trajectory` is the whole schedule, checked collision-free
         /// continuously. The hands' joints are disjoint, and the problem starts at rest with no
         /// ongoing motion, constraints or held objects. A witnessed collision gives
-        /// `PlanFailure.MotionConflict`. A fit that cannot be certified can give `PlanFailure.NoSpline`.
+        /// `PlanFailure.MotionConflict`. An uncertified fit can give `PlanFailure.NoSpline`.
         goal: batchplan::Goal,
         /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at
         /// rest.
@@ -172,8 +172,7 @@ value_class! {
         tool_offsets: Vec<Option<batchplan::Pose>>,
     }
     methods {
-        /// From `start` at rest to `goal` (a configuration, poses or stops) in world `world`, every joint
-        /// free to move.
+        /// Plan from rest to a configuration, poses or stops, with every joint free to move.
         #[new]
         #[pyo3(signature = (world, start, goal, **changes))]
         fn new(

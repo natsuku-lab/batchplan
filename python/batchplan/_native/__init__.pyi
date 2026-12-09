@@ -3311,7 +3311,7 @@ class PlanProblem:
         first. `Planned.trajectory` is the whole schedule, checked collision-free
         continuously. The hands' joints are disjoint, and the problem starts at rest with no
         ongoing motion, constraints or held objects. A witnessed collision gives
-        `PlanFailure.MotionConflict`. A fit that cannot be certified can give `PlanFailure.NoSpline`.
+        `PlanFailure.MotionConflict`. An uncertified fit can give `PlanFailure.NoSpline`.
         """
     @property
     def start_motion(self) -> StartMotion | None:
