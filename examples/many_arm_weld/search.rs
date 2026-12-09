@@ -23,9 +23,8 @@ const SLACK: usize = 1;
 /// Prefer up to 1 mm of clearance. In an eight-arm weld a pose 0.066 mm from an obstacle
 /// prevented certification. Where every pose is closer, use the one with the most room.
 const CLEAR: f32 = 0.001;
-/// Annealing starts at this many ticks of temperature and ends at a fiftieth of it: a move that
-/// costs two seconds is taken about one time in three at first, and none that costs a tick at the
-/// end.
+/// The 30-episode run cooled from 20 ticks to 0.4. A one-tick increase in score is accepted
+/// about 8% of the time at the final temperature.
 const HEAT: f64 = 20.0;
 /// The weld fixtures finish in under 200 ticks. Their annealing scores put deadlocks above
 /// that range and missing routes above deadlocks, charging 1,000 ticks per unfinished leg.

@@ -571,11 +571,11 @@ assignment moves shared by the chains. At most eight schedules go to `plan`.
 
 | Arms | Device | Makespan | Time to find the schedule |
 |---:|---|---:|---:|
-| 2 | Ryzen AI Max+ 395, CPU | 32.26 s | 3.34 s |
-| 5 | Radeon 8060S, Vulkan | 12.09 s | 1.77 s |
-| 5 | Apple M3 Max, Metal | 12.09 s | 2.12 s |
-| 8 | Radeon 8060S, Vulkan | 10.80 s | 4.02 s |
-| 8 | Apple M3 Max, Metal | 10.80 s | 4.06 s |
+| 2 | Ryzen AI Max+ 395, CPU | 32.26 s | 1.64 s |
+| 5 | Radeon 8060S, Vulkan | 12.09 s | 2.28 s |
+| 5 | Apple M3 Max, Metal | 12.09 s | 2.18 s |
+| 8 | Radeon 8060S, Vulkan | 10.80 s | 5.85 s |
+| 8 | Apple M3 Max, Metal | 10.80 s | 3.94 s |
 
 One run per device on 2026-12-08 with seed 2441 and the commands below. Search time starts
 after loading the main cell and includes target IK, pair setup, search and certification.
