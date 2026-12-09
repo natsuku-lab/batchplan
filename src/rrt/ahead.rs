@@ -317,7 +317,7 @@ impl Ahead {
             ahead: self.clone(),
             epoch: 0,
             base: None,
-            trees: [Tree::new(&robot.wrapping), Tree::new(&robot.wrapping)],
+            trees: [Tree::new(robot), Tree::new(robot)],
             replayed: 0,
             added: vec![],
             coords: vec![],
@@ -516,7 +516,7 @@ impl Helper<'_> {
             &mut self.unit,
         );
         let tree = &mut self.trees[usize::from(!from_start)];
-        let (near, d) = tree.nearest(target, &robot.wrapping);
+        let (near, d) = tree.nearest(target);
         connect::reach(robot, base.range, tree, near, d, target, &mut self.new);
         let forecast = &mut self.forecasts[usize::from(!from_start)];
         forecast.extend.clear();
@@ -592,7 +592,7 @@ impl Search for Helper<'_> {
                 let robot = self.robot;
                 let base = self.base.as_ref().expect("synced");
                 let other = &mut self.trees[usize::from(self.from_start)];
-                let (node, d) = other.nearest(&self.new, &robot.wrapping);
+                let (node, d) = other.nearest(&self.new);
                 connect::steps_to(
                     robot,
                     base.range,

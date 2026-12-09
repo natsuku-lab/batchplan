@@ -127,7 +127,6 @@ fn routes<'a>(robot: &Robot, pi: usize, p: &'a PlanProblem) -> Result<Vec<Route<
 /// against the world and its own arm alone. Where the other hands are by then is for the timing.
 fn apart(robot: &Robot) -> Result<Robot> {
     let mut apart = robot.clone();
-    apart.wrapping.fill(false);
     apart.turns.fill(false);
     if robot.hands() == 1 {
         return Ok(apart);

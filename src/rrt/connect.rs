@@ -138,18 +138,21 @@ pub(super) struct Tree {
     pub(super) coords: Vec<Vec<f32>>,
     pub(super) parent: Vec<Option<usize>>,
     radius: Vec<f32>,
+    /// [`Robot::wraps`] per joint.
+    wrap: Vec<bool>,
     kd: Option<KdTree>,
     level: Level,
 }
 
 impl Tree {
-    pub(super) fn new(wrap: &[bool]) -> Self {
-        let kd = (!wrap.contains(&true)).then(KdTree::default);
+    pub(super) fn new(robot: &Robot) -> Self {
+        let wrap: Vec<bool> = (0..robot.dof()).map(|j| robot.wraps(j)).collect();
         Self {
             coords: vec![vec![]; wrap.len()],
             parent: vec![],
             radius: vec![],
-            kd,
+            kd: (!wrap.contains(&true)).then(KdTree::default),
+            wrap,
             level: Level::new(),
         }
     }
@@ -180,21 +183,21 @@ impl Tree {
     }
 
     /// The node nearest `q` and its distance, continuous joints measured the short way around.
-    pub(super) fn nearest(&mut self, q: &[f32], wrap: &[bool]) -> (usize, f32) {
+    pub(super) fn nearest(&mut self, q: &[f32]) -> (usize, f32) {
         if let Some(kd) = &mut self.kd {
             let (i, squared) = dispatch!(self.level, simd => kd.nearest(simd, q));
             return (i, squared.sqrt());
         }
-        self.scan(q, wrap)
+        self.scan(q)
     }
 
     /// [`Tree::nearest`] by scanning every node.
-    fn scan(&self, q: &[f32], wrap: &[bool]) -> (usize, f32) {
-        dispatch!(self.level, simd => self.scan_at(simd, q, wrap))
+    fn scan(&self, q: &[f32]) -> (usize, f32) {
+        dispatch!(self.level, simd => self.scan_at(simd, q))
     }
 
     #[inline(always)]
-    fn scan_at<S: Simd>(&self, simd: S, q: &[f32], wrap: &[bool]) -> (usize, f32) {
+    fn scan_at<S: Simd>(&self, simd: S, q: &[f32]) -> (usize, f32) {
         use std::f32::consts::TAU;
         // Per lane, the smallest squared distance and the group it was in.
         let (mut least, mut group) = (f32x8::splat(simd, f32::INFINITY), f32x8::splat(simd, 0.0));
@@ -202,7 +205,7 @@ impl Tree {
             let mut sum = f32x8::splat(simd, 0.0);
             for (j, coords) in self.coords.iter().enumerate() {
                 let mut d = f32x8::from_slice(simd, &coords[8 * g..8 * g + 8]) - q[j];
-                if wrap[j] {
+                if self.wrap[j] {
                     d = d - (d * (1.0 / TAU)).round_ties_even() * TAU;
                 }
                 sum += d * d;
@@ -640,7 +643,7 @@ impl<'call> Connect<'call> {
             goals: p.goals.clone(),
             held,
             free_goals: vec![],
-            trees: [Tree::new(&robot.wrapping), Tree::new(&robot.wrapping)],
+            trees: [Tree::new(robot), Tree::new(robot)],
             start_first: true,
             halton: Halton::new(n, o.rng_seed),
             sampling,
@@ -1278,7 +1281,7 @@ impl Search for Connect<'_> {
                         target,
                         &mut self.new,
                     );
-                    let (near, d) = self.trees[0].nearest(target, &self.robot.wrapping);
+                    let (near, d) = self.trees[0].nearest(target);
                     if self.trees[0].radius[near] < d {
                         continue;
                     }
@@ -1429,12 +1432,12 @@ impl Search for Connect<'_> {
                     }
                     self.new.clear();
                     self.trees[0].push_node(last, &mut self.new);
-                    let (other, _) = self.trees[1].nearest(&self.new, &self.robot.wrapping);
+                    let (other, _) = self.trees[1].nearest(&self.new);
                     self.connect_walk(last, other);
                     return;
                 }
                 let from = tree.add(&self.new, Some(near));
-                let (other, d) = self.trees[1].nearest(&self.new, &self.robot.wrapping);
+                let (other, d) = self.trees[1].nearest(&self.new);
                 steps_to(
                     self.robot,
                     self.range,
@@ -1599,7 +1602,7 @@ mod tests {
     #[test]
     fn the_kd_tree_finds_the_nearest_node() {
         let mut rng = Rng::new(3);
-        let mut tree = Tree::new(&[false; 7]);
+        let mut tree = Tree::new(&crate::fixtures::panda());
         assert!(tree.kd.is_some());
         for added in 0..3000 {
             let q: Vec<f32> = (0..7).map(|_| rng.range(-3.0, 3.0)).collect();
@@ -1607,8 +1610,8 @@ mod tests {
             if added % 50 == 0 {
                 for _ in 0..20 {
                     let target: Vec<f32> = (0..7).map(|_| rng.range(-3.5, 3.5)).collect();
-                    let (a, da) = tree.nearest(&target, &[false; 7]);
-                    let (b, db) = tree.scan(&target, &[false; 7]);
+                    let (a, da) = tree.nearest(&target);
+                    let (b, db) = tree.scan(&target);
                     assert_eq!((a, da), (b, db), "the k-d tree and the scan disagree");
                 }
             }
