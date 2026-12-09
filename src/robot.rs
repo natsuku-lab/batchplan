@@ -552,11 +552,8 @@ pub struct Robot {
     pub(crate) upper: Vec<f32>,
     /// Joints that turn without limit; their values wrap every 2π.
     pub(crate) continuous: Vec<bool>,
-    /// Continuous joints whose search may join configurations a whole turn apart. Routed stops
-    /// keep their requested winding while the physical joint remains unbounded.
-    #[cfg(feature = "plan")]
-    pub(crate) wrapping: Vec<bool>,
-    /// Joints that turn, whose values a whole turn apart are one pose; the others slide.
+    /// Joints whose values a whole turn apart a search may take as one pose. A sliding joint is
+    /// none, nor is any joint while a routed stop's legs are searched: a stop keeps its turn.
     #[cfg_attr(
         not(feature = "plan"),
         expect(dead_code, reason = "read by trajectory optimization under `plan`")
@@ -1503,8 +1500,7 @@ impl Robot {
     /// `q` with each continuous joint turned by whole turns to lie within half a turn of `from`.
     #[cfg(feature = "plan")]
     pub(crate) fn turn_toward(&self, from: &[f32], q: &mut [f32]) {
-        let continuous = q.iter_mut().enumerate().filter(|&(j, _)| self.wrapping[j]);
-        for (j, v) in continuous {
+        for (j, v) in q.iter_mut().enumerate().filter(|&(j, _)| self.wraps(j)) {
             *v = turned_toward(from[j], *v);
         }
     }
@@ -1552,12 +1548,19 @@ impl Robot {
         nearest.zip(start).map(|(a, b)| (a - b).powi(2)).sum()
     }
 
+    /// Whether a search may join joint `j`'s values a whole turn apart: a continuous joint whose
+    /// turn no routed stop fixes.
+    #[cfg(feature = "plan")]
+    pub(crate) fn wraps(&self, j: usize) -> bool {
+        self.continuous[j] && self.turns[j]
+    }
+
     /// Joint `j` at `goal` as the nearest of [`Robot::goal_variants`] has it: a continuous joint
     /// turned the short way ([`Robot::turn_toward`]), any other at the first of its whole turns
     /// within its limits nearest `start`, or as given where none is.
     #[cfg(feature = "plan")]
     fn nearest_turn(&self, j: usize, start: f32, goal: f32) -> f32 {
-        if self.wrapping[j] {
+        if self.wraps(j) {
             return turned_toward(start, goal);
         }
         let mut nearest = None::<f32>;
@@ -2950,8 +2953,6 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         dof_names,
         lower,
         upper,
-        #[cfg(feature = "plan")]
-        wrapping: continuous.clone(),
         continuous,
         turns,
         limit_tolerance: o.limit_tolerance,
