@@ -192,12 +192,7 @@ pub(crate) fn preflight_conflicts(
             let Goal::Joints(goal) = &p.goal else {
                 continue;
             };
-            ensure_input!(
-                p.world.0 < worlds.len(),
-                "problem {i} asks for world {}, but only {} are uploaded",
-                p.world.0,
-                worlds.len()
-            );
+            worlds.check(p.world, format_args!("problem {i}"))?;
             let scene = on.contact_world(worlds, p.world);
             // If the start itself collides, let `trajopt` report `StartCollides` rather than
             // masking it with a final-pose conflict.

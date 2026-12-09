@@ -1470,7 +1470,7 @@ fn ongoing_straight_retry_enforces_clearance_floor() {
     let mut goal_c0 = s_c1.clone();
     goal_c0[c0[0]] = 1.2;
     let p_carts = PlanProblem {
-        hold: c1.clone(),
+        hold: c1,
         ongoing: Some((src_c1, 0.0)),
         ..PlanProblem::new(&s_c1[..], goal_c0)
     };
@@ -1525,11 +1525,11 @@ fn ongoing_straight_retry_enforces_clearance_floor() {
     let w = d
         .upload(&[World::new(vec![mid_graze]), World::new(vec![end_graze])])
         .unwrap();
-    let mut cp_src = vec![0.0f32, 0.0].repeat(3);
+    let mut cp_src = [0.0f32, 0.0].repeat(3);
     cp_src.extend([0.0, 0.5]);
     cp_src.extend([0.0f32, 1.0].repeat(3));
     let source = Trajectory::time(&robot, &cp_src, &Default::default()).unwrap();
-    let mut cp_line = vec![0.0f32, 0.0].repeat(3);
+    let mut cp_line = [0.0f32, 0.0].repeat(3);
     cp_line.extend([0.6, 0.0]);
     cp_line.extend([1.2f32, 0.0].repeat(3));
     let p_mid = PlanProblem {
@@ -1775,7 +1775,7 @@ fn ongoing_invalid_inputs_return_error_instead_of_panicking() {
     goal[c1[0]] = 0.5;
 
     let base_prob = PlanProblem {
-        hold: c0.clone(),
+        hold: c0,
         ongoing: Some((source, elapsed)),
         ..PlanProblem::new(&st.position[..], goal)
     };
@@ -1785,7 +1785,7 @@ fn ongoing_invalid_inputs_return_error_instead_of_panicking() {
     let err_cpu = crate::plan(
         &d_cpu2,
         &w_cpu,
-        &[base_prob.clone()],
+        std::slice::from_ref(&base_prob),
         &PlanOptions::default(),
     );
     assert!(
@@ -1796,7 +1796,7 @@ fn ongoing_invalid_inputs_return_error_instead_of_panicking() {
         let err_gpu = crate::plan(
             &d_gpu,
             &w_cpu,
-            &[base_prob.clone()],
+            std::slice::from_ref(&base_prob),
             &PlanOptions::default(),
         );
         assert!(
