@@ -636,8 +636,8 @@ pub(crate) fn continue_plans(
                     match answer {
                         Ok(t) => {
                             valid = true;
-                            out.length[ix] = t.sampled_length();
                             out.paths[ix].clear();
+                            out.length[ix] = f32::INFINITY;
                             out.timed[ix] = Some(t);
                             out.valid[ix] = true;
                         }

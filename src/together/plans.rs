@@ -360,7 +360,6 @@ fn problem_bound(
 
 fn record(result: &mut crate::PlanResult, ix: usize, answer: Option<Trajectory>) {
     if let Some(t) = answer {
-        result.length[ix] = t.sampled_length();
         if result.timed.is_empty() {
             result.timed.resize_with(result.paths.len(), || None);
         }

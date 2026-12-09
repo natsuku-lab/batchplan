@@ -410,44 +410,6 @@ impl Trajectory {
         knots
     }
 
-    #[cfg(feature = "plan")]
-    pub(crate) fn sampled_length(&self) -> f32 {
-        let end = self.duration();
-        if end <= 0. {
-            return 0.;
-        }
-        let mut previous = vec![0.; self.dof];
-        let mut current = vec![0.; self.dof];
-        self.position_into(0., &mut previous);
-        let mut length = 0.;
-        if self.remaining.is_none() {
-            let steps = (end / 0.025).ceil().clamp(8., 256.) as usize;
-            let inv = end / steps as f32;
-            for k in 1..=steps {
-                let t = if k == steps { end } else { k as f32 * inv };
-                self.position_into(t, &mut current);
-                length += crate::rrt::distance(&previous, &current);
-                std::mem::swap(&mut previous, &mut current);
-            }
-            return length;
-        }
-        for interval in self.clock_knots().windows(2) {
-            let dt = interval[1] - interval[0];
-            let sub = ((dt / 0.04).ceil() as usize).clamp(1, 8);
-            for k in 1..=sub {
-                let t = if k == sub {
-                    interval[1]
-                } else {
-                    interval[0] + dt * (k as f32 / sub as f32)
-                };
-                self.position_into(t, &mut current);
-                length += crate::rrt::distance(&previous, &current);
-                std::mem::swap(&mut previous, &mut current);
-            }
-        }
-        length
-    }
-
     /// Evaluates only `position` at `t` into `out` (length `self.dof`), bit-identical to
     /// `Trajectory::at(t)`'s position without computing velocity or acceleration.
     pub(crate) fn position_into(&self, t: f32, out: &mut [f32]) {

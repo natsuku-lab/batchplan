@@ -8,9 +8,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-09
+
 ### Changed
 
 - Arms in the `many_arm_weld` search can step aside to a reachable tack pose with zero dwell.
+
+### Fixed
+
+- `Planned.length` measures the spline in `Planned.path`, including for independently timed arms,
+  and is infinite when the path is empty.
 
 ## [0.20.0] - 2026-12-08
 
@@ -1693,7 +1700,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/natsuku-lab/batchplan/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/natsuku-lab/batchplan/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/natsuku-lab/batchplan/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/natsuku-lab/batchplan/compare/v0.18.0...v0.19.0

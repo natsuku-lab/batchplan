@@ -703,6 +703,14 @@ fn paths_planned_from_a_moving_start_run_from_it() {
             ..Default::default()
         };
         let optimized = batchplan::plan(&cpu, &worlds, &moving[..32], &o).unwrap();
+        for index in 0..optimized.iter().len() {
+            assert!(
+                optimized
+                    .seeds(index)
+                    .all(|s| s.path.is_empty() || s.length.is_finite()),
+                "replan {index}: a seed keeps its measured length even if its timing fails"
+            );
+        }
         let kept = (0..optimized.iter().len()).flat_map(|index| {
             (optimized.seeds(index).enumerate())
                 .filter(|(_, planned)| planned.valid)

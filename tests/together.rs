@@ -7,6 +7,59 @@ use batchplan::{
     Timing, Trajectory, World, WorldId, Worlds,
 };
 
+/// Joint-space arc length measured independently from positions along the trajectory.
+fn sampled_length(t: &Trajectory) -> f64 {
+    let q = t.sample(256.).unwrap();
+    let points = q.positions.chunks_exact(q.dof);
+    points
+        .clone()
+        .zip(points.skip(1))
+        .map(|(a, b)| {
+            a.iter()
+                .zip(b)
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .sum()
+}
+
+#[test]
+fn separate_clocks_preserve_the_length_of_the_returned_path() {
+    let robot = common::planar_carts(
+        &[(0., 0.), (0., 2.)],
+        vec!["rail0".into(), "cart0".into(), "cart1".into()],
+    )
+    .unwrap();
+    let start = robot.default_q();
+    let cart = robot.hand_joints(Hand(1));
+    let mut a = start.to_vec();
+    a[cart[0]] = 0.6;
+    a[cart[1]] = 0.14;
+    a[robot.hand_joints(Hand(2))[0]] = 0.025;
+    let mut b = start.to_vec();
+    b[cart[0]] = 0.6183;
+    let goals = [PlanProblem::new(start, a), PlanProblem::new(start, b)];
+    for d in common::devices(&robot) {
+        let w = d.upload(&[World::default()]).unwrap();
+        let plans = batchplan::plan(&d, &w, &goals, &PlanOptions::default()).unwrap();
+        let (a, b) = (plans.at(0).unwrap(), plans.at(1).unwrap());
+        let path = Trajectory::time(&robot, a.path, &Timing::default()).unwrap();
+        let geometry = sampled_length(&path);
+        let executed = sampled_length(a.trajectory.expect("the second cart has its own clock"));
+        assert!(
+            geometry < f64::from(b.length) && f64::from(b.length) < executed,
+            "the alternative lies between the searched and executed lengths"
+        );
+        assert!(
+            (f64::from(a.length) - geometry).abs() < 1e-5 && a.length < b.length,
+            "{}: reported {}, returned path {geometry}, executed {executed}",
+            d.name(),
+            a.length
+        );
+    }
+}
+
 #[test]
 fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
     let robot =
@@ -62,7 +115,12 @@ fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
             "the busy cart crosses the obstacle: {:?}",
             plans.at(0)
         );
-        let t = plans.at(1).unwrap().trajectory.unwrap();
+        let answer = plans.at(1).unwrap();
+        assert!(
+            answer.path.is_empty() && answer.length == f32::INFINITY,
+            "an ongoing motion has no retimable path"
+        );
+        let t = answer.trajectory.unwrap();
         assert_eq!(
             t,
             plans.at(2).unwrap().trajectory.unwrap(),
@@ -295,6 +353,29 @@ fn stop(joints: [f32; 2], dwell: f32) -> Stop {
 }
 
 #[test]
+fn a_round_trips_length_is_independent_of_its_final_dwell() {
+    let robot =
+        common::planar_carts(&[(0., 0.), (0., 2.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let mut start = robot.default_q().to_vec();
+    start[robot.hand_joints(Hand(0))[0]] = 0.25;
+    let trips = [0., 300.].map(|dwell| {
+        let route = vec![stop([0.35, 0.], 0.), stop([0.25, 0.], dwell)];
+        PlanProblem::new(&start[..], Goal::Stops(vec![route, vec![]]))
+    });
+    for d in common::devices(&robot) {
+        let w = d.upload(&[World::default()]).unwrap();
+        let plans = batchplan::plan(&d, &w, &trips, &PlanOptions::default()).unwrap();
+        for answer in plans.iter() {
+            let length = answer.unwrap().length;
+            assert!(
+                (length - 0.2).abs() < 1e-5,
+                "0.1 m out and 0.1 m back, got {length} m"
+            );
+        }
+    }
+}
+
+#[test]
 fn hands_cross_through_their_stops_one_waiting_for_the_other() {
     // Cart 0 crosses the origin upwards and comes back; cart 1 crosses it sideways, once.
     let robot = common::planar_carts(
@@ -319,7 +400,16 @@ fn hands_cross_through_their_stops_one_waiting_for_the_other() {
         let batch = [alone.clone(), plain.clone(), both.clone()];
         let plans = batchplan::plan(&d, &w, &batch, &options).unwrap();
         let single = batchplan::plan(&d, &w, std::slice::from_ref(&both), &options).unwrap();
-        let t = plans.at(2).unwrap().trajectory.unwrap();
+        let answer = plans.at(2).unwrap();
+        let t = answer.trajectory.unwrap();
+        assert_eq!(
+            answer.path, t.control_points,
+            "the schedule supplies the fitted path"
+        );
+        assert!(
+            (f64::from(answer.length) - sampled_length(t)).abs() < 1e-3,
+            "the path length includes the outward and return legs"
+        );
         assert_eq!(
             Some(t),
             single.at(0).unwrap().trajectory,

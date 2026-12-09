@@ -103,6 +103,21 @@ pub(crate) fn checked(
     out.extend_from_slice(&cp[cp.len() - dof..]);
 }
 
+/// The moving sections of a spline. Four equal control points make a constant span whose first
+/// three points end one section and whose last three start the next. A dwell contributes exactly
+/// zero length, however many knots it occupies.
+pub(crate) fn moving_sections(cp: &[f32], dof: usize) -> impl Iterator<Item = &[f32]> {
+    let spans = cp.len() / dof - 3;
+    let rests =
+        (0..spans).filter(move |&s| cp[s * dof..(s + 3) * dof] == cp[(s + 1) * dof..(s + 4) * dof]);
+    let mut start = 0;
+    rests.chain(std::iter::once(spans)).filter_map(move |end| {
+        let from = start;
+        start = end + 1;
+        (from < end).then(|| &cp[from * dof..(end + 3) * dof])
+    })
+}
+
 /// Spans `spans` of the spline sampled as [`checked`] samples them, appended to `out`, with each
 /// span's first sample's index appended to `starts`. The end of the last is left out.
 pub(crate) fn checked_spans(

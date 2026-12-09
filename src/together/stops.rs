@@ -345,7 +345,6 @@ fn plan_stops(
             Ok(fitted) => {
                 let item = pi * seeds;
                 result.valid[item] = true;
-                result.length[item] = fitted.trajectory.sampled_length();
                 result.timed[item] = Some(fitted.trajectory);
             }
             Err(Rejected::Collision(conflict)) => {
