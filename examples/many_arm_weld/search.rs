@@ -2,7 +2,7 @@
 //!
 //! Every leg an arm could take is planned once. Whether a leg of one arm meets a leg or a resting
 //! pose of another is looked up in tables filled once for each pair of arms, so a schedule is
-//! simulated in well under a millisecond and annealing tries tens of thousands. The best few go
+//! scored without calling the planner. The best few go
 //! to `plan`, which times and certifies them, and the shortest is kept.
 //!
 //! Built on the library's public calls only, and on nothing else of the example.
@@ -11,18 +11,14 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use batchplan::rng::Rng;
-use batchplan::{
-    Device, Goal, Hand, PlanOptions, PlanProblem, Stop, Timing, Trajectory, WorldId, Worlds,
-};
+use batchplan::{Device, Goal, Hand, PlanOptions, PlanProblem, Stop, Trajectory, WorldId, Worlds};
 
-/// Seconds between the instants a schedule is simulated at: a leg of an arm's reach takes half a
-/// second to two, five to twenty of them.
+/// A 10 Hz table kept the eight-arm, 40-target search under 30 seconds on the Ryzen AI Max+ 395.
 const TICK: f32 = 0.1;
-/// Ticks either way another arm is taken to be off its simulated timing: `plan` times each leg on
-/// its own clock, a tick finer than the tables.
+/// A sampled arrival can round up by one grid interval. Compare the neighboring rows too.
 const SLACK: usize = 1;
-/// A pose with something nearer than this is passed over where the target has another: `plan`
-/// checks a schedule continuously, and cannot certify an arm resting closer than that resolves.
+/// Prefer up to 1 mm of clearance. In an eight-arm weld a pose 0.066 mm from an obstacle
+/// prevented certification. Where every pose is closer, use the one with the most room.
 const CLEAR: f32 = 0.001;
 /// Annealing starts at this many ticks of temperature and ends at a fiftieth of it: a move that
 /// costs two seconds is taken about one time in three at first, and none that costs a tick at the
@@ -94,8 +90,9 @@ pub struct Found {
 }
 
 struct Leg {
-    /// The arm's joints at each tick from the lower node to the higher, the last row the end.
-    rows: Vec<f32>,
+    /// Location of the low-to-high samples in the arm's table, including both ends.
+    first: usize,
+    ticks: usize,
     /// The path `plan` returned, in the arm's joints.
     path: Vec<f32>,
 }
@@ -109,6 +106,7 @@ struct Arm {
     target: Vec<usize>,
     dwell: Vec<usize>,
     node: Vec<Option<usize>>,
+    rows: Vec<f32>,
     legs: Vec<Leg>,
     /// The leg between two nodes, the lower first: `leg[i * nodes + j]`.
     leg: Vec<Option<usize>>,
@@ -121,24 +119,24 @@ impl Arm {
 
     fn ticks(&self, i: usize, j: usize) -> Option<usize> {
         let leg = &self.legs[self.leg(i, j)?];
-        Some(leg.rows.len() / self.joints.len() - 1)
+        Some(leg.ticks)
+    }
+
+    fn row(&self, from: usize, to: usize, tick: usize) -> usize {
+        let leg = &self.legs[self.leg(from, to).expect("a simulated leg")];
+        leg.first + if from < to { tick } else { leg.ticks - tick }
     }
 }
 
-/// What two arms do to one another: for the leg or the node of each, where its answers start in
-/// `hits`, one for each tick of the first's leg and, within it, of the second's.
+/// Collision for every pair of sampled configurations. Resting nodes are the first rows.
 struct Pair {
-    legs: Vec<usize>,
-    /// A leg of the first against a node of the second, and of the second against the first's.
-    resting: [Vec<usize>; 2],
+    width: usize,
     hits: Vec<bool>,
 }
 
 struct Tables {
     arms: Vec<Arm>,
-    /// The pair of two arms, the lower first, where they can reach one another.
-    pair: Vec<Option<usize>>,
-    pairs: Vec<Pair>,
+    pairs: Vec<Option<Pair>>,
 }
 
 /// One leg of a simulated schedule: the ticks it starts and ends at, and its nodes.
@@ -164,89 +162,49 @@ struct Simulated {
     stuck: Vec<(usize, usize)>,
 }
 
+impl Pair {
+    fn collides(&self, a: usize, row: usize, b: usize, col: usize) -> bool {
+        self.hits[if a < b {
+            row * self.width + col
+        } else {
+            col * self.width + row
+        }]
+    }
+}
+
 impl Tables {
-    /// Whether arm `a`'s leg from `i` to `j`, `k` ticks in, meets arm `b` at its node `n`.
-    fn meets_resting(
-        &self,
-        a: usize,
-        (i, j, k): (usize, usize, usize),
-        b: usize,
-        n: usize,
-    ) -> bool {
-        let (arms, lower) = (self.arms.len(), a.min(b));
-        let Some(pair) = self.pair[lower * arms + a.max(b)] else {
-            return false;
-        };
-        let pair = &self.pairs[pair];
-        let (arm, leg) = (
-            &self.arms[a],
-            self.arms[a].leg(i, j).expect("a simulated leg"),
-        );
-        let ticks = arm.legs[leg].rows.len() / arm.joints.len();
-        let at = pair.resting[usize::from(a != lower)][leg * self.arms[b].nodes.len() + n];
-        pair.hits[at + if i < j { k } else { ticks - 1 - k }]
+    fn pair(&self, a: usize, b: usize) -> Option<&Pair> {
+        self.pairs[a.min(b) * self.arms.len() + a.max(b)].as_ref()
     }
 
-    /// Whether arm `a`'s leg, `k` ticks in, meets arm `b`'s, `k2` ticks in.
-    fn meets_moving(
-        &self,
-        a: usize,
-        (i, j, k): (usize, usize, usize),
-        b: usize,
-        (i2, j2, k2): (usize, usize, usize),
-    ) -> bool {
-        if a > b {
-            return self.meets_moving(b, (i2, j2, k2), a, (i, j, k));
-        }
-        let Some(pair) = self.pair[a * self.arms.len() + b] else {
-            return false;
-        };
-        let pair = &self.pairs[pair];
-        let (first, second) = (&self.arms[a], &self.arms[b]);
-        let (la, lb) = (
-            first.leg(i, j).expect("a simulated leg"),
-            second.leg(i2, j2).expect("a simulated leg"),
-        );
-        let ma = first.legs[la].rows.len() / first.joints.len();
-        let mb = second.legs[lb].rows.len() / second.joints.len();
-        let x = if i < j { k } else { ma - 1 - k };
-        let y = if i2 < j2 { k2 } else { mb - 1 - k2 };
-        pair.hits[pair.legs[la * second.legs.len() + lb] + x * mb + y]
-    }
-
-    /// Whether arm `a` may leave node `i` for `j` at tick `start`, given what is simulated so far.
+    /// A move and its arrival must clear everything already accepted, including a longer
+    /// motion whose end comes after the new arrival.
     fn leave(&self, runs: &[Vec<Run>], a: usize, i: usize, j: usize, start: usize) -> Leave {
-        let ticks = self.arms[a].ticks(i, j).expect("a simulated leg");
+        let arm = &self.arms[a];
+        let ticks = arm.ticks(i, j).expect("a simulated leg");
         for (b, other) in runs.iter().enumerate() {
-            if b == a {
+            let Some(pair) = self.pair(a, b) else {
                 continue;
-            }
-            for k in (0..=ticks).rev() {
-                for late in 0..=2 * SLACK {
-                    let Some(tick) = (start + k + late).checked_sub(SLACK) else {
-                        continue;
-                    };
-                    let mut node = 0;
-                    let mut moving = None;
-                    for run in other {
-                        if tick < run.start {
-                            break;
+            };
+            let end = other.last().map_or(0, |r| r.end);
+            for k in (0..=ticks.max(end.saturating_sub(start))).rev() {
+                let row = arm.row(i, j, k.min(ticks));
+                let now = start + k;
+                for t in now.saturating_sub(SLACK)..=now + SLACK {
+                    let run = other.iter().rev().find(|r| r.start <= t);
+                    let col = run.map_or(0, |r| {
+                        if t >= r.end {
+                            r.to
+                        } else {
+                            self.arms[b].row(r.from, r.to, t - r.start)
                         }
-                        if tick < run.end {
-                            moving = Some((run.from, run.to, tick - run.start));
-                            break;
-                        }
-                        node = run.to;
-                    }
-                    match moving {
-                        Some(leg) if self.meets_moving(a, (i, j, k), b, leg) => {
-                            return Leave::Later;
-                        }
-                        None if self.meets_resting(a, (i, j, k), b, node) => {
-                            let done = other.last().is_none_or(|run| tick >= run.end);
-                            return if done { Leave::After(b) } else { Leave::Later };
-                        }
-                        Some(_) | None => {}
+                    });
+                    if pair.collides(a, row, b, col) {
+                        return if t >= end {
+                            Leave::After(b)
+                        } else {
+                            Leave::Later
+                        };
                     }
                 }
             }
@@ -297,8 +255,15 @@ impl Tables {
                         continue;
                     };
                     let blocked = |b: usize| {
-                        let meets = |n| (0..=ticks).any(|k| self.meets_resting(a, (i, j, k), b, n));
-                        b != a && (0..self.arms[b].nodes.len()).all(meets)
+                        let Some(pair) = self.pair(a, b) else {
+                            return false;
+                        };
+                        (0..self.arms[b].nodes.len()).all(|n| {
+                            (0..=ticks).any(|k| {
+                                let row = self.arms[a].row(i, j, k);
+                                pair.collides(a, row, b, n)
+                            })
+                        })
                     };
                     if (0..self.arms.len()).any(blocked) {
                         self.arms[a].leg[i * nodes + j] = None;
@@ -336,8 +301,6 @@ impl Tables {
             Ok(travel) => travel,
             Err(cost) => return dead(cost, vec![]),
         };
-        let mut done = vec![0; arms];
-        let mut at = vec![0; arms];
         let mut ready = vec![0; arms];
         let mut waits: Vec<Option<(usize, usize)>> = vec![None; arms];
         let mut runs: Vec<Vec<Run>> = (0..arms).map(|_| Vec::new()).collect();
@@ -345,7 +308,7 @@ impl Tables {
         let mut now = 0;
         while legs > 0 {
             let mut order: Vec<_> = (0..arms)
-                .filter(|&a| done[a] < whole[a].len() && ready[a] <= now)
+                .filter(|&a| runs[a].len() < whole[a].len() && ready[a] <= now)
                 .collect();
             order.sort_by_key(|&a| std::cmp::Reverse(left[a]));
             let mut moved = false;
@@ -354,7 +317,10 @@ impl Tables {
                 if waits[a].is_some_and(|(b, legs)| runs[b].len() == legs) {
                     continue;
                 }
-                let (from, to) = (at[a], whole[a][done[a]]);
+                let (from, to) = (
+                    runs[a].last().map_or(0, |run| run.to),
+                    whole[a][runs[a].len()],
+                );
                 let leave = self.leave(&runs, a, from, to, now);
                 waits[a] = match leave {
                     Leave::After(b) => Some((b, runs[b].len())),
@@ -369,8 +335,6 @@ impl Tables {
                         from,
                         to,
                     });
-                    at[a] = to;
-                    done[a] += 1;
                     left[a] -= rest;
                     ready[a] = now + rest;
                     legs -= 1;
@@ -381,63 +345,18 @@ impl Tables {
                 // Every arm rests and none may leave: each waits for one that never moves.
                 let mut stuck = Vec::new();
                 for (b, _) in waits.iter().flatten() {
-                    if done[*b] > 0 && !stuck.contains(&(*b, done[*b])) {
-                        stuck.push((*b, done[*b]));
+                    if !runs[*b].is_empty() && !stuck.contains(&(*b, runs[*b].len())) {
+                        stuck.push((*b, runs[*b].len()));
                     }
                 }
-                if std::env::var_os("TRACE_DEADLOCK").is_some() {
-                    // TRACE
-                    eprintln!("deadlock at tick {now}, {legs} legs left"); // TRACE
-                    for a in 0..arms {
-                        // TRACE
-                        let next = whole[a].get(done[a]); // TRACE
-                        let why = next.map(|&to| match self.leave(&runs, a, at[a], to, now) {
-                            Leave::Now => "free".to_string(),
-                            Leave::Later => "later".to_string(),
-                            Leave::After(b) => format!("after arm {b} at its node {}", at[b]),
-                        }); // TRACE
-                        eprintln!(
-                            " arm {a} at node {}, {} of {} done, wants {next:?}: {why:?}; nodes {}",
-                            at[a],
-                            done[a],
-                            whole[a].len(),
-                            self.arms[a].nodes.len()
-                        ); // TRACE
-                        if let Some(&to) = next {
-                            let ticks = self.arms[a].ticks(at[a], to).unwrap();
-                            for b in 0..arms {
-                                if b != a {
-                                    let nodes = self.arms[b].nodes.len(); // TRACE
-                                    let clear: Vec<usize> = (0..nodes)
-                                        .filter(|&n| {
-                                            (0..=ticks).all(|k| {
-                                                !self.meets_resting(a, (at[a], to, k), b, n)
-                                            })
-                                        })
-                                        .collect(); // TRACE
-                                    if clear.len() < nodes {
-                                        eprintln!(
-                                            "   its leg is clear of arm {b} resting at {clear:?} of {nodes} nodes"
-                                        );
-                                    }
-                                }
-                            }
-                        } // TRACE
-                    } // TRACE
-                } // TRACE
                 #[expect(clippy::cast_precision_loss, reason = "a few hundred legs at most")]
                 return dead(DEADLOCK + 1000.0 * legs as f64, stuck);
             }
             now += 1;
         }
-        let ends: Vec<usize> = runs
-            .iter()
-            .zip(&self.arms)
-            .map(|(runs, arm)| runs.last().map_or(0, |run| run.end + arm.dwell[run.to]))
-            .collect();
         Simulated {
-            cost: cost(&ends),
-            ticks: ends.iter().copied().max().unwrap_or(0),
+            cost: cost(&ready),
+            ticks: ready.iter().copied().max().unwrap_or(0),
             stuck: vec![],
         }
     }
@@ -544,16 +463,16 @@ type Poses = Vec<Vec<Vec<Vec<f32>>>>;
 fn nodes(cell: &Cell, start: &[f32], targets: &[Target], poses: &Poses) -> Result<Vec<Arm>> {
     let robot = cell.all.device.robot();
     let mut arms = Vec::with_capacity(robot.hands());
-    for a in 0..robot.hands() {
+    for (a, &alone) in cell.alone.iter().enumerate() {
         let joints = robot.hand_joints(Hand(a));
         let own: Vec<f32> = joints.iter().map(|&j| start[j]).collect();
-        let alone = cell.alone[a];
         let mut arm = Arm {
             joints,
             nodes: vec![own],
             target: vec![usize::MAX],
             dwell: vec![0],
             node: vec![None; targets.len()],
+            rows: vec![],
             legs: vec![],
             leg: vec![],
         };
@@ -566,20 +485,17 @@ fn nodes(cell: &Cell, start: &[f32], targets: &[Target], poses: &Poses) -> Resul
             }
             let flat: Vec<f32> = all.iter().flatten().copied().collect();
             let worlds = vec![alone.world; all.len()];
-            let near = alone
-                .device
-                .contacts(alone.worlds, &worlds, &flat, CLEAR, &[])?;
-            let clear: Vec<&Vec<f32>> = all
+            let gaps = alone.device.clearance(alone.worlds, &worlds, &flat, &[])?;
+            let gaps: Vec<_> = gaps
                 .iter()
-                .zip(&near)
-                .filter(|(_, c)| c.is_empty())
-                .map(|(q, _)| q)
+                .map(|g| g.world.min(g.self_collision).min(CLEAR))
                 .collect();
-            let kept = if clear.is_empty() {
-                all.iter().collect()
-            } else {
-                clear
-            };
+            let best = gaps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let kept: Vec<_> = all
+                .iter()
+                .zip(gaps)
+                .filter_map(|(q, g)| (g == best).then_some(q))
+                .collect();
             // The pose nearest the start first.
             let first = kept
                 .iter()
@@ -594,11 +510,10 @@ fn nodes(cell: &Cell, start: &[f32], targets: &[Target], poses: &Poses) -> Resul
                 clippy::cast_sign_loss,
                 reason = "a dwell is checked finite and not negative"
             )]
-            arm.dwell
-                .push((target.dwell / TICK - 1e-3).ceil().max(0.0) as usize);
+            arm.dwell.push((target.dwell / TICK).ceil() as usize);
             kept_poses.push(kept);
         }
-        // Then, twice over, each target's pose nearest on average to the arm's other nodes.
+        // Two coordinate-descent passes over the poses in the 30-episode weld comparison.
         for _ in 0..2 {
             for i in 1..arm.nodes.len() {
                 let far = |q: &Vec<f32>| -> f32 {
@@ -614,12 +529,7 @@ fn nodes(cell: &Cell, start: &[f32], targets: &[Target], poses: &Poses) -> Resul
         }
         arms.push(arm);
     }
-    for (t, target) in targets.iter().enumerate() {
-        ensure!(
-            target.dwell.is_finite() && target.dwell >= 0.0,
-            "target {t}: dwell {}",
-            target.dwell
-        );
+    for t in 0..targets.len() {
         ensure!(
             arms.iter().any(|arm| arm.node[t].is_some()),
             "no arm reaches target {t}"
@@ -738,22 +648,42 @@ fn legs(
             }
         }
     }
-    for arm in arms.iter_mut() {
-        arm.leg = vec![None; arm.nodes.len() * arm.nodes.len()];
-    }
     let mut count = 0;
-    for (&(a, i, j), path) in index.iter().zip(paths) {
-        let Some(path) = path else { continue };
-        let Ok(timed) = Trajectory::time(cell.alone[a].device.robot(), &path, &Timing::default())
-        else {
-            continue;
-        };
-        let arm = &mut arms[a];
-        let mut rows = timed.sample(1.0 / TICK)?.positions;
-        rows.extend_from_slice(&arm.nodes[j]);
-        arm.leg[i * arm.nodes.len() + j] = Some(arm.legs.len());
-        arm.legs.push(Leg { rows, path });
-        count += 1;
+    for (a, arm) in arms.iter_mut().enumerate() {
+        let alone = cell.alone[a];
+        let mut problems = Vec::new();
+        let mut routed = Vec::new();
+        arm.rows = arm.nodes.concat();
+        arm.leg = vec![None; arm.nodes.len().pow(2)];
+        for (&(owner, i, j), path) in index.iter().zip(&mut paths) {
+            if owner != a {
+                continue;
+            }
+            let Some(path) = path.take() else { continue };
+            let stop = Stop {
+                joints: arm.nodes[j].clone(),
+                dwell: 0.0,
+                path: Some(path.clone()),
+            };
+            problems.push(PlanProblem {
+                world: alone.world,
+                ..PlanProblem::new(&arm.nodes[i][..], Goal::Stops(vec![vec![stop]]))
+            });
+            routed.push((i, j, path));
+        }
+        let result = batchplan::plan(alone.device, alone.worlds, &problems, options)?;
+        for ((i, j, path), answer) in routed.into_iter().zip(result.iter()) {
+            let Some(timed) = answer.ok().and_then(|p| p.trajectory) else {
+                continue;
+            };
+            let rows = timed.sample(1.0 / TICK)?.positions;
+            let first = arm.rows.len() / arm.joints.len();
+            let ticks = rows.len() / arm.joints.len() - 1;
+            arm.rows.extend(rows);
+            arm.leg[i * arm.nodes.len() + j] = Some(arm.legs.len());
+            arm.legs.push(Leg { first, ticks, path });
+            count += 1;
+        }
     }
     Ok((count, lone))
 }
@@ -761,85 +691,46 @@ fn legs(
 /// Fills the tables of every pair of arms: each leg of one against each node and each leg of the
 /// other, tick by tick, a million configurations of the two a call.
 fn tables(cell: &Cell, arms: Vec<Arm>) -> Result<Tables> {
-    let mut pair = vec![None; arms.len() * arms.len()];
-    let mut pairs = Vec::with_capacity(cell.pairs.len());
+    let mut pairs: Vec<_> = (0..arms.len().pow(2)).map(|_| None).collect();
     for &((a, b), two) in &cell.pairs {
         ensure!(a < b && b < arms.len(), "a pair of arms {a} and {b}");
         let robot = two.device.robot();
-        let n = robot.dof();
-        let joints = [robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1))];
-        let (first, second) = (&arms[a], &arms[b]);
-        let (da, db) = (first.joints.len(), second.joints.len());
-        let mut q: Vec<f32> = Vec::new();
-        let mut hits = Vec::new();
-        let flush = |q: &mut Vec<f32>, hits: &mut Vec<bool>| -> Result<()> {
-            let worlds = vec![two.world; q.len() / n];
-            let gaps = two.device.clearance(two.worlds, &worlds, q, &[])?;
-            hits.extend(gaps.iter().map(|gap| gap.self_collision < 0.0));
-            q.clear();
-            Ok(())
-        };
-        let put = |q: &mut Vec<f32>, hits: &mut Vec<bool>, qa: &[f32], qb: &[f32]| -> Result<()> {
-            let at = q.len();
-            q.extend_from_slice(robot.default_q());
-            for (&j, &v) in joints[0].iter().zip(qa).chain(joints[1].iter().zip(qb)) {
-                q[at + j] = v;
-            }
-            if q.len() >= 1_000_000 * n {
-                flush(q, hits)?;
-            }
-            Ok(())
-        };
-        let mut starts = 0;
-        let mut resting = [Vec::new(), Vec::new()];
-        for leg in &first.legs {
-            for node in &second.nodes {
-                resting[0].push(starts);
-                for qa in leg.rows.chunks_exact(da) {
-                    put(&mut q, &mut hits, qa, node)?;
+        let (ja, jb) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
+        let width = arms[b].rows.len() / jb.len();
+        let count = arms[a].rows.len() / ja.len() * width;
+        let mut hits = Vec::with_capacity(count);
+        // Up to 56 MB of joint values for two seven-joint arms. One row per call spent
+        // 7.7 s building the eight-arm tables on the Ryzen AI Max+ 395.
+        for first in (0..count).step_by(1_000_000) {
+            let size = (count - first).min(1_000_000);
+            let mut q = robot.default_q().repeat(size);
+            for (i, row) in q.chunks_exact_mut(robot.dof()).enumerate() {
+                let x = (first + i) / width * ja.len();
+                let y = (first + i) % width * jb.len();
+                for (&j, &v) in ja
+                    .iter()
+                    .zip(&arms[a].rows[x..])
+                    .chain(jb.iter().zip(&arms[b].rows[y..]))
+                {
+                    row[j] = v;
                 }
-                starts += leg.rows.len() / da;
             }
+            let gaps = two
+                .device
+                .clearance(two.worlds, &vec![two.world; size], &q, &[])?;
+            hits.extend(gaps.iter().map(|g| g.self_collision < 0.0));
         }
-        for leg in &second.legs {
-            for node in &first.nodes {
-                resting[1].push(starts);
-                for qb in leg.rows.chunks_exact(db) {
-                    put(&mut q, &mut hits, node, qb)?;
-                }
-                starts += leg.rows.len() / db;
-            }
-        }
-        let mut legs = Vec::with_capacity(first.legs.len() * second.legs.len());
-        for one in &first.legs {
-            for other in &second.legs {
-                legs.push(starts);
-                for qa in one.rows.chunks_exact(da) {
-                    for qb in other.rows.chunks_exact(db) {
-                        put(&mut q, &mut hits, qa, qb)?;
-                    }
-                }
-                starts += (one.rows.len() / da) * (other.rows.len() / db);
-            }
-        }
-        flush(&mut q, &mut hits)?;
-        pair[a * arms.len() + b] = Some(pairs.len());
-        pairs.push(Pair {
-            legs,
-            resting,
-            hits,
-        });
+        pairs[a * arms.len() + b] = Some(Pair { width, hits });
     }
-    Ok(Tables { arms, pair, pairs })
+    Ok(Tables { arms, pairs })
 }
 
 /// Anneals the sequences on simulated schedules, from the same start on each chain. Returns each
 /// chain's improvements, with their costs.
 fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Vec<Vec<usize>>)> {
-    /// The share of changes that try a step aside, and the improvements a chain keeps: its last
-    /// dozen, of which `plan` is handed the best.
+    // Five percent step-aside proposals in the 30-episode weld comparison.
     const ASIDE: f32 = 0.05;
-    const KEPT: usize = 12;
+
     let chain = |seed: u64| {
         let mut rng = Rng::new(seed);
         let mut now = from.to_vec();
@@ -858,7 +749,7 @@ fn anneal(tables: &Tables, from: &[Vec<usize>], effort: &Effort) -> Vec<(f64, Ve
                 if cost < best {
                     best = cost;
                     kept.push((cost, now.clone()));
-                    if kept.len() > KEPT {
+                    if kept.len() > effort.certified {
                         kept.remove(0);
                     }
                 }
@@ -926,8 +817,18 @@ pub fn search(
     effort: &Effort,
 ) -> Result<Found> {
     ensure!(!targets.is_empty(), "no targets");
+    let robot = cell.all.device.robot();
+    ensure!(
+        cell.alone.len() == robot.hands() && start.len() == robot.dof(),
+        "the start and arm scenes must match the assembled robot"
+    );
+    for (t, target) in targets.iter().enumerate() {
+        ensure!(
+            target.poses.len() == robot.hands() && target.dwell.is_finite() && target.dwell >= 0.0,
+            "target {t} needs poses per arm and a finite nonnegative dwell"
+        );
+    }
     let mut seconds = [0.0; 4];
-    let clock = Instant::now();
     let mut poses: Poses = targets.iter().map(|t| t.poses.clone()).collect();
     let mut again = false;
     let (tables, planned) = loop {
@@ -981,15 +882,6 @@ pub fn search(
         }
     }
     let mut found = anneal(&tables, &best.1, effort);
-    if std::env::var_os("TRACE_DEADLOCK").is_some() {
-        // TRACE
-        let least = found
-            .iter()
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .expect("one"); // TRACE
-        eprintln!("least cost {}: {:?}", least.0, least.1); // TRACE
-        tables.simulate(&least.1, effort.home); // TRACE
-    } // TRACE
     found.retain(|(cost, _)| *cost < DEADLOCK);
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
     found.dedup_by(|a, b| a.1 == b.1);

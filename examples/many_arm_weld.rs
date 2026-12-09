@@ -1,7 +1,7 @@
 //! Five reBot B601 arms tack-weld an inclined bicycle frame. Each arm leaves its rest pose, stops
 //! at its tacks for their dwells and returns. Which arm takes which tack, and in which order, is
-//! searched in `many_arm_weld/search.rs` on tables of the legs, each planned once; `plan` times
-//! and certifies the stops it finds ([`Goal::Stops`]), and the finished motion is replayed at 5 ms.
+//! searched in `many_arm_weld/search.rs` using tables of the planned legs. `plan` times and
+//! certifies the stops it finds ([`batchplan::Goal::Stops`]), and the motion is replayed at 5 ms.
 //!
 //!   scripts/fetch_rebot.sh
 //!   scripts/fetch_bicycle_frame.sh
@@ -447,8 +447,9 @@ fn main() -> Result<()> {
     let mut seed = DEMO_SEED;
     let mut cpu = false;
     let mut reaching = false;
-    // Enough for the five-arm cell's schedule to stop improving, and a second of search.
-    let mut schedules = 20_000;
+    // On ten four-arm, 40-target welds, 200,000 schedules per chain brought both mean and
+    // median makespan below the published 16.56 s. See docs/benchmarks.md.
+    let mut schedules = 200_000;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -526,7 +527,7 @@ fn main() -> Result<()> {
         moves: 400_000,
         schedules,
         chains: 8,
-        certified: 4,
+        certified: 8,
         seed,
     };
     let found = search::search(&cell, robot.default_q(), &targets, &options, &effort)?;
@@ -537,15 +538,27 @@ fn main() -> Result<()> {
         "the schedule collides on replay"
     );
     for (arm, (order, stops)) in found.order.iter().zip(&found.stops).enumerate() {
-        let mut q = robot.default_q().to_vec();
+        let mut rows = samples.positions.chunks_exact(robot.dof()).enumerate();
+        let mut tacks = Vec::new();
         for (&tack, stop) in order
             .iter()
             .zip(stops.iter().filter(|stop| stop.dwell > 0.0))
         {
-            for (&j, &v) in check.chains[arm].iter().zip(&stop.joints) {
-                q[j] = v;
-            }
-            let tip = robot.ee_pose(&q, Hand(arm));
+            let (k, q) = rows
+                .find(|(_, q)| {
+                    check.chains[arm]
+                        .iter()
+                        .zip(&stop.joints)
+                        .all(|(&j, &v)| q[j] == v)
+                })
+                .with_context(|| format!("arm {} never rested at tack {}", arm + 1, tack + 1))?;
+            let tip = robot.ee_pose(q, Hand(arm));
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "the sample index in a short weld"
+            )]
+            let arrival = k as f32 * samples.dt;
+            tacks.push(format!("{} at {arrival:.3} s", tack + 1));
             ensure!(
                 (tip.position + tip.rotation * Vec3::Z * STANDOFF).distance(points[tack]) < 0.001,
                 "arm {} misses tack {}",
@@ -553,7 +566,6 @@ fn main() -> Result<()> {
                 tack + 1
             );
         }
-        let tacks: Vec<_> = order.iter().map(|tack| (tack + 1).to_string()).collect();
         println!("arm {}: tacks {}", arm + 1, tacks.join(", "));
     }
     let [legs, tables, anneal, certify] = found.seconds;
@@ -575,6 +587,69 @@ fn main() -> Result<()> {
     println!(
         "Whole schedule clear at 5 ms ({} samples)",
         samples.positions.len() / robot.dof()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "common/mod.rs"]
+mod common;
+
+#[test]
+fn an_arriving_cart_waits_for_a_longer_move_to_cross_its_stop() -> Result<()> {
+    let bases = [(0.0, 0.0), (1.05, 0.3)];
+    let robot = common::planar_carts(&bases, vec!["cart0".into(), "cart1".into()])?;
+    let all = Cell::new(Device::cpu(&robot)?, &World::default())?;
+    let one = common::planar_carts(&bases[..1], vec!["cart0".into()])?;
+    let one = Cell::new(Device::cpu(&one)?, &World::default())?;
+    let cell = search::Cell {
+        all: all.scene(),
+        alone: vec![one.scene(); 2],
+        pairs: vec![((0, 1), all.scene())],
+    };
+    // The first cart passes the second's stop after the second could already be resting there.
+    let targets = [
+        search::Target {
+            poses: vec![vec![vec![1.4, 0.]], vec![]],
+            dwell: 0.0,
+        },
+        search::Target {
+            poses: vec![vec![], vec![vec![0., -0.3]]],
+            dwell: 0.5,
+        },
+    ];
+    let effort = search::Effort {
+        moves: 0,
+        schedules: 0,
+        chains: 1,
+        certified: 1,
+        home: false,
+        seed: 1,
+    };
+    let found = search::search(
+        &cell,
+        robot.default_q(),
+        &targets,
+        &PlanOptions::default(),
+        &effort,
+    )?;
+    let clock = found.trajectory.duration();
+    let alone = search::search(
+        &cell,
+        robot.default_q(),
+        &targets[..1],
+        &PlanOptions::default(),
+        &effort,
+    )?;
+    assert!(
+        clock > alone.trajectory.duration() + 0.2,
+        "parking across the long move delays the second cart's dwell"
+    );
+    assert!(
+        found.simulated > alone.simulated + 0.2,
+        "the search must predict the wait when ranking schedules: {} s with both carts, {} s with one",
+        found.simulated,
+        alone.simulated
     );
     Ok(())
 }
