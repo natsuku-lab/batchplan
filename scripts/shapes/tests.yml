@@ -38,3 +38,16 @@ ignores:
   - examples/common/**
 rule:
   pattern: $RNG.range($R.lower()[$J], $R.upper()[$J])
+---
+id: test-only-fit-entry-point
+language: rust
+severity: error
+message: Build jobs and call the same fitter as the planner.
+files:
+  - src/together/fit.rs
+rule:
+  kind: function_item
+  has:
+    kind: parameter
+    regex: '&\s*\[\s*Together\s*\]'
+    stopBy: end
