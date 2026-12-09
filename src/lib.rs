@@ -177,7 +177,7 @@ pub use tool_path::{
     Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathStop, follow,
 };
 #[cfg(feature = "plan")]
-pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, Planned, plan};
+pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, Planned, Stop, plan};
 pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, StartMotion, WorldId};
 pub use world::{Body, Bounds, Distance, Obstacle, Shape, Touch, World};
 

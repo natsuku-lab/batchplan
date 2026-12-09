@@ -3,8 +3,8 @@
 mod common;
 
 use batchplan::{
-    Device, Hand, JointState, PlanFailure, PlanOptions, PlanProblem, Timing, Trajectory, World,
-    WorldId,
+    Device, Goal, Hand, JointState, Obstacle, PlanFailure, PlanOptions, PlanProblem, Robot, Stop,
+    Timing, Trajectory, World, WorldId, Worlds,
 };
 
 #[test]
@@ -246,4 +246,252 @@ fn a_goal_occupied_at_release_clears_on_the_running_arms_clock() {
         (1., 1.),
         "both commands finish"
     );
+}
+
+/// The schedule every 2 ms: positions and velocities, checked free of contact on the way.
+fn replay(d: &Device, w: &Worlds, world: WorldId, t: &Trajectory) -> Vec<JointState> {
+    let n = d.robot().dof();
+    let count = (t.duration() / 0.002).ceil() as usize + 1;
+    let mut states = vec![JointState::new(n); count];
+    let mut q = Vec::with_capacity(count * n);
+    for (k, state) in states.iter_mut().enumerate() {
+        t.at(k as f32 * 0.002, state);
+        q.extend_from_slice(&state.position);
+    }
+    let contacts = d.contacts(w, &vec![world; count], &q, 0., &[]).unwrap();
+    let hit = contacts.iter().position(|c| !c.is_empty());
+    assert_eq!(hit, None, "the schedule stays free of contact");
+    states
+}
+
+/// The samples at which `hand` rests at `stop`: the first and how many, in order of the stops.
+fn rests(robot: &Robot, states: &[JointState], hand: Hand, stops: &[Stop]) -> Vec<(usize, usize)> {
+    let joints = robot.hand_joints(hand);
+    let at = |state: &JointState, stop: &Stop| {
+        let near = |(&j, &v): (&usize, &f32)| {
+            (state.position[j] - v).abs() < 1e-5 && state.velocity[j].abs() < 1e-4
+        };
+        joints.iter().zip(&stop.joints).all(near)
+    };
+    let mut from = 0;
+    let mut found = Vec::new();
+    for stop in stops {
+        let first = (from..states.len())
+            .find(|&k| at(&states[k], stop))
+            .expect("the hand reaches each stop after the one before it");
+        let count = states[first..].iter().take_while(|s| at(s, stop)).count();
+        found.push((first, count));
+        from = first + count;
+    }
+    found
+}
+
+fn stop(joints: [f32; 2], dwell: f32) -> Stop {
+    Stop {
+        joints: joints.to_vec(),
+        dwell,
+        path: None,
+    }
+}
+
+#[test]
+fn hands_cross_through_their_stops_one_waiting_for_the_other() {
+    // Cart 0 crosses the origin upwards and comes back; cart 1 crosses it sideways, once.
+    let robot = common::planar_carts(
+        &[(0., -0.5), (-0.5, 0.)],
+        vec!["cart0".into(), "cart1".into()],
+    )
+    .unwrap();
+    let start = robot.default_q();
+    let routes = vec![
+        vec![stop([0., 1.], 0.3), stop([0., 0.], 0.)],
+        vec![stop([1., 0.], 0.2)],
+    ];
+    let both = PlanProblem::new(start, Goal::Stops(routes.clone()));
+    let mut apart = start.to_vec();
+    apart[robot.hand_joints(Hand(1))[1]] = 0.4;
+    let plain = PlanProblem::new(start, apart.clone());
+    let alone = PlanProblem::new(start, Goal::Stops(vec![routes[0].clone(), vec![]]));
+    let mut answers = Vec::new();
+    for d in common::devices(&robot) {
+        let w = d.upload(&[World::default()]).unwrap();
+        let options = PlanOptions::default();
+        let batch = [alone.clone(), plain.clone(), both.clone()];
+        let plans = batchplan::plan(&d, &w, &batch, &options).unwrap();
+        let single = batchplan::plan(&d, &w, std::slice::from_ref(&both), &options).unwrap();
+        let t = plans.at(2).unwrap().trajectory.unwrap();
+        assert_eq!(
+            Some(t),
+            single.at(0).unwrap().trajectory,
+            "a schedule does not depend on the batch around it"
+        );
+        assert!(
+            plans.at(1).unwrap().path.ends_with(&apart),
+            "an ordinary problem in the same batch keeps its answer"
+        );
+        let states = replay(&d, &w, WorldId(0), t);
+        let first = rests(&robot, &states, Hand(0), &routes[0]);
+        let second = rests(&robot, &states, Hand(1), &routes[1]);
+        assert!(
+            first[0].1 >= 150 && second[0].1 >= 100,
+            "each hand rests for its stop's dwell: {first:?} {second:?}"
+        );
+        // Both leaving at once meet at the origin. Cart 0 has two legs left, so cart 1 waits.
+        let unhindered = plans.at(0).unwrap().trajectory.unwrap();
+        let lone = rests(
+            &robot,
+            &replay(&d, &w, WorldId(0), unhindered),
+            Hand(0),
+            &routes[0],
+        );
+        assert_eq!(
+            first[0].0, lone[0].0,
+            "the hand with more left to do leaves at once"
+        );
+        assert!(
+            second[0].0 > first[0].0 + 50,
+            "the other waits for it to pass: {} then {}",
+            first[0].0,
+            second[0].0
+        );
+        answers.push(t.clone());
+    }
+    if let [cpu, gpu] = &answers[..] {
+        assert_eq!(cpu, gpu, "both devices time one schedule");
+    }
+}
+
+#[test]
+fn a_curved_leg_keeps_its_own_fastest_timing() {
+    let robot = common::planar_carts(&[(0., 0.)], vec!["cart0".into()]).unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let wall = Obstacle::sphere(glam::Vec3::X * 0.5, 0.2);
+    let w = d.upload(&[World::new(vec![wall])]).unwrap();
+    let start = robot.default_q();
+    let options = PlanOptions::default();
+    let leg = batchplan::plan(&d, &w, &[PlanProblem::new(start, vec![1., 0.])], &options).unwrap();
+    let path = leg.at(0).unwrap().path;
+    assert!(
+        path.chunks(2).any(|q| q[1].abs() > 0.05),
+        "the leg bends around the obstacle"
+    );
+    let alone = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+    let stops = Goal::Stops(vec![vec![stop([1., 0.], 0.25)]]);
+    let plans = batchplan::plan(&d, &w, &[PlanProblem::new(start, stops)], &options).unwrap();
+    let t = plans.at(0).unwrap().trajectory.unwrap();
+    let states = replay(&d, &w, WorldId(0), t);
+    for state in &states {
+        for j in 0..2 {
+            assert!(
+                state.velocity[j].abs() <= robot.max_velocity()[j] * 1.001
+                    && state.acceleration[j].abs() <= robot.max_acceleration()[j] * 1.001,
+                "the schedule keeps the joints' limits"
+            );
+        }
+    }
+    assert!(
+        t.duration() < alone.duration() * 1.05 + 0.25 + 0.02,
+        "the leg takes {} s in the schedule and {} s alone, before a 0.25 s dwell",
+        t.duration() - 0.25,
+        alone.duration()
+    );
+}
+
+#[test]
+fn stops_whose_legs_cannot_pass_fail_as_a_conflict() {
+    // On one line, each cart's stop lies beyond the other's.
+    let robot =
+        common::planar_carts(&[(0., 0.), (1., 0.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let swap = Goal::Stops(vec![vec![stop([0.7, 0.], 0.)], vec![stop([-0.7, 0.], 0.)]]);
+    let p = PlanProblem::new(robot.default_q(), swap);
+    let plans = batchplan::plan(&d, &w, &[p], &PlanOptions::default()).unwrap();
+    assert!(
+        matches!(plans.at(0), Err(PlanFailure::MotionConflict { contacts, .. }) if !contacts.is_empty()),
+        "no delay lets either cart through the other: {:?}",
+        plans.at(0)
+    );
+}
+
+#[test]
+fn a_stop_reports_the_arm_that_moves_a_colliding_side_link() {
+    let urdf = r#"<robot name="slide">
+        <link name="base"/><link name="idle"/><link name="elbow"/>
+        <link name="wrist"/><link name="bracket"/>
+        <joint name="mount" type="fixed"><parent link="base"/><child link="idle"/></joint>
+        <joint name="slide" type="prismatic"><parent link="base"/><child link="elbow"/>
+          <axis xyz="1 0 0"/><limit lower="0" upper="1" velocity="2" effort="1"/></joint>
+        <joint name="tool" type="fixed"><parent link="elbow"/><child link="wrist"/></joint>
+        <joint name="side" type="fixed"><parent link="elbow"/><child link="bracket"/>
+          <origin xyz="0 1 0"/></joint></robot>"#;
+    let mut model = batchplan::CollisionModel::default();
+    for link in ["wrist", "bracket"] {
+        model.spheres.insert(link.into(), vec![[0., 0., 0., 0.1]]);
+    }
+    let robot = Robot::from_urdf(
+        urdf,
+        &batchplan::RobotOptions {
+            ee_links: vec!["idle".into(), "wrist".into()],
+            collision_model: Some(model),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let barrier = Obstacle::sphere(glam::Vec3::new(0.5, 1., 0.), 0.15);
+    let worlds = device.upload(&[World::new(vec![barrier])]).unwrap();
+    let stop = Stop {
+        joints: vec![1.],
+        dwell: 0.,
+        path: Some(vec![0., 0., 0., 0.5, 1., 1., 1.]),
+    };
+    let p = PlanProblem::new(robot.default_q(), Goal::Stops(vec![vec![], vec![stop]]));
+    let result = batchplan::plan(&device, &worlds, &[p], &PlanOptions::default()).unwrap();
+    assert!(
+        matches!(result.at(0), Err(PlanFailure::MotionConflict { hand: Hand(1), contacts, .. })
+            if contacts.iter().any(|c| matches!(c, batchplan::Contact::World {
+                part: batchplan::RobotPart::Link(name), .. } if name == "bracket"))),
+        "the moving hand's bracket crosses the barrier: {:?}",
+        result.at(0)
+    );
+}
+
+#[test]
+fn a_stop_where_another_hand_starts_is_reached_once_that_hand_has_left() {
+    // Cart 0's stop is where cart 1 starts, and cart 1 moves on.
+    let robot =
+        common::planar_carts(&[(0., 0.), (1., 0.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let start = robot.default_q();
+    let options = PlanOptions::default();
+    let routes = vec![vec![stop([1., 0.], 0.)], vec![stop([0.8, 0.], 0.)]];
+    let follow = PlanProblem::new(start, Goal::Stops(routes.clone()));
+    // The same leg bent away from the line, as the caller had it planned.
+    let mut bent = vec![[0., 0.]; 3];
+    bent.extend([[0.2, 0.1], [0.5, 0.2], [0.8, 0.1]]);
+    bent.extend([[1., 0.]; 3]);
+    let given = Stop {
+        path: Some(bent.concat()),
+        ..routes[0][0].clone()
+    };
+    let kept = PlanProblem::new(start, Goal::Stops(vec![vec![given], routes[1].clone()]));
+    let plans = batchplan::plan(&d, &w, &[follow, kept], &options).unwrap();
+    for (problem, off_line) in [(0, false), (1, true)] {
+        let t = plans.at(problem).unwrap().trajectory.unwrap();
+        let states = replay(&d, &w, WorldId(0), t);
+        let (first, second) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
+        let end = t.end();
+        assert_eq!(
+            [end[first[0]], end[first[1]], end[second[0]], end[second[1]]],
+            [1., 0., 0.8, 0.],
+            "both carts arrive"
+        );
+        assert_eq!(
+            states.iter().any(|s| s.position[first[1]] > 0.05),
+            off_line,
+            "a leg the caller gives is the one the cart takes"
+        );
+    }
 }

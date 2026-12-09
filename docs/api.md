@@ -243,8 +243,9 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `ongoing`, `constraints`, `holding`, `tool_offsets`. |
 | `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
 | `PlanProblem::with_vertical_approach(robot, half_width, tilt, twist)` | Adds a vertical column around each targeted hand origin in a pose-goal problem. |
-| `Goal` | Where a path ends. Variants: `Joints`, `Poses`. |
-| `Goal::joints()` | The configuration of a joint goal, or `None` for a pose goal. |
+| `Stop` | One stop on a hand's route (`Goal::Stops`). Fields: `joints`, `dwell`, `path`. |
+| `Goal` | Where a path ends. Variants: `Joints`, `Poses`, `Stops`. |
+| `Goal::joints()` | The configuration of a joint goal, or `None` for pose goals and stops. |
 | `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `MotionConflict`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
 | `PlanResult` | What `plan` found: each problem's answer by its place in the batch (`PlanResult::at`, which panics past the last problem), and each seed's path (`PlanResult::seeds`). |
 | `PlanResult::at(problem)` | The best valid seed, ranked by duration for coordinated motions and by path length otherwise. |

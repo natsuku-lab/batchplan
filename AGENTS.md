@@ -31,7 +31,7 @@ keeping the uploaded worlds. Warm the holds you will use on a GPU before startin
 
 | When | Read |
 |---|---|
-| Choose an IK solution, find a route around obstacles, constrain a carry, or time a path for execution | [Planning](docs/planning.md) |
+| Choose an IK solution, find a route around obstacles, constrain a carry, send several arms each through its stops, or time a path for execution | [Planning](docs/planning.md) |
 | Trace tool waypoints, allow tool-axis rotation, or blend paths without stopping | [Tool paths](docs/tool-paths.md) |
 | Pick, place, pass an object between hands, or chain a task's motions and effect | [Manipulation tasks](docs/tasks.md) |
 | Run a timed motion in a changing scene, handle tracking error, or servo to a moving target | [Live follower and servo](docs/live.md) |

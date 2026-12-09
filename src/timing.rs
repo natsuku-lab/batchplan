@@ -997,9 +997,13 @@ impl Trajectory {
             let [lo, hi] = robot.bounds(j);
             // The curve's own range, not its control points': a moving start's first control point
             // lies behind the start, where the curve never goes.
-            if let Some((span, (low, high))) = (0..points - 3)
-                .map(|k| (k, span_range(cp, n, j, k)))
-                .find(|&(_, (low, high))| !(low >= lo - RANGE_SLACK && high <= hi + RANGE_SLACK))
+            let bounds = lo - RANGE_SLACK..=hi + RANGE_SLACK;
+            // Every spline position is a convex combination of its four controls. Only a joint
+            // whose hull crosses a limit needs its span extrema solved.
+            if !cp.chunks_exact(n).all(|row| bounds.contains(&row[j]))
+                && let Some((span, (low, high))) = (0..points - 3)
+                    .map(|k| (k, span_range(cp, n, j, k)))
+                    .find(|&(_, (low, high))| !(bounds.contains(&low) && bounds.contains(&high)))
             {
                 return Err(Error::Unsafe(format!(
                     "joint {j} leaves its range [{lo}, {hi}] in span {span}, reaching [{low}, {high}]"

@@ -640,7 +640,7 @@ impl<'call> Connect<'call> {
             goals: p.goals.clone(),
             held,
             free_goals: vec![],
-            trees: [Tree::new(&robot.continuous), Tree::new(&robot.continuous)],
+            trees: [Tree::new(&robot.wrapping), Tree::new(&robot.wrapping)],
             start_first: true,
             halton: Halton::new(n, o.rng_seed),
             sampling,
@@ -1278,7 +1278,7 @@ impl Search for Connect<'_> {
                         target,
                         &mut self.new,
                     );
-                    let (near, d) = self.trees[0].nearest(target, &self.robot.continuous);
+                    let (near, d) = self.trees[0].nearest(target, &self.robot.wrapping);
                     if self.trees[0].radius[near] < d {
                         continue;
                     }
@@ -1429,12 +1429,12 @@ impl Search for Connect<'_> {
                     }
                     self.new.clear();
                     self.trees[0].push_node(last, &mut self.new);
-                    let (other, _) = self.trees[1].nearest(&self.new, &self.robot.continuous);
+                    let (other, _) = self.trees[1].nearest(&self.new, &self.robot.wrapping);
                     self.connect_walk(last, other);
                     return;
                 }
                 let from = tree.add(&self.new, Some(near));
-                let (other, d) = self.trees[1].nearest(&self.new, &self.robot.continuous);
+                let (other, d) = self.trees[1].nearest(&self.new, &self.robot.wrapping);
                 steps_to(
                     self.robot,
                     self.range,

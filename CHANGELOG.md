@@ -13,14 +13,18 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 ### Added
 
 - The `many_arm_weld` example and GIF show five arms tack-welding a bicycle frame fetched with
-  `scripts/fetch_bicycle_frame.sh`, each arm on its own schedule.
+  `scripts/fetch_bicycle_frame.sh`, with the example searching the assignment and order of tacks.
+- `Goal::Stops` gives `plan` each hand's ordered stops, each with a dwell (`Stop`): `plan` routes
+  the legs, or keeps a leg the stop carries, and returns one schedule for all the arms, checked
+  collision-free continuously.
 
 ### Changed
 
 - **Breaking:** `plan` now lets independent arms arrive as soon as they can within the synchronized
   duration (an independent two-arm plan now takes about 0.14 ms where it took about 0.03 ms, for a
   motion about 20% shorter), with `ongoing` added to `PlanProblem` literals (`None` for static
-  holds) and `MotionConflict` added to exhaustive `PlanFailure` matches.
+  holds), `MotionConflict` added to exhaustive `PlanFailure` matches and `Stops` to those of
+  `Goal`.
 
 ### Fixed
 

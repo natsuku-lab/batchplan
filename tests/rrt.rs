@@ -264,6 +264,26 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
             "{}: turned {turned} rad, not the short way {short}",
             d.name()
         );
+        // A stop gives the turn to rest at, including where a supplied next leg starts.
+        let stop = batchplan::Stop {
+            joints: vec![-2.6, 0.0],
+            dwell: 0.1,
+            path: None,
+        };
+        let next = batchplan::Stop {
+            path: Some(stop.joints.repeat(7)),
+            ..stop.clone()
+        };
+        let stops = PlanProblem::new(
+            &problem.start[..],
+            batchplan::Goal::Stops(vec![vec![stop, next]]),
+        );
+        let result = batchplan::plan(&d, &worlds, &[stops], &PlanOptions::default()).unwrap();
+        assert_eq!(
+            result.at(0).unwrap().trajectory.unwrap().end(),
+            [-2.6, 0.0],
+            "the supplied leg starts at the requested winding"
+        );
         // The trajectory runs past pi, as a continuous joint may.
         Trajectory::time(&robot, path, &Timing::default())
             .unwrap()

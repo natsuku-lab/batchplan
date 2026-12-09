@@ -58,6 +58,22 @@ set `PlanProblem.ongoing` to its previous trajectory and elapsed seconds. List i
 those joints on the original clock, including velocity and acceleration, then holds them at rest.
 Use that trajectory directly: the geometric `path` alone carries no retained clock.
 
+### Stops
+
+When several arms each work through a list of places, as tack welds or inspection poses, give
+`Goal::Stops` one ordered list per hand. A `Stop` is the hand's joints and the seconds it rests
+there. A rotary joint reaches the requested turn. `plan` routes each leg against the world and the hand's own arm, times all the routes
+together and checks the whole schedule continuously. `Planned.trajectory` is that schedule. A hand
+leaves a stop once its dwell is over and its next leg is clear of where the other hands are by
+then, the hand with the most time left first. Where you have a leg planned already, put its path
+in `Stop::path`. The fitter times that route on the common knot grid and checks the resulting
+spline.
+
+Which hand takes which stop, and in which order, is your choice. A leg without a route fails as
+its own plan would. A collision found while fitting the routes gives `MotionConflict` with the
+time and contacts. Try another order or add a stop that takes an arm out of the way. If the
+continuous check cannot certify the spline, the fit can also return `NoSpline`.
+
 ## Inverse kinematics
 
 Call `solve_ik` separately when you need configurations, your own IK tolerances or a particular

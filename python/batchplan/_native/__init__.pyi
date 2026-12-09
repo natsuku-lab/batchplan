@@ -3267,12 +3267,12 @@ class PlanOptions:
 
 @final
 class PlanProblem:
-    """A path from a start to a goal, a configuration or a pose per hand, in one world."""
+    """A path from a start to a joint goal, hand poses or ordered stops in one world."""
     def __new__(
         cls,
         world: SupportsIndex,
         start: ArrayLike,
-        goal: ArrayLike | Pose | Iterable[Pose | None],
+        goal: ArrayLike | Pose | Iterable[Pose | None] | Iterable[Iterable[Stop]],
         *,
         start_motion: StartMotion | None = ...,
         hold: Iterable[SupportsIndex] = ...,
@@ -3288,8 +3288,8 @@ class PlanProblem:
     def start(self) -> NDArray[np.float32]:
         """Where the path starts."""
     @property
-    def goal(self) -> NDArray[np.float32] | tuple[Pose | None, ...]:
-        """Where the path ends: a configuration, or a pose per hand.
+    def goal(self) -> NDArray[np.float32] | tuple[Pose | None, ...] | tuple[tuple[Stop, ...], ...]:
+        """A joint configuration, hand poses or an ordered list of stops per hand.
 
         A configuration is reached up to whole turns: continuous joints turn the short way (or
         the long way, if that is the one that is free), and a joint whose range spans more than
@@ -3302,6 +3302,16 @@ class PlanProblem:
         (`IkOptions()`'s, with more seeds where those find nothing collision-free). The path
         ends at the nearest free solution to `start`, up to whole turns, that keeps the
         problem's constraints.
+
+        Give each hand's `Stop`s in the order it visits them, a sequence per hand (empty for a
+        hand that stays), to send several arms each through its own stops: `plan` routes
+        every leg against the world and the hand's own arm, then times all the routes
+        together. A hand rests at each stop for its dwell and leaves as soon as its next leg
+        keeps clear of where the other hands are by then, the hand with the most time left
+        first. `Planned.trajectory` is the whole schedule, checked collision-free
+        continuously. The hands' joints are disjoint, and the problem starts at rest with no
+        ongoing motion, constraints or held objects. A witnessed collision gives
+        `PlanFailure.MotionConflict`. An uncertified fit can give `PlanFailure.NoSpline`.
         """
     @property
     def start_motion(self) -> StartMotion | None:
@@ -3345,7 +3355,7 @@ class PlanProblem:
         *,
         world: SupportsIndex = ...,
         start: ArrayLike = ...,
-        goal: ArrayLike | Pose | Iterable[Pose | None] = ...,
+        goal: ArrayLike | Pose | Iterable[Pose | None] | Iterable[Iterable[Stop]] = ...,
         start_motion: StartMotion | None = ...,
         hold: Iterable[SupportsIndex] = ...,
         ongoing: Iterable[Trajectory | SupportsFloat | SupportsIndex] | None = ...,
@@ -4666,6 +4676,44 @@ class StartMotion:
     def replace(self, *, velocity: ArrayLike = ..., acceleration: ArrayLike = ...) -> StartMotion:
         """A copy with the fields given changed."""
 
+@final
+class Stop:
+    """One stop on a hand's route, for a `PlanProblem` whose goal is each hand's stops."""
+    def __new__(
+        cls,
+        joints: ArrayLike,
+        dwell: SupportsFloat | SupportsIndex = 0.0,
+        path: ArrayLike | None = None,
+    ) -> Self: ...
+    @property
+    def joints(self) -> NDArray[np.float32]:
+        """Where the hand's own joints rest, at the requested turns, in `Robot.hand_joints`' order."""
+    @property
+    def dwell(self) -> float:
+        """Seconds the hand stays at rest here before it may leave, as a weld or a scan takes."""
+    @property
+    def path(self) -> NDArray[np.float32] | None:
+        """The leg to here from the stop before, where the caller has it already: the hand's
+        joints of a path `plan` returned, from the last stop (the start, for the first) to
+        `joints`. The fitter times the route on the common knot grid and checks the
+        resulting spline. With `None`, `plan` routes the leg.
+        """
+    @override
+    def __eq__(self, value: builtins.object, /) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleMethodOverride]
+    @override
+    def __ne__(self, value: builtins.object, /) -> bool: ...
+    @override
+    def __repr__(self) -> str: ...
+    def replace(
+        self,
+        *,
+        joints: ArrayLike = ...,
+        dwell: SupportsFloat | SupportsIndex = ...,
+        path: ArrayLike | None = ...,
+    ) -> Stop:
+        """A copy with the fields given changed."""
+
 @disjoint_base
 class Stroke:
     """How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
@@ -5876,6 +5924,7 @@ __all__ = [
     "ik_failures",
     "PlanOptions",
     "StartMotion",
+    "Stop",
     "PlanProblem",
     "PlanFailure",
     "PlanResult",

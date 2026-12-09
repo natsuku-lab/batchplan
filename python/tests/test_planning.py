@@ -210,6 +210,8 @@ def test_goals_are_configurations_or_a_pose_per_hand(ur5e_robot):
     joints = bp.PlanProblem(0, start, list(start))
     assert isinstance(joints.goal, np.ndarray) and np.array_equal(joints.goal, start)
     assert bp.PlanProblem(0, start, iter(start)).goal.shape == start.shape
+    for strings in (["1.5", "2.5"], [b"1.5", b"2.5"]):
+        assert bp.PlanProblem(0, start, strings).goal.tolist() == [1.5, 2.5]
     assert bp.PlanProblem(0, [0.0], 0.5).goal.tolist() == [0.5], "one joint's configuration"
     assert bp.PlanProblem(0, [0.0], np.float32(0.5)).goal.tolist() == [0.5]
     poses = bp.PlanProblem(0, start, [target])
@@ -221,6 +223,36 @@ def test_goals_are_configurations_or_a_pose_per_hand(ur5e_robot):
     worlds = device.upload([bp.World()])
     with pytest.raises(bp.InputError, match=r"problem 0.*hands"):
         bp.plan(device, worlds, [bp.PlanProblem(0, start, (target, None))])
+
+
+def test_a_hand_goes_through_its_stops_and_rests_at_each(ur5e_robot):
+    start = ur5e_robot.default_q
+    first, second = start.copy(), start.copy()
+    first[0] += 0.6
+    second[1] -= 0.4
+    stops = [bp.Stop(first, 0.3), bp.Stop(second, dwell=0.2)]
+    problem = bp.PlanProblem(0, start, iter([iter(stops)]))
+    assert problem.goal == (tuple(stops),) and stops[0].path is None
+    device = bp.Device.cpu(ur5e_robot)
+    worlds = device.upload([bp.World()])
+    plain = bp.PlanProblem(0, start, first)
+    with pytest.raises(bp.InputError, match=r"problem 1.*dwell"):
+        bp.plan(device, worlds, [plain, problem.replace(goal=[[stops[0].replace(dwell=-1.0)]])])
+    with pytest.raises(bp.InputError, match=r"problem 1.*goal"):
+        bp.plan(device, worlds, [problem, plain.replace(goal=[0.0])])
+    alone = bp.plan(device, worlds, [bp.PlanProblem(0, start, first)])[0]
+    assert not isinstance(alone, bp.PlanFailure), alone
+    # The first leg as the caller had it planned, the second left to `plan`.
+    given = [stops[0].replace(path=alone.path), stops[1]]
+    for goal in ([stops], [given]):
+        planned = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0]
+        assert not isinstance(planned, bp.PlanFailure), planned
+        trajectory = planned.trajectory
+        assert trajectory is not None, "stops come back as one timed schedule"
+        np.testing.assert_allclose(trajectory.end, second, atol=1e-6)
+        samples = trajectory.sample(200.0)
+        resting = np.all(np.abs(samples.positions - first) < 1e-5, axis=1)
+        assert resting.sum() / 200.0 >= 0.3 - 0.01, "the hand rests at its first stop"
 
 
 def test_ik_takes_targets_as_a_plan_takes_its_goals_poses(ur5e_robot):

@@ -562,6 +562,37 @@ cargo run --release --example sphere_budget -- 1024 two_ur5e      # and two_pand
 cargo run --release --example sphere_budget -- derived --pairs   # and 64: the pairs that overlap at rest
 ```
 
+## Many-arm welding
+
+The bicycle cell has 25 tacks and returns each arm to its start. The example plans the legs,
+scores assignments and orders on 0.1 s collision tables, then gives the stops to `plan` for
+continuous certification. Each of eight chains scores 200,000 schedules following 400,000
+assignment moves shared by the chains. At most eight schedules go to `plan`.
+
+| Arms | Device | Makespan | Time to find the schedule |
+|---:|---|---:|---:|
+| 2 | Ryzen AI Max+ 395, CPU | 32.26 s | 1.64 s |
+| 5 | Radeon 8060S, Vulkan | 12.09 s | 2.28 s |
+| 5 | Apple M3 Max, Metal | 12.09 s | 2.18 s |
+| 8 | Radeon 8060S, Vulkan | 10.80 s | 5.85 s |
+| 8 | Apple M3 Max, Metal | 10.80 s | 3.94 s |
+
+One run per device on 2026-12-08 with seed 2441 and the commands below. Search time starts
+after loading the main cell and includes target IK, pair setup, search and certification.
+Makespan includes travel, tack dwells and the return. The example also replays clearance and
+checks the tool position at each tack.
+
+With the same search effort and seed 1 on a Ryzen AI Max+ 395 CPU, all ten released RoboBallet
+welding episodes per case completed. The search used the episode velocity limits, 15 rad/s²
+acceleration, 500 rad/s³ jerk, 0.5 s dwells, the 6 mm penetration allowance and no return
+home. Times are seconds of scheduled motion. cuArms reports 150 runs per case. [Table II](https://arxiv.org/pdf/2610.36250#page=6)
+
+| Arms × targets | batchplan mean | batchplan median | cuArms final makespan |
+|---|---:|---:|---:|
+| 4 × 10 | 5.51 | 5.37 | 5.64 |
+| 4 × 40 | 16.05 | 16.17 | 16.56 |
+| 8 × 40 | 11.58 | 11.20 | 14.87 |
+
 ## Reproducing
 
 This workspace builds batchplan as one codegen unit (`Cargo.toml`), and batchplan-data too; measurements before [#55](https://github.com/natsuku-lab/batchplan/pull/55) used sixteen unless stated otherwise. A crate that depends on batchplan builds it with its own profile; to build it as here, add `[profile.release.package.batchplan]` with `codegen-units = 1` to that crate's `Cargo.toml`, and `[profile.release.package.batchplan-data]` alike for the generators.
@@ -598,8 +629,11 @@ cargo run --release -p batchplan-data --example handover -- 512  # add --cpu for
 cargo run --release -p batchplan-data --features lerobot --example handover -- 16 --lerobot data/handover
 .venv/bin/python scripts/replay_mujoco.py data/handover data/handover_video
 
-# Fifty one-shot joint-goal plans for all arms of the welding cell (2 to 8 arms)
+# The bicycle weld, and fifty one-shot joint-goal plans for the eight-arm cell
 scripts/fetch_bicycle_frame.sh                     # also run scripts/fetch_rebot.sh above
+cargo run --release --example many_arm_weld
+cargo run --release --example many_arm_weld -- --cpu --arms 2
+cargo run --release --example many_arm_weld -- --arms 8
 cargo run --release --example many_arm_weld -- --arms 8 --reach
 
 # The 2,600 problems on every device (downloads robometrics' YAML and VAMP's Panda spheres at pinned commits, with checksums)

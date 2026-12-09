@@ -128,24 +128,42 @@ fn failure(robot: &Robot, p: &PlanProblem, why: sweep::Failure) -> PlanFailure {
     let sweep::Failure::Collision { time, contacts } = why else {
         return PlanFailure::NoSpline;
     };
+    let free = (0..robot.hands())
+        .map(Hand)
+        .filter(|&h| robot.hand_joints(h).iter().any(|j| !p.hold.contains(j)));
+    motion_conflict(robot, time, contacts, free)
+}
+
+pub(super) fn motion_conflict(
+    robot: &Robot,
+    time: f32,
+    contacts: Vec<Contact>,
+    preferred: impl Iterator<Item = Hand>,
+) -> PlanFailure {
     let involves = |h: Hand, part: &RobotPart| match part {
         RobotPart::Held(who) => *who == h,
         RobotPart::Link(name) => {
-            robot.hand_chain(h).contains(&name.as_str())
-                || robot.hand_links(h).contains(&name.as_str())
+            robot.hand_links(h).contains(&name.as_str())
+                || robot
+                    .links
+                    .iter()
+                    .position(|l| l.name == *name)
+                    .is_some_and(|link| {
+                        robot
+                            .chain(link)
+                            .any(|(_, j)| robot.chain(robot.ee_links[h.0]).any(|(_, k)| k == j))
+                    })
         }
     };
-    let hands = || (0..robot.hands()).map(Hand);
     let involved = |h: Hand| {
         contacts.iter().any(|c| match c {
             Contact::SelfCollision { parts, .. } => parts.iter().any(|p| involves(h, p)),
             Contact::World { part, .. } => involves(h, part),
         })
     };
-    let hand = hands()
-        .filter(|&h| robot.hand_joints(h).iter().any(|j| !p.hold.contains(j)))
+    let hand = preferred
+        .chain((0..robot.hands()).map(Hand))
         .find(|&h| involved(h))
-        .or_else(|| hands().find(|&h| involved(h)))
         .unwrap_or(Hand(0));
     PlanFailure::MotionConflict {
         hand,
