@@ -2323,10 +2323,6 @@ impl Robot {
         fk
     }
 
-    /// Forward kinematics into `fk`, which must have one entry per link.
-    // Hot in the CPU backend's inner loops: `#[inline]` keeps it inlinable whichever codegen unit
-    // the caller lands in (a 20% swing on the CPU benchmark otherwise).
-    #[inline]
     /// Forward kinematics for `links` (in topological parent-before-child order), assuming all
     /// ancestor links not in `links` already hold their transforms in `fk`.
     #[cfg(feature = "plan")]
@@ -2361,6 +2357,10 @@ impl Robot {
         }
     }
 
+    /// Forward kinematics into `fk`, which must have one entry per link.
+    // Hot in the CPU backend's inner loops: `#[inline]` keeps it inlinable whichever codegen unit
+    // the caller lands in (a 20% swing on the CPU benchmark otherwise).
+    #[inline]
     pub(crate) fn fk_into(&self, q: &[f32], fk: &mut Fk) {
         let (rot, pos, axes) = (&mut fk.rot[..], &mut fk.pos[..], &mut fk.axis[..]);
         let (slides, rates) = (&mut fk.slides[..], &mut fk.rate[..]);

@@ -16,8 +16,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 ### Changed
 
 - **Breaking:** `plan` now lets independent arms arrive as soon as they can within the synchronized
-  duration, with `ongoing` added to `PlanProblem` literals (`None` for static holds) and
-  `MotionConflict` added to exhaustive `PlanFailure` matches.
+  duration (an independent two-arm plan now takes about 0.14 ms where it took about 0.03 ms, for a
+  motion about 20% shorter), with `ongoing` added to `PlanProblem` literals (`None` for static
+  holds) and `MotionConflict` added to exhaustive `PlanFailure` matches.
 
 ### Removed
 
