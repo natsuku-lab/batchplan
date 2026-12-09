@@ -449,6 +449,30 @@ fn a_shared_carry_preserves_the_synchronized_solution_bit_for_bit() {
     );
 }
 
+/// Checks the synchronized fallback and duration ceiling. Returns whether coordination saved time.
+fn check_incumbent(
+    robot: &Robot,
+    synchronized: crate::Planned<'_>,
+    chosen: crate::Planned<'_>,
+) -> bool {
+    let limit = crate::Trajectory::time(robot, synchronized.path, &crate::Timing::default())
+        .unwrap()
+        .duration();
+    let Some(clock) = chosen.trajectory else {
+        assert_eq!(
+            chosen.path, synchronized.path,
+            "fallback retains the synchronized spline"
+        );
+        return false;
+    };
+    assert!(
+        clock.duration() <= limit,
+        "coordination took {} s for a synchronized motion of {limit} s",
+        clock.duration()
+    );
+    clock.duration() < limit
+}
+
 #[test]
 fn coordinated_answers_are_bounded_by_the_synchronized_incumbent() {
     let (r, _) = crossing(2);
@@ -474,26 +498,13 @@ fn coordinated_answers_are_bounded_by_the_synchronized_incumbent() {
     let coordinated = crate::plan(&d, &w, &problems, &opts).unwrap();
     let mut coordinated_count = 0usize;
     for (baseline, answer) in synchronized.iter().zip(coordinated.iter()) {
-        let main_p = baseline.unwrap();
-        let got_p = answer.unwrap();
-        let before = crate::Trajectory::time(&r, main_p.path, &crate::Timing::default()).unwrap();
-        let after_dur = match got_p.trajectory {
-            Some(t) => {
-                coordinated_count += 1;
-                t.duration()
-            }
-            None => {
-                assert_eq!(
-                    got_p.path, main_p.path,
-                    "fallback path must match the synchronized incumbent bit for bit"
-                );
-                before.duration()
-            }
-        };
-        assert!(
-            after_dur <= before.duration(),
-            "the selected seed cannot lengthen the original plan"
+        let chosen = answer.expect("each crossing problem has a plan");
+        check_incumbent(
+            &r,
+            baseline.expect("each crossing has a synchronized plan"),
+            chosen,
         );
+        coordinated_count += usize::from(chosen.trajectory.is_some());
     }
     assert!(
         coordinated_count > 0,
@@ -682,101 +693,50 @@ fn hands_on_one_rail_keep_its_clock_beside_an_independent_rail() {
 fn synchronized_fallback_keeps_plans_near_sweep_precision_floor() {
     use crate::{Obstacle, PlanOptions, PlanProblem, Timing, Trajectory};
 
-    // Case 1 (equal-distance `all_at_minimum` path skimming within 1 um of an obstacle, like
-    // eight-arm reach query 5): main accepts the straight path; sweep fails with Precision.
-    let r = carts(&[(0., 0.), (0., 2.)], 0.04);
-    let d = Device::cpu(&r).unwrap();
-    let q = r.default_q();
-    let (a, b) = (r.hand_joints(Hand(0))[0], r.hand_joints(Hand(1))[0]);
-    let mut equal = q.to_vec();
-    equal[a] = 1.0;
-    equal[b] = 1.0;
-    let w_equal = d
-        .upload(&[World::new(vec![Obstacle::sphere(
-            glam::Vec3::new(0.5, 0.08 + 1e-6, 0.0),
-            0.04,
-        )])])
-        .unwrap();
-    let p_equal = PlanProblem::new(q, equal);
-    let opts = PlanOptions {
+    let robot = carts(&[(0., 0.), (0., 2.)], 0.04);
+    let device = Device::cpu(&robot).unwrap();
+    let obstacle = Obstacle::sphere(glam::Vec3::new(0.5, 0.08 + 1e-6, 0.0), 0.04);
+    let worlds = device.upload(&[World::new(vec![obstacle])]).unwrap();
+    let options = PlanOptions {
         clearance: 0.0,
         ..Default::default()
     };
-    let main_equal = crate::trajopt::plan_with(
-        &d,
-        &w_equal,
-        std::slice::from_ref(&p_equal),
-        &opts.settings(),
-    )
-    .unwrap();
-    let main_path = main_equal
-        .at(0)
-        .expect("main solves the equal-distance skim")
-        .path;
-    let main_traj = Trajectory::time(&r, main_path, &Timing::default()).unwrap();
-    assert!(
-        matches!(
-            super::sweep::certify_region(&d, &w_equal, WorldId(0), &main_traj, None),
-            Err(super::sweep::Failure::Precision { .. })
-        ),
-        "the synchronized path sits inside the sweep precision floor"
-    );
-    let got_equal = crate::plan(&d, &w_equal, &[p_equal], &opts).unwrap();
-    let planned = got_equal
-        .at(0)
-        .expect("plan must fall back to main's synchronized path when sweep hits Precision");
-    assert!(
-        planned.trajectory.is_none(),
-        "fallback preserves main's untimed synchronized result"
-    );
-    assert_eq!(
-        planned.path, main_path,
-        "fallback path must match main bit for bit"
-    );
-
-    // Case 2 (unequal distances, not `all_at_minimum`, independent timing cannot certify,
-    // fallback synchronized path skims within 1 um, like eight-arm reach query 8).
-    let mut unequal = q.to_vec();
-    unequal[a] = 1.0;
-    unequal[b] = 0.4;
-    let p_unequal = PlanProblem::new(q, unequal);
-    let main_unequal = crate::trajopt::plan_with(
-        &d,
-        &w_equal,
-        std::slice::from_ref(&p_unequal),
-        &opts.settings(),
-    )
-    .unwrap();
-    let main_u_path = main_unequal
-        .at(0)
-        .expect("main solves the unequal-distance skim")
-        .path;
-    let main_u_traj = Trajectory::time(&r, main_u_path, &Timing::default()).unwrap();
-    assert!(
-        matches!(
-            super::sweep::certify_region(&d, &w_equal, WorldId(0), &main_u_traj, None),
-            Err(super::sweep::Failure::Precision { .. })
-        ),
-        "the unequal synchronized path also sits inside the sweep precision floor"
-    );
-    let got_unequal = crate::plan(&d, &w_equal, &[p_unequal], &opts).unwrap();
-    let planned_u = got_unequal
-        .at(0)
-        .expect("plan must fall back to main when independent timing cannot certify");
-    assert!(
-        planned_u.trajectory.is_none(),
-        "fallback returns main's synchronized path without extra rejection"
-    );
-    assert_eq!(
-        planned_u.path, main_u_path,
-        "fallback path must match main bit for bit"
-    );
+    // Equal travel reaches the synchronized minimum. Unequal travel also tries separate timing.
+    for travel in [1.0, 0.4] {
+        let start = robot.default_q();
+        let mut goal = start.to_vec();
+        goal[robot.hand_joints(Hand(0))[0]] = 1.0;
+        goal[robot.hand_joints(Hand(1))[0]] = travel;
+        let problem = [PlanProblem::new(start, goal)];
+        let baseline =
+            crate::trajopt::plan_with(&device, &worlds, &problem, &options.settings()).unwrap();
+        let synchronized = baseline
+            .at(0)
+            .expect("the synchronized path clears the obstacle");
+        let clock = Trajectory::time(&robot, synchronized.path, &Timing::default()).unwrap();
+        assert!(
+            matches!(
+                super::sweep::certify_region(&device, &worlds, WorldId(0), &clock, None),
+                Err(super::sweep::Failure::Precision { .. })
+            ),
+            "at {travel} m the synchronized path must be within the sweep's precision floor"
+        );
+        let result = crate::plan(&device, &worlds, &problem, &options).unwrap();
+        let chosen = result
+            .at(0)
+            .expect("an inconclusive sweep preserves a synchronized plan");
+        assert!(
+            chosen.trajectory.is_none(),
+            "at {travel} m the synchronized path wins"
+        );
+        check_incumbent(&robot, synchronized, chosen);
+    }
 }
 
 #[test]
 fn seeded_multi_arm_batch_never_loses_or_lengthens_a_main_plan() {
     use crate::rng::Rng;
-    use crate::{Obstacle, PlanOptions, PlanProblem, Timing, Trajectory};
+    use crate::{Obstacle, PlanOptions, PlanProblem};
 
     let r = common::two_pandas().unwrap();
     let d = Device::cpu(&r).unwrap();
@@ -823,27 +783,7 @@ fn seeded_multi_arm_batch_never_loses_or_lengthens_a_main_plan() {
             let got_p = got_ans.unwrap_or_else(|why| {
                 panic!("problem {i} (seeds={seeds}) was solved by main but lost: {why}")
             });
-            let main_t = Trajectory::time(&r, main_p.path, &Timing::default()).unwrap();
-            let got_dur = match got_p.trajectory {
-                Some(t) => t.duration(),
-                None => {
-                    assert_eq!(
-                        got_p.path, main_p.path,
-                        "problem {i} (seeds={seeds}) fallback must match main bit for bit"
-                    );
-                    Trajectory::time(&r, got_p.path, &Timing::default())
-                        .unwrap()
-                        .duration()
-                }
-            };
-            assert!(
-                got_dur <= main_t.duration(),
-                "problem {i} (seeds={seeds}) lengthened: {got_dur} > {}",
-                main_t.duration()
-            );
-            if got_p.trajectory.is_some() && got_dur < main_t.duration() {
-                shortened += 1;
-            }
+            shortened += usize::from(check_incumbent(&r, main_p, got_p));
         }
     }
     assert!(
