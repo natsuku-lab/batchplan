@@ -240,17 +240,17 @@ Guide: [planning.md](planning.md#planning-a-path).
 |---|---|
 | `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `clearance`, `max_samples`, `rng_seed`, `time_budget`. |
 | `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
-| `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `constraints`, `holding`, `tool_offsets`. |
+| `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `ongoing`, `constraints`, `holding`, `tool_offsets`. |
 | `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
 | `PlanProblem::with_vertical_approach(robot, half_width, tilt, twist)` | Adds a vertical column around each targeted hand origin in a pose-goal problem. |
 | `Goal` | Where a path ends. Variants: `Joints`, `Poses`. |
 | `Goal::joints()` | The configuration of a joint goal, or `None` for a pose goal. |
-| `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
+| `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `MotionConflict`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
 | `PlanResult` | What `plan` found: each problem's answer by its place in the batch (`PlanResult::at`, which panics past the last problem), and each seed's path (`PlanResult::seeds`). |
-| `PlanResult::at(problem)` | Problem `problem`'s answer: its shortest valid path, or why it has none. |
+| `PlanResult::at(problem)` | The best valid seed, ranked by duration for coordinated motions and by path length otherwise. |
 | `PlanResult::iter()` | Each problem's answer, in order, as `PlanResult::at` gives it. |
 | `PlanResult::seeds(problem)` | Every seed of problem `problem`, in order: the searched path, then the optimized ones. |
-| `Planned` | A planned path: a problem's answer (`PlanResult::at`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `valid`, `length`. |
+| `Planned` | A planned path: a problem's answer (`PlanResult::at`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `trajectory`, `valid`, `length`. |
 | `plan(device, worlds, problems, o)` | Plans a collision-free path for each problem, all in one batch: a search, shortcuts and smoothing, then a B-spline fitted along it and checked; with `PlanOptions::seeds`, trajectory optimization too. |
 | `HandConstraint` | Where hand `hand` may be at every point of a path: its origin within `position` of `pose.position` along each axis, its z axis within `tilt` of `pose`'s z axis, and turned about that axis within `twist` of `pose`'s turn, all in the world or, with `relative_to`, in another hand's frame. Fields: `hand`, `relative_to`, `pose`, `position`, `tilt`, `twist`. |
 | `HandConstraint::new(hand, pose)` | Hand `hand` measured from `pose` in the world, with every bound free. Guide: [constraints along the path](planning.md#constraints-along-the-path). |

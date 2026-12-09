@@ -261,7 +261,7 @@ pub struct PlanProblem {
     /// Where the path ends: a configuration, or poses of the hands, which `plan` solves IK for.
     pub goal: Goal,
     /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at rest.
-    /// Held joints must have zero velocity and acceleration.
+    /// Held joints are at rest, or may supply the derivatives of their [`Self::ongoing`] motion.
     /// The path's first three control points then continue that motion, and
     /// [`crate::Trajectory::time`] times it from there ([`crate::Timing::start`]).
     pub start_motion: Option<StartMotion>,
@@ -269,6 +269,11 @@ pub struct PlanProblem {
     /// (`Robot::hand_joints` lists an arm's); `goal` has the same values there. Searching,
     /// shortening and optimizing all leave them still.
     pub hold: Vec<usize>,
+    /// An already running trajectory and elapsed seconds on its clock. Joints in `hold` follow
+    /// that trajectory unchanged and then stay at its endpoint. Their positions in `start` must
+    /// equal the recording there, and their joint goals still equal `start`. Other joints take
+    /// the new path. Read the combined motion from [`Planned::trajectory`].
+    pub ongoing: Option<(Trajectory, f32)>,
     /// Where the hands must stay along the whole path, as a tray carried upright; `start` and
     /// `goal` must keep them. Every state the path is checked at keeps them.
     pub constraints: Vec<HandConstraint>,
@@ -298,6 +303,7 @@ impl PlanProblem {
             goal: goal.into(),
             start_motion: None,
             hold: Vec::new(),
+            ongoing: None,
             constraints: Vec::new(),
             holding: Vec::new(),
             tool_offsets: Vec::new(),
@@ -470,6 +476,15 @@ pub enum PlanFailure {
     /// A path was found, but no spline along it (fitted, repaired, or with more control points)
     /// checked collision-free, or followed the start's motion.
     NoSpline,
+    /// While timing a hand against other motion a continuous collision check found penetration.
+    MotionConflict {
+        /// The hand and the time on the proposed trajectory's clock.
+        hand: Hand,
+        /// Seconds since the problem started.
+        time: f32,
+        /// The penetrating contacts at that time, nearest first.
+        contacts: Vec<Contact>,
+    },
     /// The time budget ran out first.
     OutOfTime,
 }
@@ -498,6 +513,16 @@ impl fmt::Display for PlanFailure {
                 f,
                 "a path was found, but no spline along it checked valid or kept the start's motion"
             ),
+            PlanFailure::MotionConflict {
+                hand,
+                time,
+                contacts,
+            } => write!(
+                f,
+                "hand {} collides at {time} s{}",
+                hand.0,
+                Nearest(contacts)
+            ),
             PlanFailure::OutOfTime => write!(f, "the time budget ran out"),
         }
     }
@@ -509,6 +534,7 @@ impl fmt::Display for PlanFailure {
 /// are stored flat, problem by problem.
 #[derive(Clone, Debug)]
 pub struct PlanResult {
+    pub(crate) timed: Vec<Option<Trajectory>>,
     /// Seeds per problem: the searched path, then [`PlanOptions::seeds`] optimized ones.
     pub(crate) seeds: usize,
     /// Every seed's path as B-spline control points (`[points, dof]`): as many as
@@ -530,8 +556,12 @@ pub struct PlanResult {
 pub struct Planned<'a> {
     /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
     /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
-    /// where the searched path needed them. Empty for a seed that has none.
+    /// where the searched path needed them. Separate arm clocks can retain the searched geometry
+    /// here. Follow [`Self::trajectory`] when present. An ongoing motion or a seed without
+    /// a path has no control points here.
     pub path: &'a [f32],
+    /// Executable timing when the planner coordinates several arms or follows an ongoing motion.
+    pub trajectory: Option<&'a Trajectory>,
     /// Whether it passed validation, collision-free along it: always, for a problem's answer.
     pub valid: bool,
     /// Its joint-space length, or infinity for a seed without a path.
@@ -544,8 +574,8 @@ impl PlanResult {
         self.failures.len()
     }
 
-    /// Problem `problem`'s answer: its shortest valid path, or why it has none. One pass over its
-    /// seeds. Panics past the last problem.
+    /// The best valid seed, ranked by duration for coordinated motions and by path length otherwise.
+    /// Returns the failure if none passed. Panics past the last problem.
     pub fn at(&self, problem: usize) -> std::result::Result<Planned<'_>, &PlanFailure> {
         match self.best(problem) {
             Some(item) => Ok(self.seed(item)),
@@ -579,7 +609,17 @@ impl PlanResult {
     /// Seed `item`, problem by problem.
     fn seed(&self, item: usize) -> Planned<'_> {
         Planned {
-            path: &self.paths[item],
+            path: self.timed.get(item).and_then(Option::as_ref).map_or(
+                self.paths[item].as_slice(),
+                |t| {
+                    if t.remaining.is_some() {
+                        self.paths[item].as_slice()
+                    } else {
+                        t.control_points.as_slice()
+                    }
+                },
+            ),
+            trajectory: self.timed.get(item).and_then(Option::as_ref),
             valid: self.valid[item],
             length: self.length[item],
         }
@@ -595,6 +635,7 @@ impl PlanResult {
         }
         let items = problems * seeds;
         let mut out = Self {
+            timed: Vec::new(),
             seeds,
             paths: vec![Vec::new(); items],
             valid: vec![false; items],
@@ -616,7 +657,16 @@ impl PlanResult {
     }
 
     /// The item of the shortest valid seed of `problem`.
-    fn best(&self, problem: usize) -> Option<usize> {
+    pub(crate) fn best(&self, problem: usize) -> Option<usize> {
+        if !self.timed.is_empty() {
+            let timed = (problem * self.seeds..(problem + 1) * self.seeds)
+                .filter(|&ix| self.valid[ix])
+                .filter_map(|ix| Some((ix, self.timed[ix].as_ref()?.duration())))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((ix, _)) = timed {
+                return Some(ix);
+            }
+        }
         (problem * self.seeds..(problem + 1) * self.seeds)
             .filter(|&i| self.valid[i])
             .min_by(|&a, &b| self.length[a].total_cmp(&self.length[b]))
@@ -625,7 +675,7 @@ impl PlanResult {
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with [`PlanOptions::seeds`], trajectory
-/// optimization too. [`PlanResult::at`] gives each problem's shortest path, or why it has none.
+/// optimization too. [`PlanResult::at`] gives the selected valid seed or the problem's failure.
 /// Problems that hold objects ([`PlanProblem::holding`]) run as a batch for each set of objects
 /// and grasps, in parallel, on the device's hardware; `device` must not hold one in those hands
 /// already.
@@ -636,7 +686,11 @@ pub fn plan(
     o: &PlanOptions,
 ) -> Result<PlanResult> {
     o.check()?;
-    plan_with(device, worlds, problems, &o.settings())
+    let settings = o.settings();
+    if device.robot().hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
+        return plan_with(device, worlds, problems, &settings);
+    }
+    crate::together::plan_coordinated(device, worlds, problems, o, &settings)
 }
 
 /// [`plan`] with the settings `o` fills in, the constants a caller cannot change among them.
@@ -650,7 +704,14 @@ pub(crate) fn plan_with(
     let deadline = o
         .time_budget
         .and_then(|budget| Instant::now().checked_add(budget));
-    let robot = device.robot();
+    let problems = corrected_starts(device.robot(), problems)?;
+    plan_from_starts(device, worlds, &problems, o, deadline)
+}
+
+pub(crate) fn corrected_starts<'a>(
+    robot: &Robot,
+    problems: &'a [PlanProblem],
+) -> Result<Cow<'a, [PlanProblem]>> {
     let mut corrected =
         robot.correct_starts(problems, "problem", |p| &p.start, |p| &mut p.start)?;
     // When `RobotOptions::limit_tolerance` clamped a held joint in `start`, a joint goal copied
@@ -670,9 +731,37 @@ pub(crate) fn plan_with(
             }
         }
     }
-    check(robot, worlds, &corrected, o)?;
-    let pinned = hands_pinned(robot, &corrected)?;
-    let problems = pinned.as_ref();
+    Ok(corrected)
+}
+
+pub(crate) fn check_problems<'a>(
+    robot: &Robot,
+    worlds: &Worlds,
+    problems: &'a [PlanProblem],
+    o: &PlanSettings,
+) -> Result<Cow<'a, [PlanProblem]>> {
+    check(robot, worlds, problems, o)?;
+    hands_pinned(robot, problems)
+}
+
+pub(crate) fn plan_from_starts(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    o: &PlanSettings,
+    deadline: Option<Instant>,
+) -> Result<PlanResult> {
+    let pinned = check_problems(device.robot(), worlds, problems, o)?;
+    plan_checked(device, worlds, pinned.as_ref(), o, deadline)
+}
+
+pub(crate) fn plan_checked(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    o: &PlanSettings,
+    deadline: Option<Instant>,
+) -> Result<PlanResult> {
     let goals = resolve(device, worlds, problems, o, deadline)?;
     // Problems whose pose goals IK found no way to reach fail before planning.
     let planning: Vec<usize> = (0..problems.len())
@@ -740,8 +829,8 @@ fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a
 
 /// Problems with every goal a configuration, and why those whose pose goals IK found no way to
 /// reach have none.
-struct Resolved {
-    problems: Vec<PlanProblem>,
+struct Resolved<'a> {
+    problems: Cow<'a, [PlanProblem]>,
     failures: Vec<Option<PlanFailure>>,
 }
 
@@ -757,16 +846,16 @@ const GOAL_SEED_LIMIT: usize = 16;
 /// Problems IK finds nothing collision-free for are solved again with more seeds, until
 /// `deadline`; those still without one fail, as `GoalCollides` where IK reached the poses in
 /// collision and `GoalUnreachable` otherwise, or `OutOfTime`.
-fn resolve(
+fn resolve<'a>(
     device: &Device,
     worlds: &Worlds,
-    problems: &[PlanProblem],
+    problems: &'a [PlanProblem],
     o: &PlanSettings,
     deadline: Option<Instant>,
-) -> Result<Resolved> {
+) -> Result<Resolved<'a>> {
     let robot = device.robot();
     let mut out = Resolved {
-        problems: problems.to_vec(),
+        problems: Cow::Borrowed(problems),
         failures: vec![None; problems.len()],
     };
     let mut open: Vec<usize> = (0..problems.len())
@@ -795,7 +884,7 @@ fn resolve(
         let (solved, placed) = ik::solve_ik_near(device, worlds, &ik_problems, &ik_options)?;
         let mut still = vec![];
         for (k, &pi) in open.iter().enumerate() {
-            if !accept_goal(robot, &mut out.problems[pi], &solved, k) {
+            if !accept_goal(robot, &mut out.problems.to_mut()[pi], &solved, k) {
                 still.push((k, pi));
             }
         }
@@ -827,7 +916,7 @@ fn resolve(
                             .as_ref()
                             .expect("`FreeRetry` is set only where `diagnose` ran the retry");
                         let at = item / retry.seeds;
-                        if accept_goal(robot, &mut out.problems[pi], retry, at) {
+                        if accept_goal(robot, &mut out.problems.to_mut()[pi], retry, at) {
                             continue;
                         }
                         PlanFailure::GoalUnreachable {
@@ -958,6 +1047,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
             );
         }
         held::check_holding(robot, worlds, &p.holding, || format!("problem {pi}"))?;
+        if p.ongoing.is_some() {
+            crate::together::check_ongoing(robot, p, pi)?;
+        }
     }
     Ok(())
 }
@@ -1003,6 +1095,7 @@ fn planned(
     let robot = device.robot();
     let seeds = 1 + o.seeds;
     let mut result = PlanResult {
+        timed: Vec::new(),
         seeds,
         paths: vec![Vec::new(); problems.len() * seeds],
         valid: vec![false; problems.len() * seeds],
@@ -1197,6 +1290,8 @@ struct Planning<'call> {
     ahead: Arc<Ahead>,
     /// The problem's constraints, which every check keeps.
     region: Option<Arc<Region>>,
+    /// Held-joint mask shared by simplification, spline fitting, and repair checks.
+    held: Option<Arc<[bool]>>,
     /// Whether a search found a path, and which end of the last search, if any, kept it from
     /// starting.
     found: bool,
@@ -1259,6 +1354,12 @@ impl<'call> Planning<'call> {
             ahead,
             region: (!problem.constraints.is_empty())
                 .then(|| Arc::new(Region::new(robot, &problem.constraints))),
+            held: (!problem.hold.is_empty()).then(|| {
+                let mask: Vec<bool> = (0..robot.dof())
+                    .map(|j| problem.hold.contains(&j))
+                    .collect();
+                Arc::from(mask.as_slice())
+            }),
             found: false,
             blocked: None,
         }
@@ -1266,15 +1367,24 @@ impl<'call> Planning<'call> {
 
     fn repair(&mut self, fit: Box<Fitting<'call>>) {
         let points = fit.first.len() / self.robot.dof();
-        self.phase = Phase::Repair(Box::new(Repair {
-            optimizer: PathOptimizer::new(
+        let region = self
+            .region
+            .as_ref()
+            .map(|_| Arc::new(Region::inset(self.robot, &self.problem.constraints)));
+        let optimizer = if self.problem.hold.is_empty() {
+            PathOptimizer::new(self.robot, points, &repairing(self.o), region)
+        } else {
+            PathOptimizer::new_held(
                 self.robot,
                 points,
                 &repairing(self.o),
-                self.region
-                    .as_ref()
-                    .map(|_| Arc::new(Region::inset(self.robot, &self.problem.constraints))),
-            ),
+                region,
+                &self.problem.hold,
+                &self.problem.start,
+            )
+        };
+        self.phase = Phase::Repair(Box::new(Repair {
+            optimizer,
             spline: fit.first.clone(),
             rounds: 0,
             keep: fit.keeps.last().expect("splines keep a clearance").clone(),
@@ -1299,24 +1409,16 @@ impl<'call> Planning<'call> {
         self.found |= path.is_some();
         self.blocked = blocked;
         self.phase = match path {
-            Some(path) => {
-                let held = (!self.problem.hold.is_empty()).then(|| {
-                    let mask: Vec<bool> = (0..self.robot.dof())
-                        .map(|j| self.problem.hold.contains(&j))
-                        .collect();
-                    Arc::from(mask.as_slice())
-                });
-                Phase::Simplify(Box::new(Simplify::new(
-                    self.problem.world.0,
-                    self.robot.dof(),
-                    path,
-                    &self.o.shortcut,
-                    self.region.is_some().then(|| {
-                        Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
-                    }),
-                    held,
-                )))
-            }
+            Some(path) => Phase::Simplify(Box::new(Simplify::new(
+                self.problem.world.0,
+                self.robot.dof(),
+                path,
+                &self.o.shortcut,
+                self.region.is_some().then(|| {
+                    Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
+                }),
+                self.held.clone(),
+            ))),
             None => Phase::Done,
         };
     }
@@ -1469,6 +1571,7 @@ fn next_fit(
         return Some(EdgeQuery {
             keep,
             region: fit.region.clone(),
+            held: fit.held.clone(),
             ..EdgeQuery::states(problem.world.0, edges)
         });
     }
@@ -1478,7 +1581,7 @@ fn next_fit(
 /// between the samples it is checked at; at most the shortcuts' clearance. Splines keep it between
 /// the robot's links too, for the same reason ([`spline_keeps`]): a curve cutting a corner past a
 /// link, or past what a hand holds, would pass into it between its samples.
-const SPLINE_MARGIN: f32 = 0.002;
+pub(crate) const SPLINE_MARGIN: f32 = 0.002;
 
 /// What a searched spline keeps away from `ends`, round by round, each clearance ramped to nothing
 /// over `o.clearance_ramp` toward them: from the world, the shortcuts' clearance, then
@@ -1554,6 +1657,7 @@ struct Fitting<'call> {
     /// The problem's constraints, and the projection that puts the points a constrained spline
     /// passes through inside them.
     region: Option<Arc<Region>>,
+    held: Option<Arc<[bool]>>,
     projector: Option<Projector<'call>>,
     /// The first spline at the current count, the smoothed path spread out, which a repair starts
     /// from.
@@ -1788,6 +1892,7 @@ impl Search for Planning<'_> {
                         from: 0,
                         relaxing: None,
                         region: self.region.clone(),
+                        held: self.held.clone(),
                         projector,
                         first: vec![],
                         timed: vec![],
@@ -1852,6 +1957,7 @@ impl Search for Planning<'_> {
                     return Some(EdgeQuery {
                         keep,
                         region: self.region.clone(),
+                        held: self.held.clone(),
                         ..EdgeQuery::states(self.problem.world.0, edges)
                     });
                 }
@@ -2705,6 +2811,7 @@ mod tests {
             (straight(2 * o.control_points), true),
         ] {
             let mut result = PlanResult {
+                timed: Vec::new(),
                 seeds: 1 + o.seeds,
                 paths: vec![searched, vec![], vec![]],
                 valid: vec![true, false, false],
@@ -2801,6 +2908,7 @@ mod tests {
             from: 0,
             relaxing: None,
             region: None,
+            held: None,
             projector: None,
             first: vec![],
             timed: vec![],
@@ -2910,6 +3018,7 @@ mod tests {
                 from: 0,
                 relaxing: None,
                 region: None,
+                held: None,
                 projector: None,
                 first: vec![],
                 timed: vec![],

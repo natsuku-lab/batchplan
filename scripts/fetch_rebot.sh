@@ -3,7 +3,7 @@
 # https://github.com/Seeed-Projects/reBot-DevArm) at a pinned commit, verifies every file's
 # checksum, and writes a copy of its URDF with `tcp`, the grasp point between the fingers 2 cm
 # behind their tips (z out of the gripper, y along the fingers' travel), the frame
-# `datagen/examples/handover/` plans for.
+# `datagen/examples/handover/` plans for, and a second copy with the welding torch mounted at tcp.
 #
 #   scripts/fetch_rebot.sh [dir=data/rebot]
 set -euo pipefail
@@ -83,4 +83,25 @@ SUMS
 # The grasp point 2 cm behind the fingertips, which end at end_link's origin along its x axis.
 TCP='  <link name="tcp" />\n  <joint name="tcp_joint" type="fixed">\n    <origin xyz="-0.02 0 0" rpy="0 1.5708 0" />\n    <parent link="end_link" />\n    <child link="tcp" />\n  </joint>\n</robot>'
 sed "s#</robot>#$TCP#" "$DIR/DM/urdf/ReBot_Arm_DM.urdf" > "$DIR/DM/urdf/ReBot_Arm_DM_tcp.urdf"
+
+# The torch's barrel, collar, bent neck, insulator, nozzle and wire, in the grasp frame.
+{
+  sed '/<\/robot>/d' "$DIR/DM/urdf/ReBot_Arm_DM_tcp.urdf"
+  cat <<'URDF'
+  <link name="torch">
+    <collision><origin xyz="0 0 0" rpy="0 0 0"/><geometry><cylinder radius="0.013" length="0.066"/></geometry></collision>
+    <collision><origin xyz="0 0 0.037" rpy="0 0 0"/><geometry><cylinder radius="0.015" length="0.014"/></geometry></collision>
+    <collision><origin xyz="0.009 0 0.055" rpy="0 0.605545 0"/><geometry><cylinder radius="0.006" length="0.031623"/></geometry></collision>
+    <collision><origin xyz="0.018 0 0.0735" rpy="0 0 0"/><geometry><cylinder radius="0.008" length="0.015"/></geometry></collision>
+    <collision><origin xyz="0.018 0 0.092" rpy="0 0 0"/><geometry><cylinder radius="0.0065" length="0.024"/></geometry></collision>
+    <collision><origin xyz="0.018 0 0.106" rpy="0 0 0"/><geometry><cylinder radius="0.002" length="0.006"/></geometry></collision>
+  </link>
+  <joint name="mount_torch" type="fixed"><parent link="tcp"/><child link="torch"/></joint>
+  <link name="wire_tip"/>
+  <joint name="wire_tip_joint" type="fixed">
+    <parent link="torch"/><child link="wire_tip"/><origin xyz="0.018 0 0.109"/>
+  </joint>
+</robot>
+URDF
+} > "$DIR/DM/urdf/ReBot_Arm_DM_torch.urdf"
 echo "reBot B601-DM in $DIR/DM (CERN-OHL-W-2.0, see $DIR/LICENSE)"

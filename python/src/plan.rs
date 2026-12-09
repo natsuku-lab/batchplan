@@ -111,6 +111,9 @@ value_class! {
         /// Joints that stay where `start` has them, as an arm that waits while another moves;
         /// `goal` has the same values there.
         hold: Vec<usize>,
+        /// Previous trajectory and elapsed seconds. Its joints listed in `hold` keep moving
+        /// on their original clock. Read the combined executable motion from `Planned.trajectory`.
+        ongoing: Option<(batchplan::Trajectory, f32)>,
         /// Where the hands must stay along the whole path, as a tray carried upright; `start` and
         /// `goal` must keep them. Every state the path is checked at keeps them.
         constraints: Vec<batchplan::HandConstraint>,
@@ -231,6 +234,12 @@ mirror_enum! {
         /// A path was found, but no spline along it (fitted, repaired, or with more control points)
         /// checked collision-free, or followed the start's motion.
         NoSpline(),
+        /// The moving hand and time, with the penetrating contacts on the proposed trajectory.
+        MotionConflict {
+            hand: Out<batchplan::Hand>,
+            time: Out<f32>,
+            contacts: Out<Vec<batchplan::Contact>>,
+        },
         /// The time budget ran out first.
         OutOfTime(),
     }
@@ -250,9 +259,8 @@ impl Field for batchplan::PlanFailure {
     }
 }
 
-/// What `plan` found: problem `i`'s answer, `result[i]`, its shortest valid path (a `Planned`:
-/// `path`, `valid` and `length`), or a `PlanFailure` saying why it has none. `seeds(i)` gives each
-/// seed's path: the searched one, then the optimized ones.
+/// Read problem `i`'s selected motion or failure with `result[i]`. Coordinated candidates are
+/// ranked by duration, other paths by joint-space length. Inspect every seed with `seeds(i)`.
 #[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct PlanResult {
     pub(crate) result: batchplan::PlanResult,
@@ -276,7 +284,7 @@ impl PlanResult {
         self.result.iter().len()
     }
 
-    /// Problem `problem`'s shortest valid path (a `Planned`), or why it has none.
+    /// Problem `problem`'s selected motion or the reason it failed.
     fn __getitem__<'py>(
         &self,
         py: Python<'py>,
@@ -285,6 +293,12 @@ impl PlanResult {
         match self.result.at(self.problem(problem)?) {
             Ok(planned) => Ok(Either::Left(Planned {
                 path: self.path(py, planned.path)?,
+                trajectory: planned
+                    .trajectory
+                    .cloned()
+                    .map(super::timing::Trajectory)
+                    .map(|t| Py::new(py, t))
+                    .transpose()?,
                 valid: planned.valid,
                 length: field::shortest(planned.length),
             })),
@@ -300,6 +314,12 @@ impl PlanResult {
             Ok(PlanSeed {
                 path: (!seed.path.is_empty())
                     .then(|| self.path(py, seed.path))
+                    .transpose()?,
+                trajectory: seed
+                    .trajectory
+                    .cloned()
+                    .map(super::timing::Trajectory)
+                    .map(|t| Py::new(py, t))
                     .transpose()?,
                 valid: seed.valid,
                 length: field::shortest(seed.length),
@@ -318,10 +338,11 @@ impl PlanResult {
 }
 
 crate::field::data_class! {
-    /// A problem's shortest valid path as B-spline control points `(points, dof)`.
+    /// A selected path. Use `trajectory` when present, otherwise time the control points in `path`.
     #[pyclass(module = "batchplan", frozen, get_all)]
     pub(crate) struct Planned {
         path: Py<numpy::PyArrayDyn<f32>>,
+        trajectory: Option<Py<super::timing::Trajectory>>,
         valid: bool,
         length: f64,
     }
@@ -334,6 +355,7 @@ crate::field::data_class! {
     #[pyclass(module = "batchplan", frozen, get_all)]
     pub(crate) struct PlanSeed {
         path: Option<Py<numpy::PyArrayDyn<f32>>>,
+        trajectory: Option<Py<super::timing::Trajectory>>,
         valid: bool,
         length: f64,
     }

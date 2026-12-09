@@ -23,14 +23,14 @@ exclude = ["demos", "python"]
 # The version of the three crates, batchplan, `batchplan-miru` and `batchplan-data`, released
 # together under one tag.
 [workspace.package]
-version = "0.19.1"
+version = "0.20.0"
 
 # The math types in the crates' interfaces: one version, so a `Vec3` passes between them.
 [workspace.dependencies]
 glam = { version = "0.33", features = ["serde"] }
 # `batchplan-miru`'s and `batchplan-data`'s requirement on batchplan names the version above; the
 # release workflow checks that they match.
-batchplan = { path = ".", version = "0.19.1", default-features = false, features = ["plan"] }
+batchplan = { path = ".", version = "0.20.0", default-features = false, features = ["plan"] }
 
 [dependencies]
 anyhow = "1"
@@ -160,7 +160,7 @@ name = "latency"
 required-features = ["plan"]
 
 [[example]]
-name = "many_arms"
+name = "many_arm_weld"
 test = true
 required-features = ["plan"]
 
@@ -205,17 +205,7 @@ name = "tool_paths"
 required-features = ["plan"]
 
 [[example]]
-name = "two_arms"
-test = true
-required-features = ["plan"]
-
-[[example]]
 name = "turns"
-required-features = ["plan"]
-
-[[example]]
-name = "two_arm_queries"
-test = true
 required-features = ["plan"]
 
 [[test]]
@@ -308,6 +298,10 @@ required-features = ["plan"]
 
 [[test]]
 name = "threads"
+required-features = ["plan"]
+
+[[test]]
+name = "together"
 required-features = ["plan"]
 
 [[test]]

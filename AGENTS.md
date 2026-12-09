@@ -57,8 +57,8 @@ MuJoCo. [Qualification procedure](docs/robots.md#qualifying-a-robot)
 
 Keep the input problems with their results so failures can be mapped back to the correct scene.
 Read each problem's answer, including failures inside a successful batch call. Print the failure
-before tuning. Send sampled joint states to a controller. A plan's spline control points have
-no timestamps and generally lie off the path.
+before tuning. Sample the plan’s `trajectory` when present. Otherwise time its spline before
+sending joint states to a controller. [Executable trajectories](docs/planning.md#executable-trajectories)
 
 ## Diagnose a failed request, in order
 

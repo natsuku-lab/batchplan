@@ -16,7 +16,7 @@ use crate::robot::{JointKind, Robot};
 
 /// The values link `link`'s joint takes while each actuated joint `dof` is within `range(dof)`,
 /// and whether cutting that range narrows them.
-fn joint_values(
+pub(crate) fn joint_values(
     robot: &Robot,
     link: usize,
     range: impl Fn(usize) -> (f64, f64),
@@ -320,7 +320,7 @@ impl<'a> PairChains<'a> {
                             rl + tot,
                             joints[idx],
                         );
-                        2.0 * reach * (0.5 * travel.min(PI)).sin()
+                        revolute_displacement(reach, travel)
                     }
                 };
                 tot += term;
@@ -1071,4 +1071,9 @@ pub(crate) fn proven_apart(
             matches!(chains.prove_par(pair_budget), Meeting::Never)
         })
         .collect()
+}
+
+/// Maximum chord swept by a point at most `reach` from the joint axis.
+pub(crate) fn revolute_displacement(reach: f64, travel: f64) -> f64 {
+    2.0 * reach * (0.5 * travel.min(PI)).sin()
 }

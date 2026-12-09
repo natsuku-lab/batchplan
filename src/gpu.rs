@@ -1024,12 +1024,16 @@ fn link_world_collision(
             }}
         }}
         var gap = 0.0;
+        var skip = false;
         if (HAS_GRIDS && u32(o.center.w) == SDF) {{
-            gap = grid_gap(o, bc, rad) - pair_clear;
+            let raw = grid_gap(o, bc, rad);
+            gap = raw - pair_clear;
+            skip = (pair_clear >= 0.0 || raw > 0.0) && gap > pair_gate;
         }} else {{
             gap = obstacle_distance(o, bc).w - rad - pair_clear;
+            skip = gap > pair_gate;
         }}
-        if (gap > pair_gate) {{
+        if (skip) {{
             res.wmin = min(res.wmin, gap);
             continue;
         }}
@@ -1784,12 +1788,16 @@ fn collision(
                     }}
                 }}
                 var gap = 0.0;
+                var skip = false;
                 if (HAS_GRIDS && u32(o.center.w) == SDF) {{
-                    gap = grid_gap(o, bc, bl.w) - pair_clear;
+                    let raw = grid_gap(o, bc, bl.w);
+                    gap = raw - pair_clear;
+                    skip = (pair_clear >= 0.0 || raw > 0.0) && gap > pair_gate;
                 }} else {{
                     gap = obstacle_distance(o, bc).w - bl.w - pair_clear;
+                    skip = gap > pair_gate;
                 }}
-                if (gap > pair_gate) {{
+                if (skip) {{
                     wmin = min(wmin, gap);
                     continue;
                 }}

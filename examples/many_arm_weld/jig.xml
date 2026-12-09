@@ -1,0 +1,18 @@
+<mujoco model="welding_jig">
+  <worldbody>
+    <geom name="floor" type="box" pos="0 0 -0.05" size="2 2 0.05" />
+    <geom name="perforated_platen" type="box" pos="0 0 .074" size=".54 .29 .014" />
+    <geom name="platen_foot_-0.44" type="box" pos="-0.440000 0.000000 0.030000" size=".042 .247 .03" />
+    <geom name="platen_foot_0.44" type="box" pos="0.440000 0.000000 0.030000" size=".042 .247 .03" />
+    <geom name="bb_post" type="cylinder" fromto="-0.020323 -0.123141 0.089000 -0.020323 -0.123141 0.159359" size=".014" />
+    <geom name="bb_mandrel" type="cylinder" fromto="-0.020323 -0.123141 0.159359 -0.020323 -0.191971 0.257657" size="0.011" />
+    <geom name="bb_foot" type="box" pos="-0.020323 -0.123141 0.095000" size=".036 .031 .007" />
+    <geom name="rear_post" type="cylinder" fromto="-0.435323 -0.065385 0.089000 -0.435323 -0.065385 0.157073" size=".014" />
+    <geom name="rear_mandrel" type="cylinder" fromto="-0.435323 -0.065385 0.157073 -0.435323 -0.168629 0.304520" size="0.0045" />
+    <geom name="rear_foot" type="box" pos="-0.435323 -0.065385 0.095000" size=".036 .031 .007" />
+    <geom name="headstock_leg" type="cylinder" fromto="0.442577 0.143495 0.090000 0.442577 0.143495 0.431514" size=".019" />
+    <geom name="headstock_base" type="box" pos="0.442577 0.143495 0.095000" size=".04 .035 .007" />
+    <geom name="headstock_cone" type="cylinder" fromto="0.442577 0.143495 0.431514 0.432677 0.169284 0.449571" size=".021" />
+    <geom name="headstock_pilot" type="cylinder" fromto="0.432677 0.169284 0.449571 0.423977 0.191947 0.465440" size=".012" />
+  </worldbody>
+</mujoco>

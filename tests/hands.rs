@@ -485,6 +485,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
                 start: a.clone(),
                 goal: goal.into(),
                 start_motion: None,
+                ongoing: None,
                 hold: right.clone(),
                 constraints: vec![],
                 holding: vec![],

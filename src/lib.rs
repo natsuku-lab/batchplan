@@ -111,6 +111,8 @@ mod surface;
 pub mod task;
 pub mod timing;
 #[cfg(feature = "plan")]
+mod together;
+#[cfg(feature = "plan")]
 pub mod tool_path;
 mod topp;
 #[cfg(feature = "plan")]
@@ -277,6 +279,7 @@ mod tests {
             support: false,
         };
         let trajectory = Trajectory {
+            remaining: None,
             dof: 1,
             control_points: vec![0.0; 7],
             knot_interval: 1.0,

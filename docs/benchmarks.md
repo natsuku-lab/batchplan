@@ -598,6 +598,10 @@ cargo run --release -p batchplan-data --example handover -- 512  # add --cpu for
 cargo run --release -p batchplan-data --features lerobot --example handover -- 16 --lerobot data/handover
 .venv/bin/python scripts/replay_mujoco.py data/handover data/handover_video
 
+# Fifty one-shot joint-goal plans for all arms of the welding cell (2 to 8 arms)
+scripts/fetch_bicycle_frame.sh                     # also run scripts/fetch_rebot.sh above
+cargo run --release --example many_arm_weld -- --arms 8 --reach
+
 # The 2,600 problems on every device (downloads robometrics' YAML and VAMP's Panda spheres at pinned commits, with checksums)
 scripts/fetch_benchmark.sh
 cargo run --release --example benchmark                # the table's timings; with --meshes, its mesh column

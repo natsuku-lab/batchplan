@@ -879,6 +879,15 @@ impl Device {
             .trajopt(worlds, item_world, item_region, paths, o, deadline)
     }
 
+    #[cfg(feature = "plan")]
+    pub(crate) fn contact_world<'a>(
+        &self,
+        worlds: &'a Worlds,
+        world: WorldId,
+    ) -> &'a crate::cpu::CpuWorld {
+        &self.backend.checked(worlds)[world.0]
+    }
+
     /// Whether `worlds` were uploaded to this device, for links named as this robot's: their
     /// touch sets hold link indices.
     pub(crate) fn check_worlds(&self, worlds: &Worlds) -> Result<()> {

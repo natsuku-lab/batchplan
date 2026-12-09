@@ -186,6 +186,8 @@ pub(crate) struct PlacedGrid {
     pub(crate) rot: Mat3,
     pub(crate) center: Vec3,
     pub(crate) grid: Arc<SdfGrid>,
+    #[cfg(feature = "plan")]
+    pub(crate) sweep_slope: std::sync::OnceLock<(f64, f64)>,
     pub(crate) bounds: GridBox,
 }
 
@@ -429,10 +431,6 @@ pub(crate) struct CpuWorld {
         expect(dead_code, reason = "read by SIMD lanes under `plan`")
     )]
     pub(crate) bounds: Vec<BoundingSphere>,
-    #[cfg_attr(
-        not(feature = "plan"),
-        expect(dead_code, reason = "read by SIMD lanes under `plan`")
-    )]
     pub(crate) aabbs: Vec<(Vec3, Vec3)>,
     pub(crate) grids: Vec<PlacedGrid>,
     pub(crate) runs: Vec<Run>,
@@ -497,6 +495,8 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                             rot,
                             center,
                             grid: grid.clone(),
+                            #[cfg(feature = "plan")]
+                            sweep_slope: Default::default(),
                             bounds: GridBox::of(grid, rot, center),
                         });
                         grid_obstacles.push(k);
@@ -659,7 +659,7 @@ struct Stack {
 // Ryzen lost 75% to 89% wherever the function read the point's y and z in one load from the
 // caller's two stores of it, which it cannot forward.
 #[inline(always)]
-fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
+pub(crate) fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
     let p = *p;
     match *o {
         Prepared::Cuboid {
@@ -681,6 +681,34 @@ fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
     }
 }
 
+/// Multiplicative radius and margin slack (`1 + 1e-4`): dominates `world::unit`'s non-orthogonality
+/// (`<= 1e-6`), `into_frame` `f32` dot-product rounding (`<= 32 * f32::EPSILON`), and non-Sterbenz
+/// subtraction rounding (`<= 0.5 * f32::EPSILON`) across all finite ranges.
+pub(crate) const RADIUS_PAD_SCALE: f32 = 1.0001;
+/// Outward-rounding ULP scale (`4 * f32::EPSILON`): inflating `r` by
+/// `(max(|c.x|, |c.y|, |c.z|) + r) * OUTWARD_ULP_SCALE + MIN_POSITIVE` moves every finite `f32`
+/// endpoint `c ± r_out` outward by at least 2.8 ULPs, covering both `0.5 ulp` from `c ± r`
+/// rounding and up to `1.0 ulp` drift between `rot * bound_center + pos` and
+/// `rot * sphere_center + pos` at any coordinate scale.
+pub(crate) const OUTWARD_ULP_SCALE: f32 = 4.0 * f32::EPSILON;
+
+/// Inflates a placed bounding sphere radius `r` at world center `c` so `[c - r_out, c + r_out]`
+/// and sphere-sphere / sphere-box distance tests absorb placement and endpoint rounding at any
+/// finite coordinate scale.
+#[inline(always)]
+pub(crate) fn outward_radius(c: Vec3, r: f32) -> f32 {
+    let scale = c.x.abs().max(c.y.abs()).max(c.z.abs()) + r;
+    r + (scale * OUTWARD_ULP_SCALE + f32::MIN_POSITIVE)
+}
+
+/// Outward-rounded scalar AABB `[c - r_out, c + r_out]` matching `lanes::outward_bounds`.
+#[cfg(feature = "plan")]
+#[inline(always)]
+pub(crate) fn outward_aabb(c: Vec3, r: f32) -> (Vec3, Vec3) {
+    let ext = Vec3::splat(outward_radius(c, r));
+    (c - ext, c + ext)
+}
+
 /// At least how far a distance grid is from every point within `radius` of `p`, where that is
 /// positive: the distance of `p` from the grid's box less `radius`, and less what the grid's
 /// values outside the box may lie below the distance to it. A grid's values are interpolated, so
@@ -692,6 +720,13 @@ pub(crate) fn grid_gap(grid: &GridBox, p: Vec3, radius: f32) -> f32 {
         .max(0.0)
         - radius
         + grid.sunk
+}
+
+/// Signed distance from `p` to a placed distance grid.
+#[cfg(feature = "plan")]
+#[inline]
+pub(crate) fn grid_distance(g: &PlacedGrid, p: Vec3) -> f32 {
+    sdf::grid_value(&g.grid, g.rot.transpose() * (p - g.center))
 }
 
 /// Sphere `$s`'s part, at distance `$dist` from an obstacle along `$g`, of `collision`'s world
@@ -1388,8 +1423,11 @@ fn grid_run_guarded<const GRADIENT: bool>(
             Some(c) => (c, w.margin, world_gate),
         };
         let g = &world.grids[j];
-        let gap = grid_gap(&g.bounds, bc, radius) - shift;
-        if gap > pair_gate {
+        let raw = grid_gap(&g.bounds, bc, radius);
+        let gap = raw - shift;
+        // `grid_gap` clamps distances inside the grid box to zero, so a negative guard (`shift < 0`)
+        // cannot trust `raw - shift` unless `raw > 0` proves the sphere lies outside the box.
+        if (shift >= 0.0 || raw > 0.0) && gap > pair_gate {
             wmin = wmin.min(gap);
             continue;
         }
@@ -1421,10 +1459,17 @@ fn grid_run_guarded<const GRADIENT: bool>(
 /// come nearer than `within` at the configuration behind `fk` in `world`, nearest first
 /// (`Device::contacts`): `collision`'s distances, without its gates, skipping what it skips.
 pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) -> Vec<Contact> {
-    let center = |s: usize| {
-        let sphere = &robot.spheres[s];
-        fk.rot[sphere.link] * sphere.center + fk.pos[sphere.link]
-    };
+    let centers: Vec<_> = robot
+        .spheres
+        .iter()
+        .map(|s| fk.rot[s.link] * s.center + fk.pos[s.link])
+        .collect();
+    let bounds: Vec<_> = robot
+        .link_bounds
+        .iter()
+        .enumerate()
+        .map(|(l, b)| fk.rot[l] * Vec3::new(b[0], b[1], b[2]) + fk.pos[l])
+        .collect();
     let part = |link: usize| crate::held::part(&robot.links[link].name);
     let mut out = vec![];
     for (link, &[first, count]) in robot.sphere_ranges.iter().enumerate() {
@@ -1439,6 +1484,21 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                     continue;
                 }
                 let shift = world.touch.guard(k, link).unwrap_or(0.0);
+                let bc = bounds[link];
+                let radius = outward_radius(bc, robot.link_bounds[link][3]);
+                let gate = within.max(0.) * RADIUS_PAD_SCALE + 1e-5;
+                if run.grids {
+                    let raw = grid_gap(&world.grids[j].bounds, bc, radius);
+                    if (shift >= 0.0 || raw > 0.0) && raw - shift > gate {
+                        continue;
+                    }
+                } else {
+                    let (lo, hi) = world.aabbs[j];
+                    let gap = (lo - bc).max(bc - hi).max_element() - radius;
+                    if gap - shift > gate {
+                        continue;
+                    }
+                }
                 let value = |p: Vec3| match run.grids {
                     true => {
                         let g = &world.grids[j];
@@ -1448,7 +1508,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                 };
                 let mut distance = FAR;
                 for s in first as usize..(first + count) as usize {
-                    distance = distance.min(value(center(s)) - robot.spheres[s].radius - shift);
+                    distance = distance.min(value(centers[s]) - robot.spheres[s].radius - shift);
                 }
                 if distance < within {
                     out.push(Contact::World {
@@ -1461,10 +1521,18 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
         }
     }
     for lp in &robot.self_link_pairs {
+        let (a, b) = (lp.a as usize, lp.b as usize);
+        let reach = outward_radius(bounds[a], robot.link_bounds[a][3])
+            + outward_radius(bounds[b], robot.link_bounds[b][3])
+            + within.max(0.) * RADIUS_PAD_SCALE
+            + 1e-5;
+        if bounds[a].distance_squared(bounds[b]) > reach * reach {
+            continue;
+        }
         let mut distance = FAR;
         for &[a, b] in &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize] {
             let (sa, sb) = (&robot.spheres[a as usize], &robot.spheres[b as usize]);
-            let apart = (center(a as usize) - center(b as usize)).length();
+            let apart = (centers[a as usize] - centers[b as usize]).length();
             distance =
                 distance.min(apart - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer));
         }
@@ -2821,12 +2889,505 @@ pub(crate) fn optimize_path(
 }
 
 #[cfg(feature = "plan")]
+/// Precomputed stationary geometry and link-pair schedule for [`PathOptimizer`] when joints are
+/// held fixed, so only the moving joints' links, spheres, and incident pairs run per sample.
+struct HeldOpt {
+    held_joints: Vec<usize>,
+    free_joints: Vec<usize>,
+    held_mask: Vec<bool>,
+    start: Vec<f32>,
+    link_moving: Vec<bool>,
+    moving_links: Vec<usize>,
+    moving_sphere_links: Vec<usize>,
+    moving_world_links: Vec<usize>,
+    intra_moving_pairs: Vec<(usize, usize)>,
+    stationary_groups: Vec<StationaryGroup>,
+    stationary_fk: Fk,
+    stationary_centers: Vec<Vec3>,
+    stationary_bounds: Vec<Vec3>,
+    stationary_clusters: Vec<Vec3>,
+}
+
+#[cfg(feature = "plan")]
+struct StationaryGroup {
+    aabb: (Vec3, Vec3),
+    /// `(moving_link, stationary_link)` pairs checked when `moving_aabb` overlaps `aabb`.
+    pairs: Vec<(usize, usize)>,
+}
+
+#[cfg(feature = "plan")]
+impl HeldOpt {
+    fn new(robot: &Robot, hold: &[usize], start: &[f32]) -> Self {
+        let n = robot.dof();
+        let nl = robot.links.len();
+        let mut held_mask = vec![false; n];
+        for &j in hold {
+            held_mask[j] = true;
+        }
+        let held_joints: Vec<usize> = (0..n).filter(|&j| held_mask[j]).collect();
+        let free_joints: Vec<usize> = (0..n).filter(|&j| !held_mask[j]).collect();
+        let mut link_moving = vec![false; nl];
+        for (i, link) in robot.links.iter().enumerate() {
+            let parent_moves = link.parent.is_some_and(|p| link_moving[p]);
+            let self_moves = link.joint.actuation().is_some_and(|(j, _)| !held_mask[j]);
+            link_moving[i] = parent_moves || self_moves;
+        }
+        let moving_links: Vec<usize> = (0..nl).filter(|&i| link_moving[i]).collect();
+        let moving_sphere_links: Vec<usize> = (0..nl)
+            .filter(|&i| link_moving[i] && robot.sphere_ranges[i][1] > 0)
+            .collect();
+        let moving_world_links: Vec<usize> = (0..nl)
+            .filter(|&i| {
+                link_moving[i] && robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty()
+            })
+            .collect();
+        let stationary_fk = robot.fk(start);
+        let stationary_centers: Vec<Vec3> = robot
+            .spheres
+            .iter()
+            .map(|sp| stationary_fk.rot[sp.link] * sp.center + stationary_fk.pos[sp.link])
+            .collect();
+        let stationary_bounds: Vec<Vec3> = robot
+            .link_bounds
+            .iter()
+            .enumerate()
+            .map(|(l, b)| {
+                if robot.sphere_ranges[l][1] > 0 {
+                    stationary_fk.rot[l] * Vec3::new(b[0], b[1], b[2]) + stationary_fk.pos[l]
+                } else {
+                    Vec3::ZERO
+                }
+            })
+            .collect();
+        let mut stationary_clusters = if robot.has_clusters {
+            vec![Vec3::ZERO; robot.link_clusters.len()]
+        } else {
+            Vec::new()
+        };
+        if robot.has_clusters {
+            for (link, &[base, count]) in robot.cluster_ranges.iter().enumerate() {
+                if count > 1 {
+                    let (base, count) = (base as usize, count as usize);
+                    let (r, p) = (stationary_fk.rot[link], stationary_fk.pos[link]);
+                    for (dst, &cl) in stationary_clusters[base..base + count]
+                        .iter_mut()
+                        .zip(&robot.link_clusters[base..base + count])
+                    {
+                        *dst = r * Vec3::new(cl[0], cl[1], cl[2]) + p;
+                    }
+                }
+            }
+        }
+        // Group stationary links by their top-most non-root ancestor (typically one group per
+        // stationary arm) so separated stationary arms skip all their link pairs in one AABB test.
+        let mut root_group = vec![0usize; nl];
+        for (i, link) in robot.links.iter().enumerate() {
+            root_group[i] = match link.parent {
+                None => i,
+                Some(p) if robot.links[p].parent.is_none() => i,
+                Some(p) => root_group[p],
+            };
+        }
+        let mut intra_moving_pairs = Vec::new();
+        let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        for lp in &robot.self_link_pairs {
+            let (a, b) = (lp.a as usize, lp.b as usize);
+            match (link_moving[a], link_moving[b]) {
+                (false, false) => {}
+                (true, true) => intra_moving_pairs.push((a, b)),
+                (true, false) => by_group.entry(root_group[b]).or_default().push((a, b)),
+                (false, true) => by_group.entry(root_group[a]).or_default().push((b, a)),
+            }
+        }
+        let stationary_groups = by_group
+            .into_values()
+            .map(|pairs| {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for &(_, s_link) in &pairs {
+                    let c = stationary_bounds[s_link];
+                    let (l_lo, l_hi) = outward_aabb(c, robot.link_bounds[s_link][3]);
+                    lo = lo.min(l_lo);
+                    hi = hi.max(l_hi);
+                }
+                StationaryGroup {
+                    aabb: (lo, hi),
+                    pairs,
+                }
+            })
+            .collect();
+        Self {
+            held_joints,
+            free_joints,
+            held_mask,
+            start: start.to_vec(),
+            link_moving,
+            moving_links,
+            moving_sphere_links,
+            moving_world_links,
+            intra_moving_pairs,
+            stationary_groups,
+            stationary_fk,
+            stationary_centers,
+            stationary_bounds,
+            stationary_clusters,
+        }
+    }
+
+    fn init_scratch(&self, robot: &Robot) -> Scratch {
+        let mut s = Scratch::new(robot);
+        self.seed_scratch(&mut s);
+        s
+    }
+
+    fn seed_scratch(&self, s: &mut Scratch) {
+        s.q.copy_from_slice(&self.start);
+        s.fk.clone_from(&self.stationary_fk);
+        s.collision
+            .centers
+            .copy_from_slice(&self.stationary_centers);
+        s.collision
+            .bound_centers
+            .copy_from_slice(&self.stationary_bounds);
+        s.collision
+            .cluster_centers
+            .copy_from_slice(&self.stationary_clusters);
+    }
+}
+
+#[cfg(feature = "plan")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot held-joint self-collision pair helper"
+)]
+#[inline]
+fn self_pair_held<const GRADIENT: bool>(
+    robot: &Robot,
+    w: &CollisionWeights,
+    (bc_all, cc_all): (&[Vec3], &[Vec3]),
+    sc: &[Vec3],
+    (la, lb): (usize, usize),
+    (move_a, move_b): (bool, bool),
+    cost: &mut f32,
+    touched: &mut bool,
+    (force, moment): (&mut [Vec3], &mut [Vec3]),
+) {
+    let gate = w.self_margin.max(0.0);
+    let slack_gate = gate * RADIUS_PAD_SCALE + 1e-5;
+    let (ba, bb) = (robot.link_bounds[la], robot.link_bounds[lb]);
+    let (ca_bound0, cb_bound0) = (bc_all[la], bc_all[lb]);
+    let (ra_bound, rb_bound) = (
+        outward_radius(ca_bound0, ba[3]),
+        outward_radius(cb_bound0, bb[3]),
+    );
+    let reach = slack_gate + ra_bound + rb_bound;
+    if (ca_bound0 - cb_bound0).length_squared() > reach * reach {
+        return;
+    }
+    let [ca_base0, nca0] = robot.cluster_ranges[la].map(|v| v as usize);
+    let [cb_base0, ncb0] = robot.cluster_ranges[lb].map(|v| v as usize);
+    if !robot.has_clusters || (nca0 <= 1 && ncb0 <= 1) {
+        let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
+        let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
+        let a_side = &robot.spheres[first_a..first_a + count_a];
+        let b_side = &robot.spheres[first_b..first_b + count_b];
+        let b_centers = &sc[first_b..first_b + count_b];
+        for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
+            let ra_s = sa.radius + sa.self_buffer;
+            let r = slack_gate + rb_bound + ra_s;
+            if r > 0.0 && (pa - cb_bound0).length_squared() > r * r {
+                continue;
+            }
+            for (sb, &pb) in b_side.iter().zip(b_centers) {
+                let rb_s = sb.radius + sb.self_buffer;
+                let diff = pa - pb;
+                let d2 = diff.length_squared();
+                let thresh = w.self_margin + ra_s + rb_s + 1e-5;
+                if thresh <= 0.0 || d2 >= thresh * thresh {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let pen = w.self_margin - (dist - ra_s - rb_s);
+                if pen > 0.0 {
+                    *cost += w.self_collision * pen * pen;
+                    if GRADIENT {
+                        let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                        let g = 2.0 * w.self_collision * pen * u;
+                        if move_a {
+                            force[la] -= g;
+                            moment[la] -= pa.cross(g);
+                            *touched = true;
+                        }
+                        if move_b {
+                            force[lb] += g;
+                            moment[lb] += pb.cross(g);
+                            *touched = true;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
+    let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
+    for ca_i in 0..nca0 {
+        let (ca_c, ca_r) = if nca0 > 1 {
+            let cl_a = robot.link_clusters[ca_base0 + ca_i];
+            let cc = cc_all[ca_base0 + ca_i];
+            let cr = outward_radius(cc, cl_a[3]);
+            let r = slack_gate + cr + rb_bound;
+            if r > 0.0 && (cc - cb_bound0).length_squared() > r * r {
+                continue;
+            }
+            (cc, cr)
+        } else {
+            (ca_bound0, ra_bound)
+        };
+        let a_start = first_a + ca_i * CLUSTER_SIZE;
+        let a_end = if nca0 > 1 {
+            (a_start + CLUSTER_SIZE).min(first_a + count_a)
+        } else {
+            first_a + count_a
+        };
+        for cb_i in 0..ncb0 {
+            let (cb_c, cb_r) = if ncb0 > 1 {
+                let cl_b = robot.link_clusters[cb_base0 + cb_i];
+                let cc = cc_all[cb_base0 + cb_i];
+                let cr = outward_radius(cc, cl_b[3]);
+                let r = slack_gate + ca_r + cr;
+                if r > 0.0 && (ca_c - cc).length_squared() > r * r {
+                    continue;
+                }
+                (cc, cr)
+            } else {
+                (cb_bound0, rb_bound)
+            };
+            let b_start = first_b + cb_i * CLUSTER_SIZE;
+            let b_end = if ncb0 > 1 {
+                (b_start + CLUSTER_SIZE).min(first_b + count_b)
+            } else {
+                first_b + count_b
+            };
+            for sa_idx in a_start..a_end {
+                let sa = &robot.spheres[sa_idx];
+                let pa = sc[sa_idx];
+                let ra_s = sa.radius + sa.self_buffer;
+                let r = slack_gate + ra_s + cb_r;
+                if r > 0.0 && (pa - cb_c).length_squared() > r * r {
+                    continue;
+                }
+                for sb_idx in b_start..b_end {
+                    let sb = &robot.spheres[sb_idx];
+                    let pb = sc[sb_idx];
+                    let rb_s = sb.radius + sb.self_buffer;
+                    let diff = pa - pb;
+                    let d2 = diff.length_squared();
+                    let thresh = w.self_margin + ra_s + rb_s + 1e-5;
+                    if thresh <= 0.0 || d2 >= thresh * thresh {
+                        continue;
+                    }
+                    let dist = d2.sqrt();
+                    let pen = w.self_margin - (dist - ra_s - rb_s);
+                    if pen > 0.0 {
+                        *cost += w.self_collision * pen * pen;
+                        if GRADIENT {
+                            let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                            let g = 2.0 * w.self_collision * pen * u;
+                            if move_a {
+                                force[la] -= g;
+                                moment[la] -= pa.cross(g);
+                                *touched = true;
+                            }
+                            if move_b {
+                                force[lb] += g;
+                                moment[lb] += pb.cross(g);
+                                *touched = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "plan")]
+/// Collision cost (and optional free-joint gradient) updating only the moving links of `held`.
+fn collision_held<const GRADIENT: bool>(
+    robot: &Robot,
+    world: &CpuWorld,
+    held: &HeldOpt,
+    fk: &Fk,
+    w: &CollisionWeights,
+    grad: &mut [f32],
+    buffers: &mut CollisionBuffers,
+) -> f32 {
+    let (rot, pos) = (&fk.rot[..], &fk.pos[..]);
+    let CollisionBuffers {
+        centers: sc,
+        bound_centers: bc_all,
+        cluster_centers: cc_all,
+        force,
+        moment,
+    } = buffers;
+    let gate = w.self_margin.max(0.0);
+    let mut mov_lo = Vec3::splat(f32::INFINITY);
+    let mut mov_hi = Vec3::splat(f32::NEG_INFINITY);
+    for &link in &held.moving_sphere_links {
+        let (r, p) = (rot[link], pos[link]);
+        let [first, count] = robot.sphere_ranges[link].map(|v| v as usize);
+        for s in first..first + count {
+            sc[s] = r * robot.spheres[s].center + p;
+        }
+        let b = robot.link_bounds[link];
+        let bc = r * Vec3::new(b[0], b[1], b[2]) + p;
+        bc_all[link] = bc;
+        let (l_lo, l_hi) = outward_aabb(bc, b[3] + gate + 1e-4);
+        mov_lo = mov_lo.min(l_lo);
+        mov_hi = mov_hi.max(l_hi);
+        if robot.has_clusters {
+            let [base, ccount] = robot.cluster_ranges[link].map(|v| v as usize);
+            if ccount > 1 {
+                for (dst, &cl) in cc_all[base..base + ccount]
+                    .iter_mut()
+                    .zip(&robot.link_clusters[base..base + ccount])
+                {
+                    *dst = r * Vec3::new(cl[0], cl[1], cl[2]) + p;
+                }
+            }
+        }
+    }
+    let sc = &sc[..];
+    let bc_all = &bc_all[..];
+    let cc_all = &cc_all[..];
+    let mut touched = false;
+    let (mut cost, mut wmin) = (0.0f32, FAR);
+    let world_gate = w.margin.max(0.0);
+    let guarded = world.primitive_touch.has_guards();
+    for &link in &held.moving_world_links {
+        let [first, count] = robot.sphere_ranges[link];
+        let b = robot.link_bounds[link];
+        let bc = bc_all[link];
+        for run in &world.runs {
+            if run.grids {
+                (cost, wmin, touched) = grid_run::<GRADIENT>(
+                    robot,
+                    world,
+                    run,
+                    (link, bc, b[3]),
+                    sc,
+                    w,
+                    (cost, wmin, touched),
+                    (force.as_mut_slice(), moment.as_mut_slice()),
+                );
+                continue;
+            }
+            if guarded {
+                (cost, wmin, touched) = primitive_run_guarded::<GRADIENT>(
+                    robot,
+                    world,
+                    run,
+                    (link, bc, b[3]),
+                    sc,
+                    w,
+                    (cost, wmin, touched),
+                    (force.as_mut_slice(), moment.as_mut_slice()),
+                );
+                continue;
+            }
+            for j in run.first..run.end {
+                if world.primitive_touch.contains(j, link) {
+                    continue;
+                }
+                let o = &world.primitives[j];
+                let gap = obstacle_distance(o, &bc).0 - b[3];
+                if gap > world_gate {
+                    continue;
+                }
+                for s in first as usize..(first + count) as usize {
+                    let (dist, g) = obstacle_distance(o, &sc[s]);
+                    world_sphere!(
+                        robot, w, sc, s, link, dist, g, cost, wmin, touched, force, moment
+                    );
+                }
+            }
+        }
+    }
+    let _ = wmin;
+    for &(la, lb) in &held.intra_moving_pairs {
+        self_pair_held::<GRADIENT>(
+            robot,
+            w,
+            (bc_all, cc_all),
+            sc,
+            (la, lb),
+            (/* move_a */ true, /* move_b */ true),
+            &mut cost,
+            &mut touched,
+            (force, moment),
+        );
+    }
+    for group in &held.stationary_groups {
+        let (glo, ghi) = group.aabb;
+        if mov_hi.x < glo.x
+            || ghi.x < mov_lo.x
+            || mov_hi.y < glo.y
+            || ghi.y < mov_lo.y
+            || mov_hi.z < glo.z
+            || ghi.z < mov_lo.z
+        {
+            continue;
+        }
+        for &(m_link, s_link) in &group.pairs {
+            self_pair_held::<GRADIENT>(
+                robot,
+                w,
+                (bc_all, cc_all),
+                sc,
+                (m_link, s_link),
+                (/* move_a */ true, /* move_b */ false),
+                &mut cost,
+                &mut touched,
+                (force, moment),
+            );
+        }
+    }
+    if GRADIENT && touched {
+        for &i in held.moving_links.iter().rev() {
+            let link = &robot.links[i];
+            let (f, m) = (force[i], moment[i]);
+            (force[i], moment[i]) = (Vec3::ZERO, Vec3::ZERO);
+            match link.joint {
+                JointKind::Revolute { dof, curve, .. } if !held.held_mask[dof] => {
+                    grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(m - pos[i].cross(f));
+                }
+                JointKind::Prismatic { dof, curve, .. } if !held.held_mask[dof] => {
+                    grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(f);
+                }
+                JointKind::Fixed | JointKind::Revolute { .. } | JointKind::Prismatic { .. } => {}
+            }
+            if let Some(p) = link.parent
+                && held.link_moving[p]
+            {
+                force[p] += f;
+                moment[p] += m;
+            }
+        }
+    }
+    cost
+}
+
+#[cfg(feature = "plan")]
 /// One path's trajectory optimization (`optimize_path`), run a few rounds at a time: each `run`
 /// goes on where the last stopped, so the rounds take the same steps however they are split.
 pub(crate) struct PathOptimizer {
     o: PlanSettings,
     /// The constraints its samples keep, as costs (`Region::inset`).
     region: Option<Arc<Region>>,
+    /// When joints are held fixed (`Repair`), caches stationary FK, spheres, and bounds.
+    held: Option<Box<HeldOpt>>,
     st: Lbfgs,
     sample_grad: Vec<f32>,
     scratch: Scratch,
@@ -2850,9 +3411,37 @@ impl PathOptimizer {
         Self {
             o: *o,
             region,
+            held: None,
             st: Lbfgs::new(points, n, samples, o),
             sample_grad: vec![0.0; samples * n],
             scratch: Scratch::new(robot),
+            round: 0,
+            direction_due: false,
+            over: false,
+        }
+    }
+
+    /// [`Self::new`] for a path with `hold` joints fixed at `start`: caches stationary links,
+    /// spheres, and bounds across all rounds and keeps held joints fixed during optimization.
+    pub(crate) fn new_held(
+        robot: &Robot,
+        points: usize,
+        o: &PlanSettings,
+        region: Option<Arc<Region>>,
+        hold: &[usize],
+        start: &[f32],
+    ) -> Self {
+        let held = Box::new(HeldOpt::new(robot, hold, start));
+        let scratch = held.init_scratch(robot);
+        let n = robot.dof();
+        let samples = (points - 3) * o.samples_per_span;
+        Self {
+            o: *o,
+            region,
+            held: Some(held),
+            st: Lbfgs::new(points, n, samples, o),
+            sample_grad: vec![0.0; samples * n],
+            scratch,
             round: 0,
             direction_due: false,
             over: false,
@@ -2876,10 +3465,148 @@ impl PathOptimizer {
         deadline: Option<Instant>,
         parallel: bool,
     ) {
+        if self.held.is_some() {
+            if self.region.is_some() {
+                self.rounds_held::<true>(robot, world, tr, through, deadline, parallel);
+            } else {
+                self.rounds_held::<false>(robot, world, tr, through, deadline, parallel);
+            }
+            return;
+        }
         if self.region.is_some() {
             self.rounds::<true>(robot, world, tr, through, deadline, parallel);
         } else {
             self.rounds::<false>(robot, world, tr, through, deadline, parallel);
+        }
+    }
+
+    #[inline(never)]
+    fn rounds_held<const REGION: bool>(
+        &mut self,
+        robot: &Robot,
+        world: &CpuWorld,
+        tr: &mut [f32],
+        through: u32,
+        deadline: Option<Instant>,
+        parallel: bool,
+    ) {
+        let Self {
+            o,
+            region,
+            held,
+            st,
+            sample_grad,
+            scratch,
+            ..
+        } = self;
+        let held = held.as_deref().expect("held cache present");
+        let region = region.as_deref();
+        let (n, k) = (robot.dof(), o.samples_per_span);
+        let (t_count, samples) = (tr.len() / n, (tr.len() / n - 3) * k);
+        // Pin held joints on entry so every sample uses the cached stationary kinematics.
+        for row in tr.chunks_exact_mut(n) {
+            for &j in &held.held_joints {
+                row[j] = held.start[j];
+            }
+        }
+        while !self.over && self.round <= through.min(o.iterations) {
+            if self.direction_due {
+                let tr_ref = &*tr;
+                let eval_grad = |s: &mut Scratch, i: usize, g: &mut [f32]| {
+                    let (span, sub) = (i / k, i % k);
+                    let w = spline::basis(spline::sample_u(sub, k));
+                    for &j in &held.free_joints {
+                        s.q[j] = w[0] * tr_ref[span * n + j]
+                            + w[1] * tr_ref[(span + 1) * n + j]
+                            + w[2] * tr_ref[(span + 2) * n + j]
+                            + w[3] * tr_ref[(span + 3) * n + j];
+                    }
+                    robot.fk_subset(&s.q, &held.moving_links, &mut s.fk);
+                    g.fill(0.0);
+                    collision_held::<true>(
+                        robot,
+                        world,
+                        held,
+                        &s.fk,
+                        &o.collision,
+                        g,
+                        &mut s.collision,
+                    );
+                    if REGION && let Some(region) = region {
+                        region.cost(robot, &s.fk, Some(g), &mut s.constraint);
+                        for &j in &held.held_joints {
+                            g[j] = 0.0;
+                        }
+                    }
+                };
+                if parallel {
+                    sample_grad
+                        .par_chunks_mut(n)
+                        .enumerate()
+                        .for_each_init(|| held.init_scratch(robot), |s, (i, g)| eval_grad(s, i, g));
+                } else {
+                    for (i, g) in sample_grad.chunks_mut(n).enumerate() {
+                        eval_grad(scratch, i, g);
+                    }
+                }
+                for t in 3..t_count - 3 {
+                    let grad_row = &mut st.grad[t * n..(t + 1) * n];
+                    traj_grad(tr, sample_grad, n, t, o, grad_row);
+                    for &j in &held.held_joints {
+                        grad_row[j] = 0.0;
+                    }
+                }
+                lbfgs_direction(st, n, o);
+                self.direction_due = false;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                self.over = true;
+                break;
+            }
+            let tr_ref = &*tr;
+            let dir = &st.dir;
+            let eval_cost = |s: &mut Scratch, idx: usize, cost: &mut [f32]| {
+                let (c, i) = (idx / samples, idx % samples);
+                let (span, sub) = (i / k, i % k);
+                let alpha = LINE_SEARCH[c];
+                let w = spline::basis(spline::sample_u(sub, k));
+                for &j in &held.free_joints {
+                    let c_at = |m: usize| candidate(robot, tr_ref, dir, alpha, span + m, j);
+                    s.q[j] = w[0] * c_at(0) + w[1] * c_at(1) + w[2] * c_at(2) + w[3] * c_at(3);
+                }
+                robot.fk_subset(&s.q, &held.moving_links, &mut s.fk);
+                let val = collision_held::<false>(
+                    robot,
+                    world,
+                    held,
+                    &s.fk,
+                    &o.collision,
+                    &mut [],
+                    &mut s.collision,
+                );
+                cost[0] = match region {
+                    Some(r) if REGION => val + r.cost(robot, &s.fk, None, &mut s.constraint),
+                    _ => val,
+                };
+            };
+            if parallel {
+                st.costs
+                    .par_chunks_mut(1)
+                    .enumerate()
+                    .for_each_init(|| held.init_scratch(robot), |s, (i, c)| eval_cost(s, i, c));
+            } else {
+                for (i, c) in st.costs.chunks_mut(1).enumerate() {
+                    eval_cost(scratch, i, c);
+                }
+            }
+            let steepest = st.count == 0;
+            traj_search(robot, tr, st, o);
+            if self.round == o.iterations || (steepest && st.started && !st.pending) {
+                self.over = true;
+            } else {
+                self.direction_due = true;
+            }
+            self.round += 1;
         }
     }
 
@@ -4870,5 +5597,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "plan")]
+    #[test]
+    fn held_optimizer_matches_full_collision_gradient_on_free_joints() {
+        use crate::{Hand, Obstacle, Part, Pose, RobotOptions, World};
+
+        let panda_urdf = std::path::PathBuf::from("assets/franka/franka_panda.urdf");
+        let mut opts = RobotOptions::default();
+        for side in ["l", "r"] {
+            opts.ee_links.push(format!("{side}_ee_link"));
+            for j in [1, 2] {
+                opts.lock_joints
+                    .insert(format!("{side}_panda_finger_joint{j}"), 0.04);
+            }
+        }
+        opts.spheres.budget = Some(128);
+        let robot = Robot::assemble(
+            &[
+                Part {
+                    path: panda_urdf.clone(),
+                    prefix: "l_".into(),
+                    base: Pose::new(Vec3::Y * 0.25, glam::Quat::IDENTITY),
+                },
+                Part {
+                    path: panda_urdf,
+                    prefix: "r_".into(),
+                    base: Pose::new(Vec3::Y * -0.25, glam::Quat::IDENTITY),
+                },
+            ],
+            &opts,
+        )
+        .unwrap();
+        let mut world = World::default();
+        world.add(Obstacle::cuboid(
+            Vec3::new(0.35, 0.20, 0.50),
+            Vec3::splat(0.12),
+        ));
+        let worlds = prepare(&robot, &[world]).unwrap();
+        let cpu_world = &worlds[0];
+        let start = robot.default_q().to_vec();
+        let hold = robot.hand_joints(Hand(1));
+        let free = robot.hand_joints(Hand(0));
+        let held = HeldOpt::new(&robot, &hold, &start);
+        let mut q = start.clone();
+        // Move the free arm toward both the obstacle and the stationary arm so world + self
+        // penalties and gradients are active.
+        q[free[0]] -= 0.45;
+        q[free[1]] += 0.55;
+        q[free[3]] += 0.4;
+        let w = CollisionWeights {
+            world: 10.0,
+            self_collision: 10.0,
+            margin: 0.25,
+            self_margin: 0.25,
+        };
+        let mut full_scratch = Scratch::new(&robot);
+        robot.fk_into(&q, &mut full_scratch.fk);
+        let mut full_grad = vec![0.0f32; robot.dof()];
+        let full_out = collision::<true, false>(
+            &robot,
+            cpu_world,
+            &full_scratch.fk,
+            &w,
+            &mut full_grad,
+            &mut full_scratch.collision,
+        );
+        // Reference stationary-only cost (constant across all free-arm poses).
+        let mut base_scratch = Scratch::new(&robot);
+        robot.fk_into(&start, &mut base_scratch.fk);
+        let mut held_scratch = held.init_scratch(&robot);
+        held_scratch.q.copy_from_slice(&q);
+        robot.fk_subset(&held_scratch.q, &held.moving_links, &mut held_scratch.fk);
+        let mut held_grad = vec![0.0f32; robot.dof()];
+        let held_cost = collision_held::<true>(
+            &robot,
+            cpu_world,
+            &held,
+            &held_scratch.fk,
+            &w,
+            &mut held_grad,
+            &mut held_scratch.collision,
+        );
+        assert!(held_cost > 0.0, "test pose must activate collision cost");
+        assert!(
+            free.iter().any(|&j| held_grad[j].abs() > 1e-3),
+            "test pose must activate free-joint gradient"
+        );
+        for &j in &free {
+            assert!(
+                (held_grad[j] - full_grad[j]).abs() <= 1e-4 * (1.0 + full_grad[j].abs()),
+                "free joint {j} gradient mismatch: held={} full={}",
+                held_grad[j],
+                full_grad[j]
+            );
+        }
+        for &j in &hold {
+            assert_eq!(held_grad[j], 0.0, "held joint {j} must have zero gradient");
+        }
+        // Stationary-only cost difference must stay identical across another free-arm pose.
+        let diff1 = full_out.cost - held_cost;
+        let mut q2 = q.clone();
+        q2[free[0]] += 0.15;
+        robot.fk_into(&q2, &mut full_scratch.fk);
+        let full2 = collision::<false, false>(
+            &robot,
+            cpu_world,
+            &full_scratch.fk,
+            &w,
+            &mut [],
+            &mut full_scratch.collision,
+        )
+        .cost;
+        held_scratch.q.copy_from_slice(&q2);
+        robot.fk_subset(&held_scratch.q, &held.moving_links, &mut held_scratch.fk);
+        let held2 = collision_held::<false>(
+            &robot,
+            cpu_world,
+            &held,
+            &held_scratch.fk,
+            &w,
+            &mut [],
+            &mut held_scratch.collision,
+        );
+        let diff2 = full2 - held2;
+        assert!(
+            (diff1 - diff2).abs() <= 1e-4 * (1.0 + diff1.abs()),
+            "stationary offset must be constant: diff1={diff1} diff2={diff2}"
+        );
     }
 }

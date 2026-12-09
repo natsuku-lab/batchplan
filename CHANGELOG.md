@@ -8,6 +8,30 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-08
+
+### Added
+
+- The `many_arm_weld` example and GIF show five arms tack-welding a bicycle frame fetched with
+  `scripts/fetch_bicycle_frame.sh`, each arm on its own schedule.
+
+### Changed
+
+- **Breaking:** `plan` now lets independent arms arrive as soon as they can within the synchronized
+  duration (an independent two-arm plan now takes about 0.14 ms where it took about 0.03 ms, for a
+  motion about 20% shorter), with `ongoing` added to `PlanProblem` literals (`None` for static
+  holds) and `MotionConflict` added to exhaustive `PlanFailure` matches.
+
+### Fixed
+
+- A distance grid with a negative touch allowance is checked whenever a link's bound overlaps the
+  grid's box, on the CPU and the GPU; such a pair could be skipped while deep inside the grid.
+
+### Removed
+
+- `many_arm_weld` replaces the `two_arms`, `two_arm_queries` and `many_arms` measuring examples
+  and `scripts/fetch_two_arm_queries.sh`.
+
 ## [0.19.1] - 2026-12-08
 
 ### Changed
@@ -1661,7 +1685,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/natsuku-lab/batchplan/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/natsuku-lab/batchplan/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/natsuku-lab/batchplan/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...v0.18.0
