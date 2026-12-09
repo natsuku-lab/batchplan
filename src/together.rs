@@ -29,14 +29,17 @@ pub(crate) fn plan_coordinated(
     let robot = device.robot();
     let mut problems = trajopt::corrected_starts(robot, problems)?;
     ongoing::free_starts(robot, &mut problems)?;
-    if problems
+    let mut result = if problems
         .iter()
         .any(|p| matches!(p.goal, crate::Goal::Stops(_)))
     {
-        return stops::plan_batch(device, worlds, &problems, o, settings, deadline);
-    }
-    let checked = trajopt::check_problems(robot, worlds, &problems, settings)?;
-    plan_ordinary(device, worlds, &checked, o, settings, deadline)
+        stops::plan_batch(device, worlds, &problems, o, settings, deadline)?
+    } else {
+        let checked = trajopt::check_problems(robot, worlds, &problems, settings)?;
+        plan_ordinary(device, worlds, &checked, o, settings, deadline)?
+    };
+    result.measure_fitted_paths(robot.dof(), settings);
+    Ok(result)
 }
 
 fn plan_ordinary(

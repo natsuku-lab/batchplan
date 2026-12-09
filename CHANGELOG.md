@@ -12,6 +12,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - Arms in the `many_arm_weld` search can step aside to a reachable tack pose with zero dwell.
 
+### Fixed
+
+- `Planned.length` measures the spline in `Planned.path`, including for independently timed arms,
+  and is infinite when the path is empty.
+
 ## [0.20.0] - 2026-12-08
 
 ### Added

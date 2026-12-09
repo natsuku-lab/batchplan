@@ -5785,8 +5785,8 @@ def plan(
 ) -> PlanResult:
     """Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
     smoothing, then a B-spline fitted along it and checked; with `PlanOptions.seeds`, trajectory
-    optimization too. `result[i]` is problem `i`'s shortest path (a `Planned`), or why it has
-    none.
+    optimization too. `result[i]` gives the best valid `Planned` by duration for coordinated
+    motions or by path length otherwise, or the reason planning failed.
     """
 
 def rest_failures(

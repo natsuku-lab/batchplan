@@ -590,7 +590,7 @@ pub struct Planned<'a> {
     pub trajectory: Option<&'a Trajectory>,
     /// Whether it passed validation, collision-free along it: always, for a problem's answer.
     pub valid: bool,
-    /// Its joint-space length, or infinity for a seed without a path.
+    /// Joint-space arc length sampled along [`Self::path`], or infinity when it is empty.
     pub length: f32,
 }
 
@@ -635,19 +635,40 @@ impl PlanResult {
     /// Seed `item`, problem by problem.
     fn seed(&self, item: usize) -> Planned<'_> {
         Planned {
-            path: self.timed.get(item).and_then(Option::as_ref).map_or(
-                self.paths[item].as_slice(),
-                |t| {
-                    if t.remaining.is_some() {
-                        self.paths[item].as_slice()
-                    } else {
-                        t.control_points.as_slice()
-                    }
-                },
-            ),
+            path: self.fitted_path(item).unwrap_or(&self.paths[item]),
             trajectory: self.timed.get(item).and_then(Option::as_ref),
             valid: self.valid[item],
             length: self.length[item],
+        }
+    }
+
+    /// A coordinated trajectory supplies replacement geometry only if one spline drives all joints.
+    fn fitted_path(&self, item: usize) -> Option<&[f32]> {
+        let t = self.timed.get(item)?.as_ref()?;
+        t.remaining.is_none().then_some(&t.control_points)
+    }
+
+    /// Measure replacement splines on the validation grid once each seed's final geometry is known.
+    pub(crate) fn measure_fitted_paths(&mut self, dof: usize, o: &PlanSettings) {
+        let (mut samples, mut starts) = (Vec::new(), Vec::new());
+        for item in 0..self.timed.len() {
+            let Some(path) = self.fitted_path(item) else {
+                continue;
+            };
+            let sections = spline::moving_sections(path, dof);
+            let mut length = 0.0;
+            for section in sections {
+                spline::checked(
+                    section,
+                    dof,
+                    o.validate_substeps,
+                    o.shortcut.resolution,
+                    &mut samples,
+                    &mut starts,
+                );
+                length += shortcut::length(&samples, dof);
+            }
+            self.length[item] = length;
         }
     }
 
@@ -1209,7 +1230,6 @@ fn planned(
     });
     for item in stuck {
         result.valid[item] = false;
-        result.length[item] = f32::INFINITY;
     }
     for (pi, stop) in stopped.into_iter().enumerate() {
         if result.failures[pi].is_none() && result.best(pi).is_none() {
