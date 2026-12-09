@@ -60,39 +60,46 @@ fn separate_clocks_preserve_the_length_of_the_returned_path() {
     }
 }
 
-#[test]
-fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
+fn cart_in_flight() -> (Robot, PlanProblem) {
     let robot =
         common::planar_carts(&[(0., 0.), (0., 2.)], vec!["cart0".into(), "cart1".into()]).unwrap();
-    let start = robot.default_q();
-    let n = robot.dof();
     let busy = robot.hand_joints(Hand(0));
-    let free = robot.hand_joints(Hand(1));
-    let mut cp = start.repeat(8);
-    for (q, x) in cp.chunks_mut(n).zip([0., 0., 0., 0.1, 0.8, 1., 1., 1.]) {
+    let mut cp = robot.default_q().repeat(8);
+    for (q, x) in cp
+        .chunks_mut(robot.dof())
+        .zip([0., 0., 0., 0.1, 0.8, 1., 1., 1.])
+    {
         q[busy[0]] = x;
     }
     let old = Trajectory::time(&robot, &cp, &Timing::default()).unwrap();
     let elapsed = old.duration() * 0.213;
-    let mut q = JointState::new(n);
+    let mut q = JointState::new(robot.dof());
     old.at(elapsed, &mut q);
     assert!(
         q.velocity[busy[0]] > 0.,
         "the retained arm is already moving"
     );
     let mut goal = q.position.clone();
-    goal[free[0]] += 0.3;
-    let p = PlanProblem {
-        hold: busy.clone(),
-        ongoing: Some((old.clone(), elapsed)),
-        ..PlanProblem::new(&q.position[..], goal.clone())
-    };
-    let measured = PlanProblem {
+    goal[robot.hand_joints(Hand(1))[0]] += 0.3;
+    let problem = PlanProblem {
         start_motion: Some(batchplan::StartMotion {
-            velocity: q.velocity.clone(),
-            acceleration: q.acceleration.clone(),
+            velocity: q.velocity,
+            acceleration: q.acceleration,
         }),
-        ..p.clone()
+        hold: busy,
+        ongoing: Some((old, elapsed)),
+        ..PlanProblem::new(q.position, goal)
+    };
+    (robot, problem)
+}
+
+#[test]
+fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
+    let (robot, measured) = cart_in_flight();
+    let (old, elapsed) = measured.ongoing.as_ref().unwrap();
+    let p = PlanProblem {
+        start_motion: None,
+        ..measured.clone()
     };
     let bad = PlanProblem {
         world: WorldId(1),
@@ -126,13 +133,13 @@ fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
             plans.at(2).unwrap().trajectory.unwrap(),
             "supplying the measured busy joints preserves the same command"
         );
-        let mut before = JointState::new(n);
-        let mut after = JointState::new(n);
+        let mut before = JointState::new(robot.dof());
+        let mut after = JointState::new(robot.dof());
         for k in 0..=139 {
             let time = t.duration() * k as f32 / 139.;
             old.at(elapsed + time, &mut before);
             t.at(time, &mut after);
-            for &j in &busy {
+            for &j in &p.hold {
                 assert_eq!(
                     [
                         before.position[j],
@@ -144,18 +151,159 @@ fn ongoing_joints_keep_their_clock_in_a_mixed_batch() {
                 );
             }
         }
-        old.at(elapsed, &mut before);
+        old.at(*elapsed, &mut before);
         before.position.clone_from(&p.start);
         t.check(&robot, Some(&before)).unwrap();
+        let free = robot.hand_joints(Hand(1))[0];
         assert_eq!(
-            t.end()[free[0]],
-            goal[free[0]],
+            t.end()[free],
+            p.goal.joints().unwrap()[free],
             "the new arm reaches its goal"
         );
         let replay: Trajectory = serde_json::from_str(&serde_json::to_string(t).unwrap()).unwrap();
         assert_eq!(
             &replay, t,
             "the published trajectory keeps both clocks across serialization"
+        );
+    }
+}
+
+#[test]
+fn ongoing_motion_rejects_foreign_worlds_and_invalid_hands() {
+    use batchplan::{Error, Grip, HandConstraint, Held, Pose};
+
+    let (robot, measured) = cart_in_flight();
+    let cpu = Device::cpu(&robot).unwrap();
+    let w = cpu.upload(&[World::default()]).unwrap();
+    for other in common::devices(&robot) {
+        let result = batchplan::plan(
+            &other,
+            &w,
+            std::slice::from_ref(&measured),
+            &Default::default(),
+        );
+        assert!(
+            matches!(result, Err(Error::Input(_))),
+            "{} accepted worlds uploaded to another device: {result:?}",
+            other.name()
+        );
+    }
+
+    let outside = Hand(robot.hands());
+    let partner = Held {
+        hand: Hand(0),
+        object: Obstacle::sphere(glam::Vec3::ZERO, 0.02),
+        grasp: Pose::IDENTITY,
+        also: vec![Grip {
+            hand: outside,
+            grasp: Pose::IDENTITY,
+        }],
+        parts: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    };
+    let invalid = [
+        PlanProblem {
+            constraints: vec![HandConstraint::new(outside, Pose::IDENTITY)],
+            ..measured.clone()
+        },
+        PlanProblem {
+            constraints: vec![HandConstraint {
+                relative_to: Some(outside),
+                ..HandConstraint::new(Hand(0), Pose::IDENTITY)
+            }],
+            ..measured.clone()
+        },
+        PlanProblem {
+            holding: vec![partner],
+            ..measured
+        },
+    ];
+    for problem in invalid {
+        let result = batchplan::plan(&cpu, &w, &[problem], &Default::default());
+        assert!(
+            matches!(result, Err(Error::Input(_))),
+            "every hand named with the measured start must exist: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn blocked_endpoints_preserve_their_failures_and_seed_slots() {
+    let robot = common::two_pandas().unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let ready = robot.default_q();
+    let a = robot.hand_joints(Hand(0))[0];
+    let b = robot.hand_joints(Hand(1));
+    let mut moved = ready.to_vec();
+    moved[a] += 1.2;
+    moved[b[0]] += 0.3;
+    let ball = Obstacle::sphere(robot.ee_pose(&moved, Hand(0)).position, 0.08);
+    let w = d.upload(&[World::new(vec![ball])]).unwrap();
+
+    // Arm 1's recording keeps arm 0 at the obstacle throughout.
+    let mut end = moved.clone();
+    end[b[0]] -= 0.2;
+    let mut cp = moved.repeat(3);
+    cp.extend(moved.iter().zip(&end).map(|(x, y)| x.midpoint(*y)));
+    cp.extend(end.repeat(3));
+    let source = Trajectory::time(&robot, &cp, &Timing::default()).unwrap();
+    let mut goal = moved.clone();
+    goal[a] -= 0.4;
+    let mut clear = end.clone();
+    clear[a] = ready[a];
+    let starts = [ready, clear.as_slice()].concat();
+    let contacts = d.contacts(&w, &[WorldId(0); 2], &starts, 0., &[]).unwrap();
+    assert!(
+        contacts.iter().all(Vec::is_empty),
+        "each blocked-goal problem starts clear of the obstacle"
+    );
+    let duration = source.duration();
+    let problems = [
+        PlanProblem::new(ready, &moved[..]),
+        PlanProblem::new(&moved[..], ready),
+        PlanProblem {
+            hold: b.clone(),
+            ongoing: Some((source.clone(), 0.)),
+            ..PlanProblem::new(moved, goal)
+        },
+        PlanProblem {
+            hold: b,
+            ongoing: Some((source, duration)),
+            ..PlanProblem::new(clear, end)
+        },
+    ];
+    let options = PlanOptions {
+        seeds: 4,
+        ..Default::default()
+    };
+    let plans = batchplan::plan(&d, &w, &problems, &options).unwrap();
+    for i in 0..problems.len() {
+        let answer = plans.at(i);
+        let blocked = match i {
+            0 | 3 => {
+                matches!(answer, Err(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty())
+            }
+            _ => {
+                matches!(answer, Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty())
+            }
+        };
+        assert!(
+            blocked,
+            "problem {i} must name its colliding endpoint and contact: {answer:?}"
+        );
+        assert!(
+            plans.seeds(i).len() == 1 + options.seeds
+                && plans.seeds(i).all(|s| {
+                    !s.valid
+                        && s.path.is_empty()
+                        && s.trajectory.is_none()
+                        && s.length == f32::INFINITY
+                }),
+            "a blocked endpoint leaves every requested seed empty"
         );
     }
 }
