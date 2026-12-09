@@ -13,11 +13,20 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - The `many_arm_weld` example and GIF show five arms tack-welding a bicycle frame fetched with
   `scripts/fetch_bicycle_frame.sh`, each arm on its own schedule.
 
+### Changed
+
+- **Breaking:** `plan` now lets independent arms arrive as soon as they can within the synchronized
+  duration, with `ongoing` added to `PlanProblem` literals (`None` for static holds) and
+  `MotionConflict` added to exhaustive `PlanFailure` matches.
+
+### Removed
+
+- `many_arm_weld` replaces the `two_arms`, `two_arm_queries` and `many_arms` measuring examples
+  and `scripts/fetch_two_arm_queries.sh`.
+
 ## [0.19.1] - 2026-12-08
 
 ### Changed
-
-- **Breaking:** `plan` now lets independent arms arrive as soon as they can within the synchronized duration, with `ongoing` added to `PlanProblem` literals (`None` for static holds) and `MotionConflict` added to exhaustive `PlanFailure` matches.
 
 - Searches with held joints cache stationary link poses and stationary-pair collision checks within
   each query, producing identical plans faster on one-hand moves and multi-arm order legs.
@@ -27,11 +36,6 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - Planning skips trajectory optimization when contacts confirm a blocked start or every equivalent
   goal. `PlanResult::seeds` retains every slot, with an empty path, false validity and infinite
   length where optimized seeds previously could contain invalid paths with measured lengths.
-
-### Removed
-
-- `many_arm_weld` replaces the `two_arms`, `two_arm_queries` and `many_arms` measuring examples
-  and `scripts/fetch_two_arm_queries.sh`.
 
 ## [0.19.0] - 2026-12-08
 

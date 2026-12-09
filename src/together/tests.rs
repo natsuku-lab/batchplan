@@ -1170,3 +1170,74 @@ fn ongoing_fit_respects_per_link_rest_time() {
         preflight[0]
     );
 }
+
+#[test]
+fn blocked_multi_arm_and_ongoing_starts_skip_optimization_and_coordination() {
+    use crate::{Obstacle, PlanFailure, PlanOptions, PlanProblem, Trajectory};
+    let robot = common::two_pandas().unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let ready = robot.default_q().to_vec();
+    let a = robot.hand_joints(Hand(0));
+    let b = robot.hand_joints(Hand(1));
+    let mut moved = ready.clone();
+    moved[a[0]] += 1.2;
+    moved[b[0]] += 0.3;
+    let ball = Obstacle::sphere(robot.ee_pose(&moved, Hand(0)).position, 0.08);
+    let worlds = d.upload(&[World::new(vec![ball])]).unwrap();
+    assert!(
+        d.contacts(&worlds, &[WorldId(0)], &ready, 0.0, &[])
+            .unwrap()[0]
+            .is_empty(),
+        "ready start must be free of the obstacle"
+    );
+
+    // Build an ongoing recording for arm 1 starting from `moved` (where arm 0 hits the ball).
+    let mut b_goal = moved.clone();
+    b_goal[b[0]] -= 0.2;
+    let mut cp = moved.repeat(3);
+    cp.extend(moved.iter().zip(&b_goal).map(|(x, y)| x.midpoint(*y)));
+    cp.extend(b_goal.repeat(3));
+    let source = Trajectory::time(&robot, &cp, &Default::default()).unwrap();
+    let mut a_goal = moved.clone();
+    a_goal[a[0]] -= 0.4;
+
+    let problems = [
+        PlanProblem::new(&ready[..], moved.as_slice()),
+        PlanProblem::new(&moved[..], ready.as_slice()),
+        PlanProblem {
+            hold: b,
+            ongoing: Some((source, 0.)),
+            ..PlanProblem::new(&moved[..], a_goal.as_slice())
+        },
+    ];
+    let o = PlanOptions {
+        seeds: 4,
+        ..PlanOptions::default()
+    };
+    let res = crate::plan(&d, &worlds, &problems, &o).unwrap();
+    assert!(
+        matches!(res.at(0), Err(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty()),
+        "blocked multi-arm goal must report GoalCollides, got {:?}",
+        res.at(0)
+    );
+    assert!(
+        matches!(res.at(1), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
+        "blocked multi-arm start must report StartCollides, got {:?}",
+        res.at(1)
+    );
+    assert!(
+        matches!(res.at(2), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
+        "blocked ongoing start must preserve StartCollides, got {:?}",
+        res.at(2)
+    );
+    for pi in 0..3 {
+        assert!(
+            res.seeds(pi).len() == 1 + o.seeds
+                && res.seeds(pi).all(|s| s.path.is_empty()
+                    && s.trajectory.is_none()
+                    && !s.valid
+                    && s.length == f32::INFINITY),
+            "problem {pi}: blocked endpoint must skip both optimization and coordination"
+        );
+    }
+}

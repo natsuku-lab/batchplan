@@ -498,6 +498,7 @@ pub(crate) fn continue_plans(
                 }
                 if answers.is_empty()
                     && phase == 0.
+                    && !matches!(out.failures[i], Some(PlanFailure::StartCollides { .. }))
                     && p.start_motion.is_none()
                     && p.constraints.is_empty()
                     && p.holding.iter().all(|h| h.also.is_empty())
