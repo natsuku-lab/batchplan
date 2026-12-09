@@ -582,6 +582,17 @@ after loading the main cell and includes target IK, pair setup, search and certi
 Makespan includes travel, tack dwells and the return. The example also replays clearance and
 checks the tool position at each tack.
 
+With the same search effort and seed 1 on a Ryzen AI Max+ 395 CPU, all ten released RoboBallet
+welding episodes per case completed. The search used the episode velocity limits, 15 rad/s²
+acceleration, 500 rad/s³ jerk, 0.5 s dwells, the 6 mm penetration allowance and no return
+home. Times are seconds of scheduled motion. cuArms reports 150 runs per case. [Table II](https://arxiv.org/pdf/2610.36250#page=6)
+
+| Arms × targets | batchplan mean | batchplan median | cuArms final makespan |
+|---|---:|---:|---:|
+| 4 × 10 | 5.51 | 5.37 | 5.64 |
+| 4 × 40 | 16.05 | 16.17 | 16.56 |
+| 8 × 40 | 11.58 | 11.20 | 14.87 |
+
 ## Reproducing
 
 This workspace builds batchplan as one codegen unit (`Cargo.toml`), and batchplan-data too; measurements before [#55](https://github.com/natsuku-lab/batchplan/pull/55) used sixteen unless stated otherwise. A crate that depends on batchplan builds it with its own profile; to build it as here, add `[profile.release.package.batchplan]` with `codegen-units = 1` to that crate's `Cargo.toml`, and `[profile.release.package.batchplan-data]` alike for the generators.
