@@ -208,7 +208,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "batchplan"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "batchplan-data"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "batchplan-miru"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "batchplan",
  "glam",
