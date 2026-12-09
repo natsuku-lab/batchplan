@@ -395,14 +395,14 @@ impl<'a> Job<'a> {
         }
     }
 
-    fn compose(&self) -> Trajectory {
+    fn compose(&self, from: usize) -> Trajectory {
         let n = self.start.len();
         let spans = (0..self.tracks.len())
             .map(|i| self.finish(i))
             .max()
             .unwrap_or(0)
-            .max(4);
-        let mut points = self.start.repeat(spans + 3);
+            .max(from + 4);
+        let mut points = self.start.repeat(spans - from + 3);
         for (starts, track) in self.starts.iter().zip(&self.tracks) {
             let width = track.joints.len();
             if width == 0 {
@@ -411,10 +411,10 @@ impl<'a> Job<'a> {
             for (k, (&begin, leg)) in starts.iter().zip(&track.legs).enumerate() {
                 // Three coincident control points on either side of a stop make the splice exact.
                 let until = starts.get(k + 1).copied().unwrap_or(spans) + 3;
-                for t in begin..until {
+                for t in begin.max(from)..until {
                     let base = (t - begin).min(leg.spans + 2) * width;
                     for (c, &j) in track.joints.iter().enumerate() {
-                        points[t * n + j] = leg.points[base + c];
+                        points[(t - from) * n + j] = leg.points[base + c];
                     }
                 }
             }
@@ -424,7 +424,7 @@ impl<'a> Job<'a> {
             dof: n,
             control_points: points,
             knot_interval: self.knot,
-            time_points: timing::linear(spans),
+            time_points: timing::linear(spans - from),
         }
     }
 
@@ -756,7 +756,15 @@ fn fit_job(
         if too_late {
             return Err(Rejected::Uncertified);
         }
-        let mut curve = job.compose();
+        // A departure only changes the spline from this knot on. A complete schedule always
+        // gets a fresh certificate on its own clock, including any stretch for the joint limits.
+        let from = if job.problem.schedule && !job.done() {
+            job.now
+        } else {
+            0
+        };
+        let offset = from as f32 * job.knot;
+        let mut curve = job.compose(from);
         // Recompute the interval on the assembled curve: subdivision rounds in f32, and
         // several moving joints can load a torque-limited link together.
         if job.done() {
@@ -780,9 +788,9 @@ fn fit_job(
             && *group == job.proposed
         {
             let dt = job.now.saturating_sub(old_now) as f32 * curve.knot_interval;
-            let shifted = (at + dt).min(curve.duration());
-            if checker.witness_collides(&curve, at.min(curve.duration()), pair)
-                || checker.witness_collides(&curve, shifted, pair)
+            let local = |time: f32| (time - offset).clamp(0.0, curve.duration());
+            if checker.witness_collides(&curve, local(at), pair)
+                || checker.witness_collides(&curve, local(at + dt), pair)
             {
                 for &j in &job.proposed {
                     job.starts[j].pop();
@@ -803,6 +811,7 @@ fn fit_job(
                 continue;
             }
             Err(sweep::Failure::Collision { time, contacts }) => {
+                let time = time + offset;
                 if !job.direct
                     && !job.serial
                     && let Some(wp) = checker.last_witness()

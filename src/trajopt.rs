@@ -258,7 +258,7 @@ pub struct PlanProblem {
     pub world: WorldId,
     /// Where the path starts.
     pub start: Vec<f32>,
-    /// Where the path ends: a configuration, or poses of the hands, which `plan` solves IK for.
+    /// A joint goal, hand poses to solve IK for, or ordered stops for each hand.
     pub goal: Goal,
     /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at rest.
     /// Held joints are at rest, or may supply the derivatives of their [`Self::ongoing`] motion.
@@ -719,22 +719,25 @@ pub fn plan(
 ) -> Result<PlanResult> {
     o.check()?;
     let settings = o.settings();
-    let (stops, single): (Vec<usize>, Vec<usize>) =
-        (0..problems.len()).partition(|&i| matches!(problems[i].goal, Goal::Stops(_)));
-    if !stops.is_empty() {
-        let seeds = 1 + settings.seeds;
+    let is_stops = |p: &PlanProblem| matches!(p.goal, Goal::Stops(_));
+    if problems.iter().any(is_stops) {
+        if problems.iter().all(is_stops) {
+            return crate::together::plan_stops(device, worlds, problems, &settings);
+        }
+        let (stops, single): (Vec<_>, Vec<_>) =
+            (0..problems.len()).partition(|&i| is_stops(&problems[i]));
         let routed = crate::together::plan_stops(
             device,
             worlds,
             &held::subset(problems, &stops),
             &settings,
         )?;
-        let mut parts = vec![(stops, routed)];
-        if !single.is_empty() {
-            let rest = plan(device, worlds, &held::subset(problems, &single), o)?;
-            parts.push((single, rest));
-        }
-        return Ok(PlanResult::gather(problems.len(), seeds, parts));
+        let rest = plan(device, worlds, &held::subset(problems, &single), o)?;
+        return Ok(PlanResult::gather(
+            problems.len(),
+            1 + settings.seeds,
+            vec![(stops, routed), (single, rest)],
+        ));
     }
     if device.robot().hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
         return plan_with(device, worlds, problems, &settings);
@@ -1109,7 +1112,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
 }
 
 /// Validates `tool_offsets` for problem `pi` against `robot` and `goal`.
-fn check_tool_offsets(
+pub(crate) fn check_tool_offsets(
     robot: &Robot,
     pi: usize,
     goal: &Goal,
@@ -1128,10 +1131,10 @@ fn check_tool_offsets(
     for pose in poses {
         pose.check(format_args!("problem {pi}: tool_offsets"))?;
     }
-    if matches!(goal, Goal::Joints(_)) {
+    if !matches!(goal, Goal::Poses(_)) {
         ensure_input!(
             offsets.iter().all(Option::is_none),
-            "problem {pi}: tool_offsets apply only to pose goals, not joint goals"
+            "problem {pi}: tool_offsets apply only to pose goals"
         );
     }
     Ok(())

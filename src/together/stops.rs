@@ -19,7 +19,7 @@ struct Route<'a> {
 
 fn routes<'a>(robot: &Robot, pi: usize, p: &'a PlanProblem) -> Result<Vec<Route<'a>>> {
     let Goal::Stops(lists) = &p.goal else {
-        unreachable!("`plan` sends only goals of stops here");
+        return Err(input!("problem {pi}: expected ordered stops"));
     };
     ensure_input!(
         p.start_motion.is_none()
@@ -34,25 +34,34 @@ fn routes<'a>(robot: &Robot, pi: usize, p: &'a PlanProblem) -> Result<Vec<Route<
         lists.len(),
         robot.hands()
     );
-    let mut owner = vec![None; robot.dof()];
+    trajopt::check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
+    for &j in &p.hold {
+        ensure_input!(
+            j < robot.dof(),
+            "problem {pi}: held joint {j} is outside the robot's {} joints",
+            robot.dof()
+        );
+    }
+    let mut owner = vec![None::<usize>; robot.dof()];
     let mut routes = Vec::new();
     for (h, stops) in lists.iter().enumerate() {
-        if stops.is_empty() {
-            continue;
-        }
         let joints = robot.hand_joints(Hand(h));
         ensure_input!(
-            !joints.is_empty(),
+            stops.is_empty() || !joints.is_empty(),
             "problem {pi}: hand {h} has no joints to stop"
         );
         for &j in &joints {
-            ensure_input!(
-                owner[j].is_none(),
-                "problem {pi}: hands {} and {h} share joint {}, so their stops cannot be timed apart",
-                owner[j].unwrap_or(h),
-                robot.joint_names()[j]
-            );
+            if let Some(earlier) = owner[j] {
+                ensure_input!(
+                    stops.is_empty() && lists[earlier].is_empty(),
+                    "problem {pi}: hands {earlier} and {h} share joint {}, so their stops cannot be timed apart",
+                    robot.joint_names()[j]
+                );
+            }
             owner[j] = Some(h);
+        }
+        if stops.is_empty() {
+            continue;
         }
         let mut q = p.start.clone();
         for (k, stop) in stops.iter().enumerate() {
@@ -62,7 +71,33 @@ fn routes<'a>(robot: &Robot, pi: usize, p: &'a PlanProblem) -> Result<Vec<Route<
                 stop.joints.len(),
                 joints.len()
             );
+            if let Some(path) = &stop.path {
+                crate::timing::check_path(path, joints.len())?;
+                let mut rows = path.chunks_exact(joints.len());
+                let first = rows.next().expect("a checked path has seven or more rows");
+                ensure_input!(
+                    joints.iter().zip(first).all(|(&j, &v)| v == q[j])
+                        && rows.by_ref().take(2).all(|row| row == first)
+                        && rows.rev().take(3).all(|row| row == stop.joints),
+                    "problem {pi}: hand {h}'s path to stop {k} must start at the preceding configuration and end at the stop, at rest"
+                );
+                for (axis, &j) in joints
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, j)| p.hold.contains(j))
+                {
+                    ensure_input!(
+                        path.chunks_exact(joints.len())
+                            .all(|row| row[axis] == p.start[j]),
+                        "problem {pi}: path to stop {k} of hand {h} moves held joint {j}"
+                    );
+                }
+            }
             for (&j, &v) in joints.iter().zip(&stop.joints) {
+                ensure_input!(
+                    !p.hold.contains(&j) || v == p.start[j],
+                    "problem {pi}: stop {k} of hand {h} moves held joint {j} to {v}"
+                );
                 q[j] = v;
             }
             let reachable = q.iter().all(|v| v.is_finite()) && robot.within(&q);
@@ -74,14 +109,6 @@ fn routes<'a>(robot: &Robot, pi: usize, p: &'a PlanProblem) -> Result<Vec<Route<
                 stop.dwell.is_finite() && stop.dwell >= 0.0,
                 "problem {pi}: stop {k} of hand {h} has dwell {}",
                 stop.dwell
-            );
-            ensure_input!(
-                stop.path.as_ref().is_none_or(|path| {
-                    path.len().is_multiple_of(joints.len()) && path.ends_with(&stop.joints)
-                }),
-                "problem {pi}: the path to stop {k} of hand {h} must be rows of the hand's {} \
-                 joints that end at the stop",
-                joints.len()
             );
         }
         routes.push(Route {
@@ -148,6 +175,12 @@ pub(crate) fn plan_stops(
         .and_then(|budget| Instant::now().checked_add(budget));
     device.check_worlds(worlds)?;
     let problems = trajopt::corrected_starts(robot, problems)?;
+    ensure_input!(
+        crate::device::fits_batch(problems.len(), 1 + settings.seeds),
+        "{} problems of {} optimization seeds each are more items than a batch holds",
+        problems.len(),
+        settings.seeds
+    );
     let mut plans = Vec::with_capacity(problems.len());
     for (pi, p) in problems.iter().enumerate() {
         worlds.check(p.world, format_args!("problem {pi}"))?;
@@ -199,7 +232,9 @@ pub(crate) fn plan_stops(
                 }
                 legs.push(PlanProblem {
                     world: problems[pi].world,
-                    hold: (0..n).filter(|j| !route.joints.contains(j)).collect(),
+                    hold: (0..n)
+                        .filter(|j| !route.joints.contains(j) || problems[pi].hold.contains(j))
+                        .collect(),
                     ..PlanProblem::new(route.at.clone(), goal)
                 });
                 owners.push((pi, ri));
@@ -280,13 +315,16 @@ pub(crate) fn plan_stops(
                 result.timed[item] = Some(fitted.trajectory);
             }
             Err(Rejected::Collision(conflict)) => {
-                // The hand part way through a leg is the one whose departure found no room.
-                let moving = conflict.at.iter().position(|at| at.fract() > 0.0);
-                result.failures[pi] = Some(PlanFailure::MotionConflict {
-                    hand: hands[moving.unwrap_or(0)],
-                    time: conflict.time,
-                    contacts: conflict.contacts,
-                });
+                let moving = hands
+                    .into_iter()
+                    .zip(conflict.at)
+                    .filter_map(|(h, at)| (at.fract() > 0.0).then_some(h));
+                result.failures[pi] = Some(super::ongoing::motion_conflict(
+                    robot,
+                    conflict.time,
+                    conflict.contacts,
+                    moving,
+                ));
             }
             Err(Rejected::Uncertified) => {
                 let late = deadline.is_some_and(|d| Instant::now() >= d);
