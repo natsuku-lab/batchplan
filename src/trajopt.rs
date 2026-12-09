@@ -21,7 +21,7 @@ use crate::constraint::{self, HandConstraint, Projector, Region};
 use crate::cpu::PathOptimizer;
 use crate::device::{self, CollisionWeights, Contact, Device, Nearest, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
-use crate::error::{Result, ensure_input};
+use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::ik::{self, HandResidual, IkProblem, IkResult, IkSettings, Missing, Seeds, Verdict};
 use crate::rng::Rng;
@@ -370,6 +370,20 @@ impl PlanProblem {
     }
 }
 
+/// One stop on a hand's route ([`Goal::Stops`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stop {
+    /// Where the hand's own joints rest, in [`Robot::hand_joints`]' order.
+    pub joints: Vec<f32>,
+    /// Seconds the hand stays at rest here before it may leave, as a weld or a scan takes.
+    pub dwell: f32,
+    /// The leg to here from the stop before, where the caller has it already: the hand's joints
+    /// of a path [`plan`] returned, from the last stop (the start, for the first) to `joints`.
+    /// `plan` keeps it as it is, and its place in the schedule is still checked against
+    /// everything. `None`: `plan` routes the leg.
+    pub path: Option<Vec<f32>>,
+}
+
 /// Where a path ends.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Goal {
@@ -386,15 +400,27 @@ pub enum Goal {
     /// more seeds where those find nothing collision-free), and the path ends at the collision-free
     /// solution nearest `start`, up to whole turns, that keeps the problem's constraints.
     Poses(Vec<Option<Pose>>),
+    /// Each hand's stops in the order it visits them: one list per hand, empty for a hand that
+    /// stays where `start` has it. `plan` routes every leg against the world and the hand's own
+    /// arm, then times all the routes together. A hand rests at each stop for at least its dwell
+    /// and leaves as soon as its next leg keeps clear of where the other hands are by then, the
+    /// hand with the most time left first. [`Planned::trajectory`] is the whole schedule, checked
+    /// collision-free continuously. The hands' joints are disjoint, and the problem starts at
+    /// rest with no ongoing motion, constraints or held objects.
+    ///
+    /// Who stops where, and in which order, is the caller's choice: a leg that cannot be routed
+    /// fails as its own plan would, and legs that block one another however they are delayed
+    /// fail with [`PlanFailure::MotionConflict`].
+    Stops(Vec<Vec<Stop>>),
 }
 
 impl Goal {
-    /// The configuration of a joint goal, or `None` for a pose goal.
+    /// The configuration of a joint goal, or `None` for pose goals and stops.
     #[must_use]
     pub fn joints(&self) -> Option<&[f32]> {
         match self {
             Goal::Joints(q) => Some(q),
-            Goal::Poses(_) => None,
+            Goal::Poses(_) | Goal::Stops(_) => None,
         }
     }
 }
@@ -643,9 +669,15 @@ impl PlanResult {
             failures: vec![None; problems],
         };
         for (mine, mut part) in parts {
+            if !part.timed.is_empty() {
+                out.timed.resize_with(items, || None);
+            }
             for (k, &pi) in mine.iter().enumerate() {
                 for s in 0..seeds {
                     let (to, from) = (pi * seeds + s, k * seeds + s);
+                    if let Some(timed) = part.timed.get_mut(from) {
+                        out.timed[to] = timed.take();
+                    }
                     out.paths[to] = std::mem::take(&mut part.paths[from]);
                     out.valid[to] = part.valid[from];
                     out.length[to] = part.length[from];
@@ -687,6 +719,23 @@ pub fn plan(
 ) -> Result<PlanResult> {
     o.check()?;
     let settings = o.settings();
+    let (stops, single): (Vec<usize>, Vec<usize>) =
+        (0..problems.len()).partition(|&i| matches!(problems[i].goal, Goal::Stops(_)));
+    if !stops.is_empty() {
+        let seeds = 1 + settings.seeds;
+        let routed = crate::together::plan_stops(
+            device,
+            worlds,
+            &held::subset(problems, &stops),
+            &settings,
+        )?;
+        let mut parts = vec![(stops, routed)];
+        if !single.is_empty() {
+            let rest = plan(device, worlds, &held::subset(problems, &single), o)?;
+            parts.push((single, rest));
+        }
+        return Ok(PlanResult::gather(problems.len(), seeds, parts));
+    }
     if device.robot().hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
         return plan_with(device, worlds, problems, &settings);
     }
@@ -988,6 +1037,11 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
                 q
             }
             Goal::Poses(_) => &p.start,
+            Goal::Stops(_) => {
+                return Err(input!(
+                    "problem {pi}: only `plan` itself takes a goal of stops"
+                ));
+            }
         };
         ensure_input!(
             crate::rrt::holds(&p.start, goal, &p.hold),

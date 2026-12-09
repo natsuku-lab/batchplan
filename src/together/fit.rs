@@ -24,6 +24,10 @@ pub(crate) struct Together {
     pub paths: Vec<Vec<PathStep>>,
     /// Objects carried throughout the motion.
     pub holding: Vec<Held>,
+    /// A schedule of many steps a participant: each curved step keeps its own time-optimal law
+    /// (one [`Trajectory::time`] a step), and at each instant the participant with the most time
+    /// left departs first.
+    pub schedule: bool,
 }
 
 impl Together {
@@ -37,6 +41,7 @@ impl Together {
                 .map(|path| vec![PathStep { path, dwell: 0.0 }])
                 .collect(),
             holding: vec![],
+            schedule: false,
         }
     }
 }
@@ -62,6 +67,8 @@ pub(crate) struct Conflict {
     pub contacts: Vec<Contact>,
     /// Per participant, the completed step count plus the fraction through its current step.
     pub at: Vec<f32>,
+    /// Seconds on the fitted trajectory's clock.
+    pub time: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -239,9 +246,16 @@ impl<'a> Job<'a> {
                         .repeat(3);
                     (points, 0)
                 } else {
-                    straight(robot, &step.path, &joints, knot).unwrap_or_else(|| {
-                        subdivide(&step.path, n, &joints, ratio.ceil().max(1.0) as usize)
-                    })
+                    straight(robot, &step.path, &joints, knot)
+                        .or_else(|| {
+                            problem
+                                .schedule
+                                .then(|| timed(robot, &step.path, &joints, knot))
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| {
+                            subdivide(&step.path, n, &joints, ratio.ceil().max(1.0) as usize)
+                        })
                 };
                 let dwell = if step.dwell == 0.0 {
                     0
@@ -332,6 +346,16 @@ impl<'a> Job<'a> {
             return true;
         }
         loop {
+            if self.next == 0 && self.problem.schedule {
+                let (tracks, starts) = (&self.tracks, &self.starts);
+                self.groups.sort_by_cached_key(|group| {
+                    let left = group.iter().map(|&i| {
+                        let legs = &tracks[i].legs[starts[i].len()..];
+                        legs.iter().map(|leg| leg.spans + leg.dwell).sum::<usize>()
+                    });
+                    (std::cmp::Reverse(left.max()), group[0])
+                });
+            }
             for g in self.next..self.groups.len() {
                 let group = &self.groups[g];
                 if group.iter().all(|&i| {
@@ -629,6 +653,50 @@ fn straight(robot: &Robot, cp: &[f32], joints: &[usize], h: f32) -> Option<(Vec<
     Some((points, spans))
 }
 
+// A curved step keeps its own time-optimal law: sample it at the grid's knots and place the
+// control point of each interior knot at q - q'' h²/6, the step starting and ending at rest. The
+// sampled curve is refitted, so its rates are checked again, and more spans slow it where one
+// passes a limit.
+fn timed(robot: &Robot, cp: &[f32], joints: &[usize], h: f32) -> Option<(Vec<f32>, usize)> {
+    let n = robot.dof();
+    let law = Trajectory::time(robot, cp, &crate::Timing::default()).ok()?;
+    let duration = law.duration();
+    if duration.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
+    let ends = |row: &[f32]| joints.iter().map(|&j| row[j]).collect::<Vec<_>>();
+    let (first, last) = (ends(&cp[..n]), ends(&cp[cp.len() - n..]));
+    let mut state = crate::JointState::new(n);
+    let mut spans = ((duration / h).ceil() as usize).max(4);
+    // Each round slows the step by the ratio its worst rate passed its limit; the rates fall
+    // with at least the first power of that ratio, so the second round already holds them.
+    for _ in 0..4 {
+        let scale = duration / (spans as f32 * h);
+        let mut points = first.repeat(3);
+        let mut full = cp[..n].repeat(spans + 3);
+        for k in 2..spans - 1 {
+            law.at(k as f32 * h * scale, &mut state);
+            for &j in joints {
+                let q = state.position[j] - state.acceleration[j] * (scale * h).powi(2) / 6.0;
+                full[(k + 1) * n + j] = q;
+                points.push(q);
+            }
+        }
+        for row in full.chunks_exact_mut(n).skip(spans) {
+            for (&j, &q) in joints.iter().zip(&last) {
+                row[j] = q;
+            }
+        }
+        points.extend(last.repeat(3));
+        let needed = timing::uniform_knot(robot, &full);
+        if needed <= h {
+            return Some((points, spans));
+        }
+        spans = ((spans as f32 * needed / h).ceil() as usize).max(spans + 1);
+    }
+    None
+}
+
 pub(super) fn solve(
     device: &Device,
     worlds: &Worlds,
@@ -747,7 +815,10 @@ fn fit_job(
                 } else {
                     0.
                 });
-                (Rejected::Collision(Conflict { contacts, at }), immutable)
+                (
+                    Rejected::Collision(Conflict { contacts, at, time }),
+                    immutable,
+                )
             }
             Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
                 last_witness = None;

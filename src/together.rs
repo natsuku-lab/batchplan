@@ -3,6 +3,7 @@
 mod fit;
 mod ongoing;
 mod plans;
+mod stops;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ mod tests;
 use std::time::Instant;
 
 pub(crate) use ongoing::check_ongoing;
+pub(crate) use stops::plan_stops;
 pub(crate) use sweep::SweepModel;
 
 use crate::error::Result;

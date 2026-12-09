@@ -85,6 +85,38 @@ value_class! {
 }
 
 value_class! {
+    /// One stop on a hand's route, for a `PlanProblem` whose goal is each hand's stops.
+    Stop(batchplan::Stop) {
+        /// Where the hand's own joints rest, in `Robot.hand_joints`' order.
+        joints: Vec<f32>,
+        /// Seconds the hand stays at rest here before it may leave, as a weld or a scan takes.
+        dwell: f32,
+        /// The leg to here from the stop before, where the caller has it already: the hand's
+        /// joints of a path `plan` returned, from the last stop (the start, for the first) to
+        /// `joints`. `plan` keeps it as it is, and its place in the schedule is still checked
+        /// against everything. `None`: `plan` routes the leg.
+        path: Option<Vec<f32>>,
+    }
+    methods {
+        #[new]
+        #[pyo3(signature = (joints, dwell = 0.0, path = None))]
+        fn new(joints: In<Vec<f32>>, dwell: f32, path: Option<In<Vec<f32>>>) -> Self {
+            Self(batchplan::Stop {
+                joints: joints.0,
+                dwell,
+                path: path.map(|path| path.0),
+            })
+        }
+
+        fn __eq__(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+}
+
+tuple_field!(batchplan::Stop, Vec<batchplan::Stop>);
+
+value_class! {
     /// A path from a start to a goal, a configuration or a pose per hand, in one world.
     PlanProblem(batchplan::PlanProblem) {
         /// The world's index in the batch.
@@ -104,6 +136,16 @@ value_class! {
         /// (`IkOptions()`'s, with more seeds where those find nothing collision-free). The path
         /// ends at the nearest free solution to `start`, up to whole turns, that keeps the
         /// problem's constraints.
+        ///
+        /// Give each hand's `Stop`s in the order it visits them, a sequence per hand (empty for a
+        /// hand that stays), to send several arms each through its own stops: `plan` routes
+        /// every leg against the world and the hand's own arm, then times all the routes
+        /// together. A hand rests at each stop for its dwell and leaves as soon as its next leg
+        /// keeps clear of where the other hands are by then, the hand with the most time left
+        /// first. `Planned.trajectory` is the whole schedule, checked collision-free
+        /// continuously. The hands' joints are disjoint, and the problem starts at rest with no
+        /// ongoing motion, constraints or held objects. Legs that block one another however they
+        /// are delayed fail with `PlanFailure.MotionConflict`.
         goal: batchplan::Goal,
         /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at
         /// rest.
@@ -165,16 +207,18 @@ value_class! {
 tuple_field!(batchplan::PlanProblem);
 
 /// A configuration from any array-like, or poses: a `Pose`, or a sequence holding a `Pose` or
-/// `None` per hand, which is how poses go out.
+/// `None` per hand, which is how poses go out; or stops, a sequence of `Stop`s per hand.
 impl Field for batchplan::Goal {
     crate::field::hints!(
         crate::field::union_hint!(
             crate::field::ARRAY_LIKE,
-            Vec::<Option<batchplan::Pose>>::INPUT
+            Vec::<Option<batchplan::Pose>>::INPUT,
+            Vec::<Vec<batchplan::Stop>>::INPUT
         ),
         crate::field::union_hint!(
             crate::field::FLOAT_ARRAY,
-            Vec::<Option<batchplan::Pose>>::OUTPUT
+            Vec::<Option<batchplan::Pose>>::OUTPUT,
+            Vec::<Vec<batchplan::Stop>>::OUTPUT
         )
     );
 
@@ -182,6 +226,7 @@ impl Field for batchplan::Goal {
         match self {
             batchplan::Goal::Joints(q) => q.to_py(py),
             batchplan::Goal::Poses(targets) => targets.to_py(py),
+            batchplan::Goal::Stops(routes) => routes.to_py(py),
         }
     }
 
@@ -196,6 +241,13 @@ impl Field for batchplan::Goal {
         };
         // From the items, since an iterator has given them up.
         let items = PyList::new(value.py(), items)?;
+        // A hand's stops are a sequence of `Stop`s, which no configuration or pose is.
+        let stops = |v: Bound<'_, PyAny>| {
+            field::items(&v).is_ok_and(|hand| hand.iter().any(|s| s.is_instance_of::<Stop>()))
+        };
+        if items.iter().any(stops) {
+            return Ok(batchplan::Goal::Stops(Field::from_py(items.as_any())?));
+        }
         if items
             .iter()
             .any(|v| v.is_none() || v.is_instance_of::<Pose>())
@@ -389,6 +441,7 @@ pub(crate) fn plan(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PlanOptions>()?;
     m.add_class::<StartMotion>()?;
+    m.add_class::<Stop>()?;
     m.add_class::<PlanProblem>()?;
     m.add_class::<PlanFailure>()?;
     m.add_class::<PlanResult>()?;
