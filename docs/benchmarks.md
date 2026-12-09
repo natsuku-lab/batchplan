@@ -566,16 +566,17 @@ cargo run --release --example sphere_budget -- derived --pairs   # and 64: the p
 
 The bicycle cell has 25 tacks and returns each arm to its start. The example plans the legs,
 scores assignments and orders on 0.1 s collision tables, then gives the stops to `plan` for
-continuous certification. Each of eight chains scores 200,000 schedules following 400,000
-assignment moves shared by the chains. At most eight schedules go to `plan`.
+continuous certification. A step aside can reuse a planned leg to a tack pose with zero dwell.
+Each of eight chains scores 200,000 schedules following 400,000 assignment moves shared by the
+chains. At most eight schedules go to `plan`.
 
 | Arms | Device | Makespan | Time to find the schedule |
 |---:|---|---:|---:|
-| 2 | Ryzen AI Max+ 395, CPU | 32.26 s | 1.64 s |
-| 5 | Radeon 8060S, Vulkan | 12.09 s | 2.28 s |
-| 5 | Apple M3 Max, Metal | 12.09 s | 2.18 s |
-| 8 | Radeon 8060S, Vulkan | 10.80 s | 5.85 s |
-| 8 | Apple M3 Max, Metal | 10.80 s | 3.94 s |
+| 2 | Ryzen AI Max+ 395, CPU | 32.26 s | 1.15 s |
+| 5 | Radeon 8060S, Vulkan | 12.09 s | 1.71 s |
+| 5 | Apple M3 Max, Metal | 12.09 s | 2.08 s |
+| 8 | Radeon 8060S, Vulkan | 10.80 s | 3.03 s |
+| 8 | Apple M3 Max, Metal | 10.80 s | 3.67 s |
 
 One run per device on 2026-12-08 with seed 2441 and the commands below. Search time starts
 after loading the main cell and includes target IK, pair setup, search and certification.
@@ -589,9 +590,9 @@ home. Times are seconds of scheduled motion. cuArms reports 150 runs per case. [
 
 | Arms × targets | batchplan mean | batchplan median | cuArms final makespan |
 |---|---:|---:|---:|
-| 4 × 10 | 5.51 | 5.37 | 5.64 |
-| 4 × 40 | 16.05 | 16.17 | 16.56 |
-| 8 × 40 | 11.58 | 11.20 | 14.87 |
+| 4 × 10 | 5.490 | 5.285 | 5.64 |
+| 4 × 40 | 16.045 | 15.975 | 16.56 |
+| 8 × 40 | 11.764 | 11.340 | 14.87 |
 
 ## Reproducing
 
