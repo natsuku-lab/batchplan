@@ -1154,7 +1154,7 @@ fn ongoing_fit_respects_per_link_rest_time() {
     // Case C: at `elapsed = 0.0`, cart0 is still at (-0.5, 0.0) so cart1's goal (0.5, 0.0) is
     // clear at t = 0, but coincides with cart0's FINAL resting pose (0.5, 0.0). Preflight must
     // reject it with MotionConflict before geometric search runs.
-    let mut s1_end = s0.clone();
+    let mut s1_end = s0;
     s1_end[c1[0]] = 0.5;
     let mut g1_end_hit = s1_end.clone();
     g1_end_hit[c1[1]] = 0.5;

@@ -3321,7 +3321,7 @@ fn collision_held<const GRADIENT: bool>(
                 JointKind::Prismatic { dof, curve, .. } if !held.held_mask[dof] => {
                     grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(f);
                 }
-                _ => {}
+                JointKind::Fixed | JointKind::Revolute { .. } | JointKind::Prismatic { .. } => {}
             }
             if let Some(p) = link.parent
                 && held.link_moving[p]

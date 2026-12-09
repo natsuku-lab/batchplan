@@ -1017,7 +1017,11 @@ fn assess<T: TorqueLimits>(
     let evenly: &[[[f32; 4]; 3]] = if samples == CHECK_SAMPLES {
         check_weights()
     } else {
-        debug_assert_eq!(samples, CHECK_SAMPLES / 4);
+        debug_assert_eq!(
+            samples,
+            CHECK_SAMPLES / 4,
+            "excess_scale only uses full or quarter check density"
+        );
         screen_weights()
     };
     for m in 0..points.len() - 3 {

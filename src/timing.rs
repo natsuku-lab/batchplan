@@ -962,13 +962,12 @@ impl Trajectory {
             let moving: Vec<usize> = (0..n)
                 .filter(|&j| (1..points).any(|p| cp[p * n + j] != cp[j]))
                 .collect();
-            for j in 0..n {
-                for order in 0..3 {
+            for (order, &limit) in limits.iter().enumerate() {
+                for (j, &value) in limit.iter().enumerate().take(n) {
                     ensure_safe!(
-                        limits[order][j].is_finite() && limits[order][j] >= 0.0,
-                        "joint {j} has invalid {} limit {}",
-                        names[order],
-                        limits[order][j]
+                        value.is_finite() && value >= 0.0,
+                        "joint {j} has invalid {} limit {value}",
+                        names[order]
                     );
                 }
             }
