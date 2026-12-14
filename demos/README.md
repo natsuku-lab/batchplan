@@ -6,8 +6,6 @@ batchplan planning live in [Rerun](https://rerun.io), and the GIFs of the README
 
 | Demo | What it shows |
 |---|---|
-| [`chassis`](src/bin/chassis.rs) | A four-axis SCARA uses twin vacuum cups to seat a logic board, battery, camera and speaker. Raise a divider to change the route or move the feeder to the edge of reach. |
-| [`connectors`](src/bin/connectors.rs) | The same arm loads five connectors, extends a dispensing tip, traces a 14 mm stroke on each and unloads the nest. Compare finger thickness and guide spacing at release. |
 | `handover` | Two reBot B601 arms hand blocks to each other in 16 scenes at once, those of [`datagen/examples/handover/`](../datagen/examples/handover/). One `datagen::handover` call (`batchplan-data`) plans every episode. |
 | `pick` | Pick-and-place on the Franka Panda in 16 scenes, each with a wall, posts, an arch or a cluster of boxes between the box and its place; in 14 of them it blocks the straight carry. |
 | `tasks` | Whole tasks: in 16 scenes the Panda picks a box out of clutter (`batchplan::pick`, by any grasp `batchplan::grasps` proposes) and sets it down at a free spot (`batchplan::place`). Two calls plan every scene; a lid over one box and a crate over one spot show what a failed task reports. |
@@ -18,8 +16,6 @@ Run them from this directory. Each opens the viewer, which needs the `rerun` com
 
 ```bash
 uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python rerun-sdk==0.38.1
-PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin chassis
-PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin connectors -- 3   # first three layouts
 ../scripts/fetch_rebot.sh ../data/rebot                   # the reBot arms (CERN-OHL-W-2.0)
 ../scripts/fetch_panda_meshes.sh ../data/franka_visual    # the Panda's visual meshes (Apache-2.0); without them, its collision meshes
 PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin handover    # [scenes] [--gpu | --cpu]
@@ -31,37 +27,6 @@ cargo run --release --bin handover -- 16 --save handover.rrd      # a recording 
 ```
 
 ## GIFs
-
-### Electronics assembly
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="gifs/assembly.webp" />
-  <img width="896" alt="A SCARA seats a logic board, then slimmer fingers clear the connector guides and a dispensing tip traces five strokes" src="gifs/assembly.gif" />
-</picture>
-
-The [two examples](src/assembly/) share a lightweight assembly planner for a four-axis
-SCARA. They build the arm, grippers, fixtures and parts without mesh downloads.
-Run either without a count to compare six layouts in Rerun.
-**Workcells** shows the arm, **Tooling** isolates the tool and fixtures, and **Results**
-reports the cycle time or the first failed operation. A blocked layout stays at a diagnostic pose.
-
-The board passes over a 100 mm divider and around a 175 mm one. At 220 mm both the battery
-placement and the camera pickup are reachable, but the transit between them is blocked.
-The shoulder has to turn through an angle where the upper link hits the divider. The example
-uses `Device::contacts` to find that angle and highlight the interfering bodies.
-
-In the connector nest, 7 mm fingers span 36 mm when open. They can seat the first connector
-but hit the 32 mm guides on withdrawal. Try 3 mm fingers or a 40 mm opening. Move the feeder
-from +89 to +90 mm and the fifth pickup falls out of reach.
-
-Each transfer batches the layouts sharing a tool through `batchplan::pick` and `batchplan::place`.
-The next transfer uses the parts' actual release poses. `batchplan::follow` traces each stroke.
-The Blender [animation](gifs/assembly.gif) uses Benchmaxx meshes and poses from the first
-layout of each recording. Green dashes show the planned path. A dot follows the tool
-centre, each finger in the close-up or the dispensing tip. The blocked release shows the
-diagnostic pose from connector layout 2. A [still](gifs/assembly.webp) shows the board placement.
-The plans assume known poses and rigid grasps. The amber fill shows stroke progress.
-There is no model of epoxy flow, suction or contact forces.
 
 ### Tack-welding a bicycle frame
 

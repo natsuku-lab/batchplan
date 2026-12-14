@@ -12,8 +12,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - Python's `Held.from_mujoco_body` accepts hand indices alongside explicit `Grip` values in
   `also`. With `hand=0, also=[1]`, it measures both grasps from one MuJoCo body and configuration.
-- Two [Rerun assembly demos](demos/README.md#electronics-assembly) compare SCARA reach,
-  gripper clearance and routes around a divider across alternative fixture layouts.
+- The [chassis](demos/src/bin/chassis.rs) and [connector](demos/src/bin/connectors.rs)
+  demos compare SCARA reach, gripper clearance and routes around a divider in Rerun.
 
 ## [0.20.2] - 2026-12-09
 
