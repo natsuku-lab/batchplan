@@ -367,6 +367,13 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     np.testing.assert_allclose(grip.grasp.position, [0.045, 0, 0.05], atol=1e-5)
     other = held.object_pose(robot, q).mul_pose(grip.grasp)
     np.testing.assert_allclose(other.rotation, robot.ee_pose(q, 1).rotation, atol=1e-5)
+    # A rejected earlier keyword must leave the grips available for a retry.
+    grips = iter([grip])
+    with pytest.raises(TypeError):
+        bp.Held.from_mujoco_body(
+            model, data, "coffee_mug", robot, 0, q, touch_links="arm_link1", also=grips
+        )
+    assert next(grips) is grip
     # Table sits 10 cm below mug base (z = 0 vs base z = 0.1): zero contacts on CPU and GPU.
     dev = bp.Device.cpu(robot)
     worlds = dev.upload([w2])

@@ -158,7 +158,6 @@ value_class! {
             *,
             include_subtree = true,
             exclude = None,
-            also = None,
             **changes
         ))]
         #[expect(
@@ -174,7 +173,6 @@ value_class! {
             q: ArrayLike<'_, '_>,
             include_subtree: bool,
             exclude: Option<Deferred<'_, '_, In<Vec<String>>>>,
-            also: Option<Deferred<'_, '_, Items<OtherGrip>>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let q = &q.0;
@@ -189,11 +187,28 @@ value_class! {
             )?;
             let inverse = body_pose.inverse();
             let grasp = |index| inverse.mul_pose(robot.0.ee_pose(&q, batchplan::Hand(index)));
-            let mut grips = Vec::new();
-            if let Some(others) = also {
-                let others = others.read()?.0;
+            let object = shapes.remove(0);
+            let mut held = batchplan::Held {
+                hand: batchplan::Hand(hand),
+                object,
+                parts: shapes,
+                grasp: grasp(hand),
+                also: vec![],
+                touch_links: vec![],
+                locked: Default::default(),
+                spheres: Default::default(),
+                carries: vec![],
+                payload: None,
+            };
+            for (key, value) in changes.into_iter().flatten() {
+                let key: String = key.extract()?;
+                if key != "also" {
+                    Self::set_field(&mut held, &key, &value)?;
+                    continue;
+                }
+                let Items(others) = value.extract::<Items<OtherGrip>>()?;
                 for other in others {
-                    grips.push(match other {
+                    held.also.push(match other {
                         OtherGrip::Given(grip) => grip.get().0,
                         OtherGrip::Measure(index) => {
                             robot.check_hand(index)?;
@@ -205,20 +220,7 @@ value_class! {
                     });
                 }
             }
-            let object = shapes.remove(0);
-            let held = batchplan::Held {
-                hand: batchplan::Hand(hand),
-                object,
-                parts: shapes,
-                grasp: grasp(hand),
-                also: grips,
-                touch_links: vec![],
-                locked: Default::default(),
-                spheres: Default::default(),
-                carries: vec![],
-                payload: None,
-            };
-            Ok(Self(Self::changed(held, changes)?))
+            Ok(Self(held))
         }
 
         /// The pose of `hand`'s IK frame that places the held object's frame at `object_pose`.
