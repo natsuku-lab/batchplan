@@ -50,6 +50,8 @@ cargo add batchplan-data --features lerobot     # LeRobot training datasets
 pip install batches                             # Python: `import batchplan`
 ```
 
+For [embedded controllers](docs/robots.md#embedding-in-a-control-process), `cargo add batchplan --no-default-features` omits the planner and GPU dependencies. Add `--features plan` for CPU-only planning.
+
 [`batchplan-data`](docs/training-data.md) and [`batchplan-miru`](miru/README.md#adding-it) are optional crates built on the library. From Python, [batches on PyPI](https://pypi.org/project/batches/) binds the same calls with NumPy arrays in and out ([Python](docs/python.md)), with wheels for Linux (x86-64, ARM64), macOS and Windows (x86-64), Python 3.10 or newer; installing from source needs a Rust toolchain.
 
 | Cargo feature | Default | Adds |
