@@ -4,7 +4,10 @@
   <em>Batched motion planning for robotics.</em>
 </p>
 
-<img width="1135" height="654" alt="Two reBot arms at each of many tables, seen from the front, handing a block over and around posts, screens and low walls, every handover planned in one batch" src="https://raw.githubusercontent.com/natsuku-lab/batchplan/main/demos/gifs/handover.gif" />
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/natsuku-lab/batchplan/6df20c469ac4bc73a7f016716d77ecf656959b52/demos/gifs/warehouse.webp" />
+  <img width="1135" alt="Taku carries a tote with both hands, brakes for a crossing cart and follows a new green path to the receiving stand" src="https://raw.githubusercontent.com/natsuku-lab/batchplan/6df20c469ac4bc73a7f016716d77ecf656959b52/demos/gifs/warehouse.gif" />
+</picture>
 
 <p align="center">
   <a href="#quick-start"><b>Quick start</b></a> ·
