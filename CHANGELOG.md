@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.20.3] - 2026-12-14
+
 ### Added
 
 - Three Rerun demos cover [Warehouse and The Last Tray](demos/README.md#taku-deliveries),
@@ -1716,7 +1718,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.20.2...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.20.3...HEAD
+[0.20.3]: https://github.com/natsuku-lab/batchplan/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/natsuku-lab/batchplan/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/natsuku-lab/batchplan/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/natsuku-lab/batchplan/compare/v0.19.1...v0.20.0
