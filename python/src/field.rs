@@ -711,22 +711,29 @@ macro_rules! value_class {
                 mut inner: $($inner)::+,
                 changes: Option<&Bound<'_, pyo3::types::PyDict>>,
             ) -> PyResult<$($inner)::+> {
-                let Some(changes) = changes else { return Ok(inner) };
-                for (key, value) in changes.iter() {
-                    let key: String = key.extract()?;
-                    match key.as_str() {
-                        $( $crate::field::py_name!($field $(, $py)?) => {
-                            inner.$field = <$ty as $crate::field::Field>::from_py(&value)?;
-                        } )*
-                        _ => {
-                            let _ = &value;
-                            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                                "{} has no field '{key}'", stringify!($name)
-                            )));
-                        }
-                    }
+                for (key, value) in changes.into_iter().flatten() {
+                    Self::set_field(&mut inner, &key.extract::<String>()?, &value)?;
                 }
                 Ok(inner)
+            }
+
+            fn set_field(
+                inner: &mut $($inner)::+,
+                key: &str,
+                value: &Bound<'_, pyo3::types::PyAny>,
+            ) -> PyResult<()> {
+                match key {
+                    $( $crate::field::py_name!($field $(, $py)?) => {
+                        inner.$field = <$ty as $crate::field::Field>::from_py(value)?;
+                    } )*
+                    _ => {
+                        let _ = value;
+                        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                            "{} has no field '{key}'", stringify!($name)
+                        )));
+                    }
+                }
+                Ok(())
             }
 
             /// Names every field, so a new one fails to build until it is covered.
@@ -862,6 +869,10 @@ pub(crate) fn _field_hints() -> BTreeMap<&'static str, (String, String)> {
     );
     for (name, input) in [
         ("HandSpeeds", crate::timing::HandSpeeds::INPUT_TYPE),
+        (
+            "Held.from_mujoco_body.also",
+            Items::<crate::held::OtherGrip>::INPUT_TYPE,
+        ),
         ("Views", crate::sdf::Views::INPUT_TYPE),
     ] {
         hints.insert(name, (input.to_string(), String::new()));

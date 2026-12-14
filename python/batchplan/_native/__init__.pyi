@@ -1677,7 +1677,7 @@ class Held:
         exclude: Iterable[str] | None = None,
         object: Obstacle = ...,
         grasp: Pose = ...,
-        also: Iterable[Grip] = ...,
+        also: Iterable[Grip | SupportsIndex] = ...,
         touch_links: Iterable[RobotPart | str] = ...,
         locked: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         spheres: SphereOptions = ...,
@@ -1688,8 +1688,10 @@ class Held:
         """Builds a `Held` directly from a live MuJoCo body (after `mj_forward`), preserving its
         body-frame origin, all colliding geoms (primary shape as `object` and remaining geoms
         as `parts`, with mesh geoms wrapped as tight geom-local cuboids), and the live `grasp`
-        computed from `robot.ee_pose(q, hand)`. Extra keyword arguments (`touch_links`,
-        `locked`, `spheres`, `also`, `carries`, `payload`, `grasp`) override defaults.
+        computed from `robot.ee_pose(q, hand)`. Give other hands in `also` by index to measure
+        their grasps at the same `q`, or as `Grip` to specify their grasps. Extra keyword
+        arguments (`touch_links`, `locked`, `spheres`, `carries`, `payload`, `grasp`) override
+        defaults.
         """
     @override
     def __repr__(self) -> str: ...

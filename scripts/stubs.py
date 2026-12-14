@@ -621,7 +621,12 @@ class Writer:
                 if n not in named
             ]
         if owner and owner.value:
-            fields = [(n, t) for n, t in owner.fields.items() if n not in named]
+            # A constructor may accept more than the stored field, e.g. hand indices for grips.
+            fields = [
+                (n, f"{key}.{n}" if f"{key}.{n}" in self.types.hand else t)
+                for n, t in owner.fields.items()
+                if n not in named
+            ]
             return [
                 f"{n}: {self.typed(f'{key}.{n}', at, lambda t=t: self.types.field(t, False, at))}"
                 for n, t in fields
