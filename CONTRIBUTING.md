@@ -93,8 +93,10 @@ batch of changes rather than for each one.
   3. Open a pull request with the version changes, commit message `batchplan 0.10.0`, and merge
      it into `main` after the required checks pass. Wait for core CI on the merged commit too.
   4. `git tag -a v0.10.0 -m "batchplan 0.10.0" && git push origin v0.10.0`. The release workflow
-     requires the tagged commit to be on `main` with a successful core CI push run on that exact
-     commit, checks that the tag names the crates' version and that `cargo semver-checks` passes. It
+     checks the core CI push run on that exact `main` commit. Every job must pass, with one
+     exception. If GitHub cancelled the macOS build before assigning a runner on every attempt,
+     the other jobs must all have passed on every attempt. The workflow also checks that the tag
+     names the crates' version and that `cargo semver-checks` passes. It
      builds and tests Python wheels for Linux (x86-64 and ARM64), macOS (Intel and Apple Silicon)
      and Windows (x86-64), and builds and tests the source distribution. Once these pass, macOS
      aside, it publishes batchplan to crates.io, then `batchplan-miru` and `batchplan-data` once
