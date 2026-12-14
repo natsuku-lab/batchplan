@@ -1077,7 +1077,7 @@ impl Robot {
         )
     }
 
-    fn check_hand(&self, hand: usize) -> PyResult<()> {
+    pub(crate) fn check_hand(&self, hand: usize) -> PyResult<()> {
         if hand < self.0.hands() {
             Ok(())
         } else {

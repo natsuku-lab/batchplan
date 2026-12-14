@@ -317,7 +317,7 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     <body name="scene_wedge" pos="0.5 0.2 0.02">
       <geom name="wedge_g" type="mesh" mesh="small_wedge"/>
     </body>
-    <body name="coffee_mug" pos="0.3 0 0.1">
+    <body name="coffee_mug" pos="0.3 0 0.1" euler="0 0 90">
       <geom name="mug_body" type="box" pos="0 0 0.048" size="0.035 0.035 0.048"/>
       <geom name="mug_handle" type="cylinder" pos="0.045 0 0.05" size="0.01 0.025"/>
       <geom name="mug_rim_g" type="mesh" mesh="mug_rim" pos="0 0 0.096"/>
@@ -341,7 +341,9 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     model = mujoco.MjModel.from_xml_path(str(scene))
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    robot = bp.Robot.load(rpath, bp.RobotOptions(ee_links=["arm_link1"]))
+    handle = bp.Frame("handle", "arm_link1", bp.Pose([0, 0.045, -0.05], [1, 0, 0, 0]))
+    options = bp.RobotOptions(ee_links=["arm_link1", "handle"], frames=[handle])
+    robot = bp.Robot.load(rpath, options)
 
     # 1st call populates cache; 2nd call must NOT convert the 20k excluded robot vertices.
     w1, _ = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
@@ -355,10 +357,16 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
 
     # Held.from_mujoco_body builds multi-geom Held preserving body-frame origin & offsets.
     q = robot.default_q
-    held = bp.Held.from_mujoco_body(model, data, "coffee_mug", robot, 0, q)
+    held = bp.Held.from_mujoco_body(model, data, "coffee_mug", robot, 0, q, also=[1])
     assert len(held.parts) == 2
     np.testing.assert_allclose(held.object.pose.position, [0.0, 0.0, 0.048], atol=1e-5)
     np.testing.assert_allclose(held.object_pose(robot, q).position, [0.3, 0.0, 0.1], atol=1e-5)
+    # The second hand sits on the handle, along the rotated mug's local +x.
+    (grip,) = held.also
+    assert grip.hand == 1
+    np.testing.assert_allclose(grip.grasp.position, [0.045, 0, 0.05], atol=1e-5)
+    other = held.object_pose(robot, q).mul_pose(grip.grasp)
+    np.testing.assert_allclose(other.rotation, robot.ee_pose(q, 1).rotation, atol=1e-5)
     # Table sits 10 cm below mug base (z = 0 vs base z = 0.1): zero contacts on CPU and GPU.
     dev = bp.Device.cpu(robot)
     worlds = dev.upload([w2])

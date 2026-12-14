@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error::OrRaise;
-use crate::field::{ArrayLike, Deferred, In, tuple_field, value_class};
+use crate::field::{ArrayLike, Deferred, In, Items, tuple_field, value_class};
 use crate::robot::Robot;
 use crate::world::{Obstacle, Pose};
 
@@ -31,6 +31,13 @@ value_class! {
 }
 
 tuple_field!(batchplan::Grip);
+
+/// An additional hand's grasp, either specified or measured at the current configuration.
+#[derive(FromPyObject)]
+pub(crate) enum OtherGrip {
+    Given(Py<Grip>),
+    Measure(usize),
+}
 
 value_class! {
     /// An object a hand holds, or several hands together: a pick's `TaskPlan.effect`, and what
@@ -136,8 +143,10 @@ value_class! {
         /// Builds a `Held` directly from a live MuJoCo body (after `mj_forward`), preserving its
         /// body-frame origin, all colliding geoms (primary shape as `object` and remaining geoms
         /// as `parts`, with mesh geoms wrapped as tight geom-local cuboids), and the live `grasp`
-        /// computed from `robot.ee_pose(q, hand)`. Extra keyword arguments (`touch_links`,
-        /// `locked`, `spheres`, `also`, `carries`, `payload`, `grasp`) override defaults.
+        /// computed from `robot.ee_pose(q, hand)`. Give other hands in `also` by index to measure
+        /// their grasps at the same `q`, or as `Grip` to specify their grasps. Extra keyword
+        /// arguments (`touch_links`, `locked`, `spheres`, `carries`, `payload`, `grasp`) override
+        /// defaults.
         #[staticmethod]
         #[pyo3(signature = (
             model,
@@ -149,6 +158,7 @@ value_class! {
             *,
             include_subtree = true,
             exclude = None,
+            also = None,
             **changes
         ))]
         #[expect(
@@ -164,16 +174,12 @@ value_class! {
             q: ArrayLike<'_, '_>,
             include_subtree: bool,
             exclude: Option<Deferred<'_, '_, In<Vec<String>>>>,
+            also: Option<Deferred<'_, '_, Items<OtherGrip>>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let q = &q.0;
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
-            if hand >= robot.0.hands() {
-                return Err(crate::error::InputError::new_err(format!(
-                    "the hand argument names hand {hand} of {}",
-                    robot.0.hands()
-                )));
-            }
+            robot.check_hand(hand)?;
             let (body_pose, mut shapes) = crate::world::mujoco_body_shapes(
                 model,
                 data,
@@ -181,15 +187,31 @@ value_class! {
                 include_subtree,
                 exclude,
             )?;
-            let ee = robot.0.ee_pose(&q, batchplan::Hand(hand));
-            let grasp = body_pose.inverse().mul_pose(ee);
+            let inverse = body_pose.inverse();
+            let grasp = |index| inverse.mul_pose(robot.0.ee_pose(&q, batchplan::Hand(index)));
+            let mut grips = Vec::new();
+            if let Some(others) = also {
+                let others = others.read()?.0;
+                for other in others {
+                    grips.push(match other {
+                        OtherGrip::Given(grip) => grip.get().0,
+                        OtherGrip::Measure(index) => {
+                            robot.check_hand(index)?;
+                            batchplan::Grip {
+                                hand: batchplan::Hand(index),
+                                grasp: grasp(index),
+                            }
+                        }
+                    });
+                }
+            }
             let object = shapes.remove(0);
             let held = batchplan::Held {
                 hand: batchplan::Hand(hand),
                 object,
                 parts: shapes,
-                grasp,
-                also: vec![],
+                grasp: grasp(hand),
+                also: grips,
                 touch_links: vec![],
                 locked: Default::default(),
                 spheres: Default::default(),

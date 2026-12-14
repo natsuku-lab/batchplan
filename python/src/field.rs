@@ -862,6 +862,7 @@ pub(crate) fn _field_hints() -> BTreeMap<&'static str, (String, String)> {
     );
     for (name, input) in [
         ("HandSpeeds", crate::timing::HandSpeeds::INPUT_TYPE),
+        ("OtherGrip", crate::held::OtherGrip::INPUT_TYPE),
         ("Views", crate::sdf::Views::INPUT_TYPE),
     ] {
         hints.insert(name, (input.to_string(), String::new()));

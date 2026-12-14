@@ -8,6 +8,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- Python's `Held.from_mujoco_body` accepts hand indices alongside explicit `Grip` values in
+  `also`. With `hand=0, also=[1]`, it measures both grasps from one MuJoCo body and configuration.
+
 ## [0.20.2] - 2026-12-09
 
 ### Changed

@@ -81,7 +81,12 @@ which a MuJoCo contact margin can activate at positive distance.
 Load the arm-only MJCF with `robot = bp.Robot.load("arm.xml", options)`. Sync the full scene with
 `bp.World.sync_from_mujoco(model, data, robot=robot)` so free props remain obstacles.
 
-Build a hold from a live body with `bp.Held.from_mujoco_body(model, data, name, robot, hand, q)`.
+After `mujoco.mj_forward(model, data)`, build a hold from a live body with
+`bp.Held.from_mujoco_body(model, data, name, robot, hand, q)`. If hands 0 and 1 carry a tray
+together, `bp.Held.from_mujoco_body(model, data, "tray", robot, 0, q, also=[1])` measures both
+grasps in the tray frame at the same configuration. An entry in `also` can also be a `bp.Grip`
+when you know the grasp to keep.
+
 Descendants are included unless `include_subtree=False`. A mesh geom is approximated by its box.
 When syncing the held scene, exclude the held body's name for a subtree or its geom names for
 one link. The call returns the world and a mapping from MuJoCo geom IDs to obstacle IDs.
