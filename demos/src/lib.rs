@@ -10,6 +10,9 @@ use batchplan::glam::{EulerRot, Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{CollisionModel, Device, Obstacle, Pose, Robot, RobotOptions, Shape, World};
 
+pub mod assembly;
+pub mod taku;
+
 pub const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets");
 /// How far each Panda finger opens, metres.
 pub const OPEN: f32 = 0.04;

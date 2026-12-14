@@ -10,6 +10,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- Three Rerun demos cover [Warehouse and The Last Tray](demos/README.md#taku-deliveries),
+  where Taku carries loads with both hands, and [electronics assembly](demos/README.md#electronics-assembly),
+  where a SCARA tests reach and gripper clearance across fixture layouts.
 - Python's `Held.from_mujoco_body` accepts hand indices alongside explicit `Grip` values in
   `also`. With `hand=0, also=[1]`, it measures both grasps from one MuJoCo body and configuration.
 

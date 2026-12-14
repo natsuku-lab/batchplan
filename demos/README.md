@@ -11,6 +11,9 @@ batchplan planning live in [Rerun](https://rerun.io), and the GIFs of the README
 | `tasks` | Whole tasks: in 16 scenes the Panda picks a box out of clutter (`batchplan::pick`, by any grasp `batchplan::grasps` proposes) and sets it down at a free spot (`batchplan::place`). Two calls plan every scene; a lid over one box and a crate over one spot show what a failed task reports. |
 | `perception` | Three simulated depth cameras, the robot masked out of their images, fused into a distance grid that the robot then plans around. |
 | `replan` | Robots replanning mid-motion from their current velocity and acceleration when boxes appear in their path, or first stopping on their path. |
+| [`warehouse`](src/bin/warehouse.rs) | Taku brakes for a crossing cart and plans a new route with both hands on a tote. |
+| [`last_tray`](src/bin/last_tray.rs) | Taku tries the final push into each shelf before planning how to carry six rolls to the rack. |
+| [`chassis`](src/bin/chassis.rs) and [`connectors`](src/bin/connectors.rs) | A SCARA seats four modules and handles five connectors. Vary the divider height, jaw thickness and guide spacing to find what blocks the arm. |
 
 Run them from this directory. Each opens the viewer, which needs the `rerun` command at the Rust crate's version (0.38.1):
 
@@ -23,6 +26,11 @@ PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin pick
 PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin tasks
 PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin perception
 PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin replan
+PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin chassis
+PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin connectors
+python3 ../scripts/fetch_taku.py                           # both Taku demos, once
+PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin warehouse
+PATH="$PWD/.venv/bin:$PATH" cargo run --release --bin last_tray
 cargo run --release --bin handover -- 16 --save handover.rrd      # a recording instead; open it with `rerun handover.rrd`
 ```
 
@@ -54,3 +62,75 @@ A Panda at each of 20 tables picks a box up and sets it down on the other side o
 
 A UR5e at each of 20 tables draws a shape with a pen, in straight lines through its corners (`batchplan::follow`), every arm in one call: `cargo run --release --bin drawing -- <out_dir>` plans them and writes the motions. The pen may touch the table (`Obstacle::touch`; without it every pen stops just above it), and goes no faster than 15 cm/s (`Timing::hand_speeds`).
 
+### Taku deliveries
+
+Run either demo from `demos/` after fetching [Taku](../scripts/fetch_taku.py). Each opens on the
+scene in its GIF. To compare all the layouts side by side, pass the scene count. With
+`--save` you can record them without installing a viewer.
+
+```bash
+cargo run --release --bin warehouse -- 2 --save warehouse.rrd
+cargo run --release --bin last_tray -- 3 --save last_tray.rrd
+```
+
+Both [Rust demos](src/taku/) solve the pickup with both hands on the handles, lift, plan the
+carry and lower the load onto its support. They run on the CPU by default. Pass `--gpu` to
+request a GPU, with CPU fallback. The base moves in the plane, the waist and arms move
+together, and the load and its contents count toward collision clearance. The torque check
+covers the robot itself. The planner does not model how the hands share the load's weight.
+
+The GIFs show the corresponding MuJoCo runs rendered in Blender. Green dashes trace the
+planned motion of the load and the dot marks progress. The Rust examples plan afresh and
+draw the robot, collision geometry and active path in Rerun. The films also show the approach,
+grasp, physical contacts and release, so the motions and timings can differ.
+
+#### Warehouse
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="gifs/warehouse.webp" />
+  <img width="720" alt="Taku lifts three cartons, stops for a cart and takes a wider green route to the receiving stand" src="gifs/warehouse.gif" />
+</picture>
+
+[Warehouse](src/taku/warehouse.rs) tries 25 base stances with `solve_ik`, plans the reachable
+ones in a batch and times the paths together. It picks the quickest carry that leaves 20%
+of the lower waist joint's torque in reserve. The solid green floor line in the film tracks
+the base. When the cart crosses that route, `Follower` brakes on the path. A second search
+starts from the stopped pose. The second scene keeps the cart parked for comparison.
+
+#### The Last Tray
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="gifs/last_tray.webp" />
+  <img width="720" alt="Taku carries six rolls around a cart and slides the pan into the rack below a second tray" src="gifs/last_tray.gif" />
+</picture>
+
+[The Last Tray](src/taku/bakery.rs) tests three reaches at each of two heights with
+`follow`. Each push advances the base 48 cm with the arms fixed. A second pan blocks the
+middle shelf, so only the low insertions survive. Compare the next two scenes with the
+middle shelf free, first with the cart in the aisle and then with it parked.
+
+[Taku and scene credits](taku-assets.md)
+
+### Electronics assembly
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="gifs/assembly.webp" />
+  <img width="720" alt="A SCARA seats a circuit board, fits a connector between guides and follows green paths to dispense five beads" src="gifs/assembly.gif" />
+</picture>
+
+The [assembly demo](src/assembly/) builds the arm, tools and fixtures in Rust without
+a model download. Both programs compare six layouts by default. **Workcells** shows
+each station, **Tooling** zooms in on the gripper and **Results** lists the cycle time
+or the first blocked operation. A blocked layout holds the pose that explains the failure.
+
+- [`chassis`](src/bin/chassis.rs) batches the picks and placements of a board, battery,
+  camera pair and speaker. The board goes over a 100 mm divider and around a 175 mm one.
+  At 220 mm the upper arm hits the divider on the way to the camera feeder.
+- [`connectors`](src/bin/connectors.rs) seats five headers, traces a 14 mm stroke on each
+  with `follow` and unloads them. The 7 mm fingers fit while gripping a header. Once open
+  they span 36 mm and catch on the 32 mm guides. Compare the 3 mm fingers and 40 mm opening.
+
+The Blender preview uses poses from the first layout of each recording and the blocked
+release from the second connector layout. The green dashes show the plan, and the dot
+tracks the tool or fingertips. Amber marks stroke progress. The planner assumes known
+poses and rigid grasps.

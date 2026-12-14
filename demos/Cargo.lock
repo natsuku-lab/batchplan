@@ -488,8 +488,10 @@ dependencies = [
  "anyhow",
  "batchplan",
  "batchplan-data",
+ "mesh-loader",
  "rayon",
  "rerun",
+ "roxmltree 0.21.1",
  "serde_json",
  "urdf-rs",
 ]
