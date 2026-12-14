@@ -36,7 +36,7 @@ cargo run --release --bin handover -- 16 --save handover.rrd      # a recording 
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="gifs/assembly.webp" />
-  <img width="896" height="548" alt="A SCARA seats a logic board, then slimmer fingers clear the connector guides and a dispensing tip traces five strokes" src="gifs/assembly.gif" />
+  <img width="896" alt="A SCARA seats a logic board, then slimmer fingers clear the connector guides and a dispensing tip traces five strokes" src="gifs/assembly.gif" />
 </picture>
 
 The [two examples](src/assembly/) share a lightweight assembly planner for a four-axis
@@ -57,9 +57,9 @@ from +89 to +90 mm and the fifth pickup falls out of reach.
 Each transfer batches the layouts sharing a tool through `batchplan::pick` and `batchplan::place`.
 The next transfer uses the parts' actual release poses. `batchplan::follow` traces each stroke.
 The Blender [animation](gifs/assembly.gif) uses Benchmaxx meshes and poses from the first
-layout of each recording. Dashes show the planned path. A dot follows the tool centre,
-each finger in the close-up or the dispensing tip. The blocked release shows the diagnostic
-pose from connector layout 2. A [still](gifs/assembly.webp) shows the board placement.
+layout of each recording. Green dashes show the planned path. A dot follows the tool
+centre, each finger in the close-up or the dispensing tip. The blocked release shows the
+diagnostic pose from connector layout 2. A [still](gifs/assembly.webp) shows the board placement.
 The plans assume known poses and rigid grasps. The amber fill shows stroke progress.
 There is no model of epoxy flow, suction or contact forces.
 
