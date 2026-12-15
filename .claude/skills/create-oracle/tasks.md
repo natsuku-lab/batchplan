@@ -62,7 +62,7 @@ Keep the donor upright on the upper band. If the wrists compete for space, move 
 
 ## Lift with both hands
 
-On opposing handles, match the pad heights and align each jaw’s closure axis with its handle before lifting. Set the primary hand’s measured grasp in `Held.grasp` and the partner’s in `Held.also`. Check the load’s tilt on lift-off. Opposing pad moments can rock a load even when both hands maintain contact. A long straight carry at the pickup attitude can run a wrist out of range: lift straight with `follow`, `plan` with the same hold to above the seat, level under a `HandConstraint` tilt, then descend straight. Loaded arms sag unequally, so level the load from each end’s measured height before a descent onto a fit. [Shared grasps](../../../docs/tool-paths.md#moving-the-hand-along-a-path)
+On opposing handles, match the pad heights and align each jaw’s closure axis with its handle before lifting. Set the primary hand’s measured grasp in `Held.grasp` and the partner’s in `Held.also`: in MuJoCo, `Held.from_mujoco_body(..., also=[partner])`, with the partner’s hand index, measures both from the one state. Check the load’s tilt on lift-off. Opposing pad moments can rock a load even when both hands maintain contact. A long straight carry at the pickup attitude can run a wrist out of range: lift straight with `follow`, `plan` with the same hold to above the seat, level under a `HandConstraint` tilt, then descend straight. Loaded arms sag unequally, so level the load from each end’s measured height before a descent onto a fit. [Shared grasps](../../../docs/tool-paths.md#moving-the-hand-along-a-path)
 
 ## Fold or pull loaded cloth
 
