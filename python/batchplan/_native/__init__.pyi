@@ -1516,6 +1516,7 @@ class Handover:
         approach: SupportsFloat | SupportsIndex = ...,
         retreat: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
+        enough: SupportsIndex | None = ...,
         holding: Iterable[Held] = ...,
     ) -> Self: ...
     @property
@@ -1550,6 +1551,12 @@ class Handover:
     def constraints(self) -> tuple[HandConstraint, ...]:
         """Where the hands must stay on the way to the meeting (`HandConstraint`)."""
     @property
+    def enough(self) -> int | None:
+        """How many plans will do, as `Pick.enough`: `None`, every meeting is tried with every
+        grasp; with a count, they are tried in order, each meeting with all its grasps before
+        the next, until that many have got through.
+        """
+    @property
     def holding(self) -> tuple[Held, ...]:
         """What other hands hold through the task (`Held`s, as a problem's `holding`), each
         checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
@@ -1569,6 +1576,7 @@ class Handover:
         approach: SupportsFloat | SupportsIndex = ...,
         retreat: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
+        enough: SupportsIndex | None = ...,
         holding: Iterable[Held] = ...,
     ) -> Handover:
         """A copy with the fields given changed."""
