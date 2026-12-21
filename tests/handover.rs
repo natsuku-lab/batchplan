@@ -406,6 +406,81 @@ fn a_giver_holding_closed_plans_as_the_robot_relocked_so() {
     assert!(mine[0].is_ok(), "{:?}", mine[0].as_ref().err());
 }
 
+/// A handover that wants only some plans (`Handover::enough`) gives the first that many of its
+/// meetings and grasps, in their order, to get through, numbered and planned as trying every one
+/// does, though they lie past the first 32 it tries: twenty meetings no arm reaches come first,
+/// forty candidates by the two grasps. One that is done early changes nothing of one beside it
+/// that goes on, and one none gets through has tried them all: grasps so deep that the palm is in
+/// the bar stop where and on what they stop when all are tried at once, the bar at each one's own
+/// meeting.
+#[test]
+fn a_handover_stops_at_as_many_plans_as_will_do_in_its_meetings_order() {
+    let robot = common::two_pandas().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let (worlds, start, held) = picked(&device, Vec3::new(0.12, 0.02, 0.02));
+    let o = TaskOptions::default();
+    let near = Handover {
+        world: WorldId(1),
+        ..Handover::new(&robot, start, held, Hand(1))
+    };
+    let far = vec![Pose::new(Vec3::new(5.0, 0.0, 0.5), Quat::IDENTITY); 20];
+    let every = Handover {
+        meetings: far.iter().chain(&near.meetings).copied().collect(),
+        ..near.clone()
+    };
+    let some = |task: &Handover, enough: usize| Handover {
+        enough: Some(enough),
+        ..task.clone()
+    };
+    let all = batchplan::handover(&device, &worlds, std::slice::from_ref(&every), &o).unwrap();
+    let all = all[0].as_ref().expect("the bar is passed");
+    let mut through: Vec<usize> = all.iter().map(|plan| plan.candidate).collect();
+    through.sort_unstable();
+    assert!(through.len() > 3 && through[0] >= 40, "{through:?}");
+    let deep = |g: &Pose| Pose::new(g.position + g.rotation * Vec3::Z * 0.05, g.rotation);
+    let blocked = Handover {
+        grasps: near.grasps.iter().map(deep).collect(),
+        ..near.clone()
+    };
+    let tasks = [
+        some(&every, 1),
+        some(&near, 1),
+        some(&every, 3),
+        some(&blocked, 1),
+    ];
+    let found = batchplan::handover(&device, &worlds, &tasks, &o).unwrap();
+    let candidates = |k: usize| -> Vec<usize> {
+        let mut by: Vec<usize> = found[k]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.candidate)
+            .collect();
+        by.sort_unstable();
+        by
+    };
+    assert_eq!(candidates(0), through[..1]);
+    assert_eq!(
+        candidates(1),
+        [through[0] - 40],
+        "the same one, first in its task"
+    );
+    assert_eq!(candidates(2), through[..3]);
+    for plan in found[2].as_ref().unwrap() {
+        let same = all.iter().find(|p| p.candidate == plan.candidate).unwrap();
+        assert_eq!(format!("{plan:?}"), format!("{same:?}"));
+    }
+    let stopped = batchplan::handover(&device, &worlds, &[blocked], &o).unwrap();
+    let stopped = stopped[0].as_ref().unwrap_err();
+    let object = WorldPart::Object { part: None };
+    let on_the_bar = stopped.candidates.iter().filter(|stop| {
+        let mut contacts = stop.contacts().iter();
+        contacts.any(|c| matches!(c, Contact::World { against, .. } if *against == object))
+    });
+    assert!(on_the_bar.count() > 32, "the bar stops them: {stopped}");
+    assert_eq!(found[3].as_ref().unwrap_err(), stopped);
+}
+
 /// Bars held in many ways are passed on a device for each, and what runs on one waits for work
 /// it hands the device's threads, where a thread that waits takes up another's on top of its
 /// own: two thousand ways to hold a bar, taken by either of two grasps at one meeting, are

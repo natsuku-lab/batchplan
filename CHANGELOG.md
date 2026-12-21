@@ -8,6 +8,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- `Handover::enough` (`Handover.enough` in Python) says how many plans will do, as `Pick::enough`
+  does: meetings and grasps are tried in their order until that many get through, rather than
+  every one. **Breaking:** a `Handover` written as a struct literal without `..Handover::new(..)`
+  names it.
+
 ## [0.20.3] - 2026-12-14
 
 ### Added

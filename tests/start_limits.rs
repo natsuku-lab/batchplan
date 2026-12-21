@@ -363,6 +363,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         approach: 0.1,
         retreat: 0.1,
         constraints: vec![],
+        enough: None,
         holding: vec![],
     };
     let o = TaskOptions::default();
