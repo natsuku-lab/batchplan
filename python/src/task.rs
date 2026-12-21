@@ -434,6 +434,10 @@ value_class! {
         retreat: f32,
         /// Where the hands must stay on the way to the meeting (`HandConstraint`).
         constraints: Vec<batchplan::HandConstraint>,
+        /// How many plans will do, as `Pick.enough`: `None`, every meeting is tried with every
+        /// grasp; with a count, they are tried in order, each meeting with all its grasps before
+        /// the next, until that many have got through.
+        enough: Option<usize>,
         /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
         /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
         /// batch of their own.

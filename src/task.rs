@@ -979,7 +979,7 @@ fn by_grasps<T: Gripping, E: Send>(
 
 /// What some of a task's candidates came to: the plans of those that got through, and where the
 /// others stopped where none did, each numbered as the task's candidates are.
-struct Wave<E> {
+pub(crate) struct Wave<E> {
     plans: Vec<TaskPlan<E>>,
     stops: Vec<(usize, CandidateStop)>,
 }
@@ -996,7 +996,7 @@ impl<E> Default for Wave<E> {
 impl<E> Wave<E> {
     /// Adds the `outcome` of a call given some of the task's candidates, the call's `k`th being
     /// the task's `numbered(k)`th.
-    fn take(&mut self, outcome: Outcome<E>, numbered: impl Fn(usize) -> usize) {
+    pub(crate) fn take(&mut self, outcome: Outcome<E>, numbered: impl Fn(usize) -> usize) {
         match outcome {
             Ok(found) => self.plans.extend(found.into_iter().map(|plan| TaskPlan {
                 candidate: numbered(plan.candidate),
@@ -1017,7 +1017,7 @@ impl<E> Wave<E> {
 /// (none for a task that has enough) and says what they came to. A task's plans are the first
 /// that many in its candidates' order, least cost first and the quickest among equals
 /// ([`by_cost`]); one without a plan has tried every candidate, and says where each stopped.
-fn in_waves<E>(
+pub(crate) fn in_waves<E>(
     counts: &[usize],
     enough: &[Option<usize>],
     mut tried: impl FnMut(&[Range<usize>]) -> Result<Vec<Wave<E>>>,
@@ -1070,7 +1070,8 @@ fn in_waves<E>(
 }
 
 /// How many grasps a pick that wants only some plans ([`Pick::enough`]) tries first, and how
-/// many releases a place that does ([`Place::enough`]): enough that their IK is one batch worth
+/// many releases a place that does ([`Place::enough`]), or meetings by a grasp each a handover
+/// ([`Handover::enough`](crate::Handover::enough)): enough that their IK is one batch worth
 /// sending, and twice as many each time after.
 const FEW: usize = 32;
 

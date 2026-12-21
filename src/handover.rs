@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 
 use glam::{Mat3, Quat, Vec2, Vec3};
 
@@ -17,7 +18,7 @@ use crate::rng::Rng;
 use crate::robot::Robot;
 use crate::task::{
     self, Candidate, Extras, Giver, Leg, Outcome, Steps, TaskFailure, TaskOptions, TaskPlan,
-    TaskStep,
+    TaskStep, Wave,
 };
 use crate::types::{Hand, Pose, WorldId};
 use crate::world::{Obstacle, Touch};
@@ -50,6 +51,11 @@ pub struct Handover {
     /// carried level. The start must keep them; a meeting whose move in begins where they break
     /// stops at the transit.
     pub constraints: Vec<HandConstraint>,
+    /// How many plans will do, as [`Pick::enough`](crate::Pick::enough): `None`, every meeting is
+    /// tried with every grasp; with a count, they are tried in their order, each meeting with all
+    /// its grasps before the next, 32 and then twice as many each time, until that many have got
+    /// through. Put the meetings worth having first.
+    pub enough: Option<usize>,
     /// What other hands hold through the handover, beside `held` ([`Held`]s, as a problem's
     /// `holding`), each checked as part of the robot at every step: empty, nothing. A call runs the
     /// tasks that hold alike as a batch of their own, as it runs problems, and a task gives and
@@ -74,6 +80,7 @@ impl Handover {
             approach: 0.1,
             retreat: 0.1,
             constraints: vec![],
+            enough: None,
             holding: vec![],
         }
     }
@@ -156,10 +163,16 @@ fn check_handovers(
             t.approach,
             t.retreat
         );
+        ensure_input!(
+            t.enough != Some(0),
+            "task {i}: at least one plan must be enough, got 0"
+        );
     }
     Ok(())
 }
 
+/// [`handover`] for checked tasks that hold alike beside what they pass: each meeting with each
+/// grasp, or as many as will do ([`Handover::enough`]).
 fn hand_over(
     device: &Device,
     worlds: &Worlds,
@@ -181,6 +194,35 @@ fn hand_over(
         holder_of.push(h);
     }
     let holders = held::holders(device, robot, &helds)?;
+    let counts = tasks.iter().map(|t| t.meetings.len() * t.grasps.len());
+    let counts: Vec<usize> = counts.collect();
+    let enough: Vec<Option<usize>> = tasks.iter().map(|t| t.enough).collect();
+    task::in_waves(&counts, &enough, |next| {
+        let tried = exchange(device, worlds, tasks, next, (&holder_of, &holders), o)?;
+        let mut wave: Vec<Wave<Handed>> = tasks.iter().map(|_| Wave::default()).collect();
+        for (i, outcome) in tried.into_iter().enumerate() {
+            wave[i].take(outcome, |k| next[i].start + k);
+        }
+        Ok(wave)
+    })
+}
+
+/// Tries the candidates `next` of each task, each numbered from the first of them. `holder_of`
+/// each task is which of `holders` holds its object.
+fn exchange(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Handover],
+    next: &[Range<usize>],
+    (holder_of, holders): (&[usize], &[Device]),
+    o: &TaskOptions,
+) -> Result<Vec<Outcome<Handed>>> {
+    let robot = device.robot();
+    // A candidate's meeting and grasp, among its task's.
+    let exchanged = |task: usize, index: usize| {
+        let (k, grasps) = (next[task].start + index, tasks[task].grasps.len());
+        (k / grasps, k % grasps)
+    };
     let mut candidates = vec![];
     for (t, task) in tasks.iter().enumerate() {
         let from = task.held.hand;
@@ -191,27 +233,26 @@ fn hand_over(
             .into_iter()
             .filter(|j| !giving.contains(j))
             .collect();
-        for (m, &meeting) in task.meetings.iter().enumerate() {
+        for index in 0..next[t].len() {
+            let (m, g) = exchanged(t, index);
+            let meeting = task.meetings[m];
             let gives = meeting.mul_pose(task.held.grasp);
-            for (g, &grasp) in task.grasps.iter().enumerate() {
-                let at = meeting.mul_pose(grasp);
-                let poses = [
-                    task::behind(at, task.approach),
-                    at,
-                    task::behind(gives, task.retreat),
-                ];
-                let index = m * task.grasps.len() + g;
-                let mut c = Candidate::new(t, index, &steps, task.to, &task.start, poses);
-                c.giver = Some(Giver {
-                    hand: from,
-                    at: gives,
-                    hold_in: giving.clone(),
-                    hold_away: taking.clone(),
-                    idle: idle.clone(),
-                    meeting,
-                });
-                candidates.push(c);
-            }
+            let at = meeting.mul_pose(task.grasps[g]);
+            let poses = [
+                task::behind(at, task.approach),
+                at,
+                task::behind(gives, task.retreat),
+            ];
+            let mut c = Candidate::new(t, index, &steps, task.to, &task.start, poses);
+            c.giver = Some(Giver {
+                hand: from,
+                at: gives,
+                hold_in: giving.clone(),
+                hold_away: taking.clone(),
+                idle: idle.clone(),
+                meeting,
+            });
+            candidates.push(c);
         }
     }
 
@@ -219,8 +260,8 @@ fn hand_over(
     let worlds_of: Vec<WorldId> = tasks.iter().map(|t| t.world).collect();
     let mut starting = task::by_holder(
         task::live(&mut candidates, TaskStep::Start),
-        &holder_of,
-        &holders,
+        holder_of,
+        holders,
     );
     device.in_turns(&mut starting, |h, group| {
         task::start(&holders[h], worlds, group, &worlds_of)
@@ -229,13 +270,18 @@ fn hand_over(
     // Both hands at the meeting and the straight moves there, the object standing where it changes
     // hands: a world for each meeting, where the giver's hand and the taker's fingers may touch it.
     if !task::live(&mut candidates, TaskStep::Reach).is_empty() {
+        // Each task's first world, and which of its meetings that world is of.
         let mut first_meeting = vec![];
         let mut meetings = vec![];
-        for t in tasks {
-            first_meeting.push(meetings.len());
+        for (i, t) in tasks.iter().enumerate() {
+            let tried = match next[i].len() {
+                0 => 0..0,
+                more => exchanged(i, 0).0..exchanged(i, more - 1).0 + 1,
+            };
+            first_meeting.push((meetings.len(), tried.start));
             let mut touching = robot.hand_links(t.held.hand);
             touching.extend(task::fingers(robot, t.to));
-            for &meeting in &t.meetings {
+            for &meeting in &t.meetings[tried] {
                 let mut w = worlds[t.world.0].clone();
                 for shape in t.held.shapes_at(meeting) {
                     w.add(Obstacle {
@@ -252,7 +298,8 @@ fn hand_over(
         }
         let meetings = device.upload(&meetings)?;
         let at_its_meeting = |_: usize, c: &Candidate| {
-            WorldId(first_meeting[c.task] + c.index / tasks[c.task].grasps.len())
+            let (world, first) = first_meeting[c.task];
+            WorldId(world + exchanged(c.task, c.index).0 - first)
         };
         // The fingers where each hold says they closed: a device relocked so for each set of
         // values, which builds nothing, its tasks' candidates a batch of their own at each step.
@@ -303,8 +350,8 @@ fn hand_over(
     // From the start to the meeting, the object in the giver's hand.
     let mut going = task::by_holder(
         task::live(&mut candidates, TaskStep::Transit),
-        &holder_of,
-        &holders,
+        holder_of,
+        holders,
     );
     let constraints: Vec<&[HandConstraint]> = tasks.iter().map(|t| &t.constraints[..]).collect();
     device.in_turns(&mut going, |h, group| {
@@ -326,7 +373,7 @@ fn hand_over(
             spheres: t.held.spheres,
             hand: t.to,
             object: t.held.object.clone(),
-            grasp: t.grasps[c.index % t.grasps.len()],
+            grasp: t.grasps[exchanged(c.task, c.index).1],
             payload: t.held.payload,
         };
         let meeting = giver.meeting;
