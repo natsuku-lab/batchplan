@@ -1,0 +1,340 @@
+//! The soonest stop along a path: the time map that brakes from a given state to rest in the least
+//! time the joints' velocity, acceleration and jerk limits allow, the path left as it is.
+//!
+//! The map is a uniform cubic B-spline, as a trajectory's is. Its first three points are the state
+//! it starts in, its last three where it comes to rest, and [`interior::solve`] shortens its knot
+//! interval with the points between free, the limits sampled along it.
+
+use crate::interior::{self, Block, Motion, REACH, Slope};
+use crate::robot::Robot;
+use crate::spline::BASIS_D3;
+
+/// Spans of the map. Stopping 327 Panda plans of the benchmark's problems every 10 ms, 8 came to
+/// rest 1.5% later than 10 on average, and 14 came to rest 1% sooner at 1.8 times the instructions
+/// but found no stop in a third more of the states before the last stretch.
+const SPANS: usize = 10;
+/// Samples of each span the limits are held at as the map is found. What passes between them is
+/// measured afterwards ([`Brake::shares`]) and taken off the limits for another go.
+const SAMPLES: usize = 3;
+/// Rows a sample gives each joint: velocity, acceleration, and jerk by the path's third derivative
+/// on either side, which jumps at the path's knots.
+const ORDERS: usize = 4;
+/// Goes at a map whose limits hold between the samples too.
+const ROUNDS: usize = 4;
+/// The shares of the limits a map is aimed at first and then brought to: the first leaves what the
+/// samples usually miss, the second what the solver's own tolerance leaves.
+const AIM: [f64; 3] = [0.9985, 0.9965, 0.99];
+const BROUGHT: f64 = 0.997;
+
+/// A stop to find: from (s, ṡ, s̈) = `state` along the path `cp`, whose first span `state` is in.
+pub(crate) struct Brake<'a> {
+    pub(crate) robot: &'a Robot,
+    pub(crate) cp: &'a [f32],
+    pub(crate) state: [f64; 3],
+}
+
+impl Brake<'_> {
+    /// The knot interval and points of the map that stops soonest, and `None` where none is found.
+    /// `time` is about how long the stop takes, `own` the shares of the velocity and acceleration
+    /// limits the state itself takes, which are not the stop's to choose, and `keeps` whether the
+    /// limits hold all along a map.
+    pub(crate) fn soonest(
+        &self,
+        time: f64,
+        own: [f64; 2],
+        keeps: impl Fn(f32, &[f32]) -> bool,
+    ) -> Option<(f32, Vec<f32>)> {
+        let mut aim = AIM;
+        for (aim, own) in aim.iter_mut().zip(own) {
+            // Past the state's own share by as little as the solver can tell apart.
+            *aim = aim.max(own + 5e-4);
+        }
+        let mut knot = time / SPANS as f64;
+        // Steps that fall evenly to nothing.
+        let [_, first, mut at] = self.start(knot);
+        let step = at - first;
+        let mut free: Vec<f64> = (1..SPANS - 1)
+            .map(|k| {
+                at += step * (SPANS - 1 - k) as f64 / (SPANS - 1) as f64;
+                at.min(self.spans() as f64)
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            let aimed = Aimed { brake: self, aim };
+            (knot, free) = interior::solve(&aimed, knot, free)?;
+            let points = self.points(knot, &free);
+            let map: Vec<f32> = points
+                .iter()
+                .map(|&p| (p as f32).min(self.spans() as f32))
+                .collect();
+            if keeps(knot as f32, &map) {
+                return Some((knot as f32, map));
+            }
+            let shares = self.shares(knot, &points);
+            if shares.iter().all(|&share| share < BROUGHT) {
+                return None;
+            }
+            for (aim, share) in aim.iter_mut().zip(shares) {
+                *aim *= (BROUGHT / share).min(1.0);
+            }
+        }
+        None
+    }
+
+    fn spans(&self) -> usize {
+        self.cp.len() / self.robot.dof() - 3
+    }
+
+    /// The map's first three points at `knot`, which hold the state it starts in.
+    fn start(&self, knot: f64) -> [f64; 3] {
+        let [s, v, a] = self.state;
+        let bend = a * knot * knot;
+        [
+            s - v * knot + bend / 3.0,
+            s - bend / 6.0,
+            s + v * knot + bend / 3.0,
+        ]
+    }
+
+    /// The map's points: the state's, the free ones, the last of them twice more.
+    fn points(&self, knot: f64, free: &[f64]) -> Vec<f64> {
+        let last = *free.last().expect("a map has free points");
+        let start = self.start(knot).into_iter();
+        start
+            .chain(free.iter().copied())
+            .chain([last, last])
+            .collect()
+    }
+
+    fn piece(&self, s: f64) -> usize {
+        (s.max(0.0) as usize).min(self.spans() - 1)
+    }
+
+    /// Joint `j`'s first three derivatives by s of the path's piece `piece`, at `s`.
+    fn derivatives(&self, piece: usize, weights: &[[f64; 4]; 3], j: usize) -> [f64; 3] {
+        let n = self.robot.dof();
+        let mut d = [0.0; 3];
+        for i in 0..4 {
+            let c = f64::from(self.cp[(piece + i) * n + j]);
+            d[0] += weights[1][i] * c;
+            d[1] += weights[2][i] * c;
+            d[2] += f64::from(BASIS_D3[i]) * c;
+        }
+        d
+    }
+
+    /// The most of each limit (velocity, acceleration, jerk) any joint takes along a map, either
+    /// side of the path's knots included, but for the velocity and acceleration it starts with.
+    fn shares(&self, knot: f64, points: &[f64]) -> [f64; 3] {
+        const EVENLY: usize = 16;
+        let mut most = [0.0f64; 3];
+        for (k, c) in points.windows(4).enumerate() {
+            let along = |u: f64| dot(&weights(u)[0], c);
+            let mut visit = |u: f64, piece: usize| {
+                let [s, sd, sdd, sddd] = map_at(c, &weights(u), knot);
+                let w = weights(s - piece as f64);
+                for j in 0..self.robot.dof() {
+                    let [p1, p2, p3] = self.derivatives(piece, &w, j);
+                    let d = [
+                        p1 * sd,
+                        p2 * sd * sd + p1 * sdd,
+                        p3 * sd * sd * sd + 3.0 * p2 * sd * sdd + p1 * sddd,
+                    ];
+                    let limits = self.limits(j);
+                    let from = if k == 0 && u == 0.0 { 2 } else { 0 };
+                    for order in from..3 {
+                        most[order] = most[order].max(d[order].abs() / limits[order]);
+                    }
+                }
+            };
+            let mut piece = self.piece(along(0.0));
+            visit(0.0, piece);
+            for q in 1..=EVENLY {
+                let u = q as f64 / EVENLY as f64;
+                let next = self.piece(along(u));
+                while piece < next {
+                    let (mut before, mut after) = ((q - 1) as f64 / EVENLY as f64, u);
+                    for _ in 0..24 {
+                        let middle = 0.5 * (before + after);
+                        if along(middle) < (piece + 1) as f64 {
+                            before = middle;
+                        } else {
+                            after = middle;
+                        }
+                    }
+                    visit(before, piece);
+                    piece += 1;
+                    visit(after, piece);
+                }
+                visit(u, piece);
+            }
+        }
+        most
+    }
+
+    /// Joint `j`'s velocity, acceleration and jerk limits.
+    fn limits(&self, j: usize) -> [f64; 3] {
+        let robot = self.robot;
+        [
+            robot.max_velocity()[j],
+            robot.max_acceleration()[j],
+            robot.max_jerk()[j],
+        ]
+        .map(f64::from)
+    }
+}
+
+/// The uniform cubic B-spline's weights at `u` of a span, and their first two derivatives'.
+fn weights(u: f64) -> [[f64; 4]; 3] {
+    let (v, u2) = (1.0 - u, u * u);
+    [
+        [
+            v * v * v / 6.0,
+            (3.0 * u2 * u - 6.0 * u2 + 4.0) / 6.0,
+            (-3.0 * u2 * u + 3.0 * u2 + 3.0 * u + 1.0) / 6.0,
+            u2 * u / 6.0,
+        ],
+        [
+            -0.5 * v * v,
+            0.5 * (3.0 * u2 - 4.0 * u),
+            0.5 * (-3.0 * u2 + 2.0 * u + 1.0),
+            0.5 * u2,
+        ],
+        [v, 3.0 * u - 2.0, 1.0 - 3.0 * u, u],
+    ]
+}
+
+fn dot(w: &[f64; 4], c: &[f64]) -> f64 {
+    w.iter().zip(c).map(|(w, c)| w * c).sum()
+}
+
+/// (s, ṡ, s̈, s⃛) of the map span of points `c`, where its weights are `w`.
+fn map_at(c: &[f64], w: &[[f64; 4]; 3], knot: f64) -> [f64; 4] {
+    [
+        dot(&w[0], c),
+        dot(&w[1], c) / knot,
+        dot(&w[2], c) / (knot * knot),
+        dot(&BASIS_D3.map(f64::from), c) / (knot * knot * knot),
+    ]
+}
+
+/// A [`Brake`] held to `aim` of the limits. Its unknowns are the map's points past the state's, the
+/// last of which is where it rests.
+struct Aimed<'a> {
+    brake: &'a Brake<'a>,
+    aim: [f64; 3],
+}
+
+impl Motion for Aimed<'_> {
+    fn blocks(&self) -> Vec<Block> {
+        let per_span = SAMPLES * ORDERS * self.brake.robot.dof();
+        // The limits, span by span, then each step between points.
+        let limits = (0..SPANS).map(|k| Block {
+            unknown: k.saturating_sub(3),
+            rows: per_span,
+        });
+        let steps = (0..SPANS - 2).map(|k| Block {
+            unknown: k.saturating_sub(1),
+            rows: 1,
+        });
+        limits.chain(steps).collect()
+    }
+
+    fn rows(&self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]) {
+        let brake = self.brake;
+        let n = brake.robot.dof();
+        let points = brake.points(knot, unknowns);
+        let [_, v, a] = brake.state;
+        // How the state's points move with the knot interval.
+        let start = [
+            -v + 2.0 * a * knot / 3.0,
+            -a * knot / 3.0,
+            v + 2.0 * a * knot / 3.0,
+        ];
+        let last = unknowns.len() - 1;
+        // A slope along four consecutive points, from point `k` on, as one along the unknowns.
+        let along = |k: usize, d: [f64; 4], by_knot: f64| -> Slope {
+            let mut slope = [0.0; REACH + 1];
+            slope[REACH] = by_knot;
+            for (x, d) in d.into_iter().enumerate() {
+                match (k + x).checked_sub(3) {
+                    None => slope[REACH] += d * start[k + x],
+                    Some(i) => slope[i.min(last) - k.saturating_sub(3)] += d,
+                }
+            }
+            slope
+        };
+        let third = BASIS_D3.map(f64::from);
+        let by = [1.0 / knot, 1.0 / (knot * knot), 1.0 / (knot * knot * knot)];
+        let mut row = 0;
+        for (k, c) in points.windows(4).enumerate() {
+            for q in 0..SAMPLES {
+                let w = weights((q as f64 + 0.5) / SAMPLES as f64);
+                let [s, sd, sdd, sddd] = map_at(c, &w, knot);
+                // The path's pieces either side of the stretch the sample stands for.
+                let half = 0.5 * sd * knot / SAMPLES as f64;
+                let here = brake.piece(s);
+                let sides = [brake.piece(s - half), brake.piece(s + half)];
+                let path = weights(s - here as f64);
+                let mut put = |row: usize, value: f64, [d0, d1, d2, d3]: [f64; 4], per: f64| {
+                    values[row] = value * per;
+                    let d = std::array::from_fn(|i| {
+                        (d0 * w[0][i]
+                            + d1 * w[1][i] * by[0]
+                            + d2 * w[2][i] * by[1]
+                            + d3 * third[i] * by[2])
+                            * per
+                    });
+                    let by_knot = -(d1 * sd + 2.0 * d2 * sdd + 3.0 * d3 * sddd) * by[0] * per;
+                    slopes[row] = along(k, d, by_knot);
+                };
+                for j in 0..n {
+                    let [p1, p2, p3] = brake.derivatives(here, &path, j);
+                    let limits = brake.limits(j);
+                    let limit = |order: usize| 1.0 / (limits[order] * self.aim[order]);
+                    put(row, p1 * sd, [p2 * sd, p1, 0.0, 0.0], limit(0));
+                    put(
+                        row + 1,
+                        p2 * sd * sd + p1 * sdd,
+                        [p3 * sd * sd + p2 * sdd, 2.0 * p2 * sd, p1, 0.0],
+                        limit(1),
+                    );
+                    for (side, &piece) in sides.iter().enumerate() {
+                        let p3 = if piece == here {
+                            p3
+                        } else {
+                            brake.derivatives(piece, &path, j)[2]
+                        };
+                        put(
+                            row + 2 + side,
+                            p3 * sd * sd * sd + 3.0 * p2 * sd * sdd + p1 * sddd,
+                            [
+                                3.0 * p3 * sd * sdd + p2 * sddd,
+                                3.0 * p3 * sd * sd + 3.0 * p2 * sdd,
+                                3.0 * p2 * sd,
+                                p1,
+                            ],
+                            limit(2),
+                        );
+                    }
+                    row += ORDERS;
+                }
+            }
+        }
+        // It neither runs backward nor past the path's end: each step is between nothing and what
+        // was left of the path at the start.
+        let left = 0.5 * (brake.spans() as f64 - brake.state[0]).max(f64::MIN_POSITIVE);
+        for k in 0..SPANS - 2 {
+            values[row] = (points[k + 3] - points[k + 2]) / left - 1.0;
+            slopes[row] = [0.0; REACH + 1];
+            let i = k.saturating_sub(1);
+            if k == 0 {
+                slopes[row][REACH] = -start[2] / left;
+            } else {
+                slopes[row][k - 1 - i] = -1.0 / left;
+            }
+            slopes[row][k - i] = 1.0 / left;
+            row += 1;
+        }
+    }
+}

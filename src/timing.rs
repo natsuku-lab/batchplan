@@ -25,6 +25,7 @@ use crate::error::{Error, Result, ensure_input, input};
 use crate::held::Held;
 use crate::robot::Robot;
 use crate::spline::{self, BASIS_D3};
+use crate::stop;
 use crate::topp::{self, CHECK_SAMPLES};
 use crate::types::{Hand, JointTrajectory, Pose, StartMotion};
 
@@ -504,9 +505,9 @@ impl Trajectory {
 
     /// This trajectory from time `t` on, braking to rest along its path: a controlled stop, on a
     /// path already checked, for when the motion must not go on (an obstacle appeared, a replan
-    /// failed). It starts in exactly the state at `t` and stops as soon along the path as a time
-    /// map allows that brakes at an even rate within the limits, at once or after carrying on as
-    /// the motion was going for one of its spans; verify it with [`Trajectory::check`] from the
+    /// failed). It starts in exactly the state at `t` and comes to rest as soon as the velocity,
+    /// acceleration and jerk limits let it along the path (evenly braking where the robot keeps
+    /// torque limits and the soonest stop would break them); verify it with [`Trajectory::check`] from the
     /// state at `t`. It keeps the joints' limits; caps on a hand's speed
     /// ([`Timing::hand_speeds`]) are not kept. Errors with [`Error::Unsafe`] if no such
     /// stop ends before the path does, where this trajectory comes to rest anyway. Where the
@@ -564,74 +565,57 @@ impl Trajectory {
         let cp = &self.control_points[k * n..];
         let (s0, spans) = (s0 - k as f32, (self.spans() - k) as f32);
         let torques = topp::Torques::new(robot, cp, carried);
-        // The map of `m` spans braking hardest within the limits (see `stop_map`): knot intervals
-        // double until one keeps the limits, then bisect between it and the last that did not.
-        // Each `m` brakes from its start, or after a span that carries on with the trajectory's
-        // jerk, half of it or none: from a state near a jerk limit, as while a motion still
-        // gathers speed, braking at once breaks it. The map that stops soonest along the path wins.
-        let mut points = [0.0f32; STOP_MAX_SPANS + 3];
-        let mut best: Option<(f32, f32, usize, Option<f32>)> = None;
-        let fits = |tau: f32, m: usize, jerk: Option<f32>, map: &mut [f32]| {
-            let end = stop_map(s0, v0, a0, jerk, m, tau, map);
-            (
-                end,
-                end <= spans + 1e-4 * spans.max(1.0)
-                    && runs_forward(map)
-                    && topp::within_limits(robot, cp, torques.as_ref(), tau, map, s0),
-            )
+        let kept = |knot: f32, map: &[f32], margin: bool| {
+            runs_forward(map)
+                && topp::within_limits(robot, cp, torques.as_ref(), knot, map, s0, margin)
         };
-        // Braking at once, then with the starting jerks that differ: one where the map has none;
-        // maps of two spans have no point to carry one.
-        let later: &[Option<f32>] = if j0 == 0.0 {
-            &[Some(0.0)]
-        } else {
-            &[Some(j0), Some(0.5 * j0), Some(0.0)]
+        let brake = stop::Brake {
+            robot,
+            cp,
+            state: [s0, v0, a0].map(f64::from),
         };
-        for jerks in [&[None][..], later] {
-            let spans_tried = STOP_SPANS
-                .into_iter()
-                .filter(|&m| m > 2 || jerks[0].is_none());
-            for (m, jerk) in spans_tried.flat_map(|m| jerks.iter().map(move |&jerk| (m, jerk))) {
-                let map = &mut points[..m + 3];
-                let (mut fail, mut tau) = (0.0f32, STOP_FIRST_KNOT);
-                let found = loop {
-                    let (end, ok) = fits(tau, m, jerk, map);
-                    if ok {
-                        break true;
-                    }
-                    if end > spans || tau > STOP_LAST_KNOT || best.is_some_and(|(e, ..)| end >= e) {
-                        break false;
-                    }
-                    (fail, tau) = (tau, 2.0 * tau);
-                };
-                if !found {
-                    continue;
-                }
-                for _ in 0..STOP_BISECTIONS {
-                    let middle = if fail > 0.0 {
-                        (fail * tau).sqrt()
-                    } else {
-                        0.5 * tau
-                    };
-                    if fits(middle, m, jerk, map).1 {
-                        tau = middle
-                    } else {
-                        fail = middle
-                    }
-                }
-                let end = stop_map(s0, v0, a0, jerk, m, tau, map);
-                if best.is_none_or(|(e, ..)| end < e) {
-                    best = Some((end, tau, m, jerk));
+        let (time, own) = braking(robot, &state);
+        let soonest = |time: f32| {
+            let keeps = |knot: f32, map: &[f32]| kept(knot, map, /* margin */ false);
+            brake.soonest(f64::from(time), own, keeps)
+        };
+        let mut stop = (v0 > 0.0)
+            .then(|| soonest(time.min(self.native_duration() - t)))
+            .flatten();
+        if stop.is_none() {
+            // Braking evenly, at once or after a span that carries on with the trajectory's jerk,
+            // half of it or none (one where the map has none): from a state near a jerk limit, as
+            // while a motion still gathers speed, braking at once breaks it. It is a better first
+            // guess at the soonest stop, and what is left where there is none to find: where the
+            // robot keeps torque limits, of which the solver knows nothing.
+            let later: &[Option<f32>] = if j0 == 0.0 {
+                &[Some(0.0)]
+            } else {
+                &[Some(j0), Some(0.5 * j0), Some(0.0)]
+            };
+            let duration = |(knot, map): &(f32, Vec<f32>)| knot * (map.len() - 3) as f32;
+            for jerks in [&[None][..], later] {
+                let even = even_stop([s0, v0, a0], jerks, spans, |knot, map| {
+                    kept(knot, map, /* margin */ true)
+                });
+                let again = even.as_ref().filter(|_| v0 > 0.0 && torques.is_none());
+                let again = again.and_then(|even| soonest(duration(even)));
+                let found = again.is_some();
+                stop = stop
+                    .into_iter()
+                    .chain(even)
+                    .chain(again)
+                    .min_by(|a, b| duration(a).total_cmp(&duration(b)));
+                if found {
+                    break;
                 }
             }
         }
-        let Some((_, tau, m, jerk)) = best else {
+        let Some((tau, map)) = stop else {
             return Err(Error::Unsafe(format!(
                 "no stop from {t} s ends before the path does; the trajectory comes to rest there"
             )));
         };
-        let mut map = vec![0.0f32; m + 3];
-        stop_map(s0, v0, a0, jerk, m, tau, &mut map);
         Ok(Self {
             remaining: None,
             dof: n,
@@ -1081,6 +1065,65 @@ fn runs_forward(tp: &[f32]) -> bool {
     })
 }
 
+/// The knot interval and points of the map braking hardest from (s, ṡ, s̈) = `state` with its rate
+/// falling evenly ([`stop_map`]), of those that start with one of `jerks`, end within `spans` and
+/// are `kept` within the limits: for each number of spans, knot intervals double until one is, then
+/// bisect between it and the last that was not. The one that stops soonest along the path.
+fn even_stop(
+    [s0, v0, a0]: [f32; 3],
+    jerks: &[Option<f32>],
+    spans: f32,
+    kept: impl Fn(f32, &[f32]) -> bool,
+) -> Option<(f32, Vec<f32>)> {
+    let mut points = [0.0f32; STOP_MAX_SPANS + 3];
+    let mut best: Option<(f32, f32, usize, Option<f32>)> = None;
+    let fits = |tau: f32, m: usize, jerk: Option<f32>, map: &mut [f32]| {
+        let end = stop_map(s0, v0, a0, jerk, m, tau, map);
+        (end, end <= spans + 1e-4 * spans.max(1.0) && kept(tau, map))
+    };
+    // Maps of two spans have no point to carry a jerk.
+    let spans_tried = STOP_SPANS
+        .into_iter()
+        .filter(|&m| m > 2 || jerks[0].is_none());
+    for (m, jerk) in spans_tried.flat_map(|m| jerks.iter().map(move |&jerk| (m, jerk))) {
+        let map = &mut points[..m + 3];
+        let (mut fail, mut tau) = (0.0f32, STOP_FIRST_KNOT);
+        let found = loop {
+            let (end, ok) = fits(tau, m, jerk, map);
+            if ok {
+                break true;
+            }
+            if end > spans || tau > STOP_LAST_KNOT || best.is_some_and(|(e, ..)| end >= e) {
+                break false;
+            }
+            (fail, tau) = (tau, 2.0 * tau);
+        };
+        if !found {
+            continue;
+        }
+        for _ in 0..STOP_BISECTIONS {
+            let middle = if fail > 0.0 {
+                (fail * tau).sqrt()
+            } else {
+                0.5 * tau
+            };
+            if fits(middle, m, jerk, map).1 {
+                tau = middle
+            } else {
+                fail = middle
+            }
+        }
+        let end = stop_map(s0, v0, a0, jerk, m, tau, map);
+        if best.is_none_or(|(e, ..)| end < e) {
+            best = Some((end, tau, m, jerk));
+        }
+    }
+    let (_, tau, m, jerk) = best?;
+    let map = &mut points[..m + 3];
+    stop_map(s0, v0, a0, jerk, m, tau, map);
+    Some((tau, map.to_vec()))
+}
+
 /// A stop's time map of `m` spans at `tau` seconds each into `map` (`m + 3` points): the first
 /// three continue (s, ṡ, s̈), and with `j0` (and more than two spans) the fourth its third
 /// derivative too, so its first span carries on as the motion was going; the steps between points,
@@ -1234,4 +1277,32 @@ fn largest_difference(cp: &[f32], n: usize, j: usize, width: usize, weights: &[f
                 .abs()
         })
         .fold(0.0, f32::max)
+}
+
+/// About how long the joint that takes longest takes to brake from `state` by its acceleration and
+/// jerk limits (losing the acceleration it speeds up by, then its speed), and the most of the
+/// velocity and acceleration limits any joint is at there.
+fn braking(robot: &Robot, state: &JointState) -> (f32, [f64; 2]) {
+    let limits = [robot.max_velocity(), robot.max_acceleration()];
+    let most = |x: &[f32], limits: &[f32]| {
+        let shares = x.iter().zip(limits).map(|(x, l)| f64::from((x / l).abs()));
+        shares.fold(0.0, f64::max)
+    };
+    let shares = [
+        most(&state.velocity, limits[0]),
+        most(&state.acceleration, limits[1]),
+    ];
+    let time = (0..robot.dof()).map(|j| {
+        let (most, jerk) = (limits[1][j], robot.max_jerk()[j]);
+        let (v, a) = (state.velocity[j], state.acceleration[j]);
+        let gaining = if a * v > 0.0 { a.abs() } else { 0.0 };
+        let speed = v.abs() + gaining * gaining / (2.0 * jerk);
+        let brake = if speed * jerk < most * most {
+            2.0 * (speed / jerk).sqrt()
+        } else {
+            speed / most + most / jerk
+        };
+        gaining / jerk + brake
+    });
+    (time.fold(1e-3, f32::max), shares)
 }

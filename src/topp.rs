@@ -927,8 +927,9 @@ const SHY: f32 = 1.0 - 1e-6;
 
 /// Whether the time map `points` at `knot` seconds per span, which starts in a given motion at
 /// path position `from`, keeps every joint's velocity, acceleration and jerk within its limits,
-/// less the margin a map that cannot stretch leaves. The velocity it starts with is not the map's
-/// to choose: its limit is the full one there, easing to the margin over `START_RAMP` path spans.
+/// less the margin a map that cannot stretch leaves where `margin` asks for it. The velocity it
+/// starts with is not the map's to choose: its limit is the full one there, easing to what the rest
+/// of the map keeps to over `START_RAMP` path spans.
 pub(crate) fn within_limits(
     robot: &Robot,
     cp: &[f32],
@@ -936,10 +937,11 @@ pub(crate) fn within_limits(
     knot: f32,
     points: &[f32],
     from: f32,
+    margin: bool,
 ) -> bool {
     match torque {
-        None => within_limits_by(robot, cp, Unlimited, knot, points, from),
-        Some(torque) => within_limits_by(robot, cp, torque, knot, points, from),
+        None => within_limits_by(robot, cp, Unlimited, knot, points, from, margin),
+        Some(torque) => within_limits_by(robot, cp, torque, knot, points, from, margin),
     }
 }
 
@@ -951,6 +953,7 @@ fn within_limits_by<T: TorqueLimits>(
     knot: f32,
     points: &[f32],
     from: f32,
+    margin: bool,
 ) -> bool {
     assess(
         [
@@ -964,7 +967,11 @@ fn within_limits_by<T: TorqueLimits>(
         knot,
         points,
         CHECK_SAMPLES,
-        1.0 / (STRETCH_MARGIN * STRETCH_MARGIN),
+        if margin {
+            1.0 / (STRETCH_MARGIN * STRETCH_MARGIN)
+        } else {
+            1.0
+        },
         // The velocity alone: the map sets the stop's acceleration and jerk from its start on.
         Some((from, 1)),
         // Past the limits at all, it does not fit: no need to find by how much.

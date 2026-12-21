@@ -82,6 +82,7 @@ mod handover;
 mod held;
 #[cfg(feature = "plan")]
 pub mod ik;
+mod interior;
 #[cfg(feature = "plan")]
 pub mod join;
 #[cfg(feature = "plan")]
@@ -105,6 +106,7 @@ pub mod sdf;
 mod shortcut;
 pub mod spheres;
 mod spline;
+mod stop;
 #[cfg(feature = "plan")]
 mod surface;
 #[cfg(feature = "plan")]

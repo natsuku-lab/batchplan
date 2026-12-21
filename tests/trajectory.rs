@@ -1792,55 +1792,97 @@ fn stops_brake_to_rest_along_the_path() {
     stop.check(&robot, Some(&state)).unwrap();
 }
 
-/// A trajectory can be stopped from the states it passes through before it brakes for its own
-/// end: at a joint's velocity limit, since a stop's velocity limit is the full one where it
-/// starts; and while it still gathers speed, since a stop may carry on with the jerk it has before
-/// braking, which also stops sooner than a map that brakes at once and creeps to the path's end.
+/// A trajectory can be stopped from nearly every state it passes through before it brakes for its
+/// own end: at a joint's velocity limit, since a stop's velocity limit is the full one where it
+/// starts, and while it still gathers speed.
 #[test]
 fn motions_can_be_stopped_before_they_brake_for_their_end() {
     let robot = common::panda().unwrap();
     let n = robot.dof();
-    let (mut early, mut early_refused, mut early_slow) = (0, 0, 0);
-    let (mut fast, mut fast_stopped) = (0, 0);
+    let (mut asked, mut refused, mut fast, mut fast_refused) = (0, 0, 0, 0);
     let mut state = JointState::new(n);
     for path in planned(&robot, 48) {
         let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
-        // Every hundredth of the first 60%: later, more and more are braking already.
-        for k in 1..=60 {
-            let t = 0.01 * k as f32 * trajectory.duration();
+        // Every fiftieth of the first 60%: later, more and more are braking already.
+        for k in 1..=30 {
+            let t = 0.02 * k as f32 * trajectory.duration();
             trajectory.at(t, &mut state);
             let ratios = state.velocity.iter().zip(robot.max_velocity());
             let at_limit = ratios.map(|(v, l)| v.abs() / l).fold(0.0, f32::max) > 0.995;
             let stop = trajectory.stop(&robot, t);
-            early += usize::from(k <= 20);
-            early_refused += usize::from(k <= 20 && stop.is_err());
+            asked += 1;
+            refused += usize::from(stop.is_err());
             fast += usize::from(at_limit);
-            fast_stopped += usize::from(at_limit && stop.is_ok());
-            let Ok(stop) = stop else { continue };
-            stop.check(&robot, Some(&state)).unwrap();
-            early_slow += usize::from(k <= 20 && stop.duration() > trajectory.duration() - t);
+            fast_refused += usize::from(at_limit && stop.is_err());
+            if let Ok(stop) = stop {
+                stop.check(&robot, Some(&state)).unwrap();
+            }
         }
     }
-    // With a stop's velocity held to the margin under the limit at its start too, none of those
-    // at a limit stops (19 on an M4 Pro, 9 of them stopped; 3 other sets of worlds: 9 of 12, 20 of
-    // 25, 13 of 17).
-    assert!(fast >= 8, "only {fast} states at a velocity limit");
+    assert!(asked >= 1200, "only {asked} stops asked for");
+    assert!(20 * refused <= asked, "{refused} of {asked} stops refused");
+    assert!(fast >= 4, "only {fast} states at a velocity limit");
     assert!(
-        4 * fast_stopped >= fast,
-        "{fast_stopped} of {fast} at a velocity limit stop"
+        2 * fast_refused <= fast,
+        "{fast_refused} of {fast} at a velocity limit refused"
     );
-    // Braking at once only, 153 of 960 are refused; with the starting jerks, 52 (32-52 over three
-    // other sets of worlds).
-    assert!(early >= 600, "only {early} stops asked for early on");
+}
+
+/// On a straight path the joints move in proportion, so the soonest stop has a closed form: the
+/// acceleration the motion gains speed by is lost at the jerk limit, then the speed at the
+/// acceleration and jerk limits, and the joint that takes longest sets the time. A stop takes that
+/// long, within a few percent, from its last three tenths of gathering speed to its full speed.
+#[test]
+fn a_straight_motion_stops_in_about_the_least_time_its_limits_allow() {
+    let robot = common::panda().unwrap();
+    let n = robot.dof();
+    let least = |state: &JointState| {
+        let joint = |j: usize| {
+            let (most, jerk) = (robot.max_acceleration()[j], robot.max_jerk()[j]);
+            let (v, a) = (state.velocity[j], state.acceleration[j]);
+            let gaining = (a * v.signum()).max(0.0);
+            let speed = v.abs() + gaining * gaining / (2.0 * jerk);
+            let brake = if speed * jerk < most * most {
+                2.0 * (speed / jerk).sqrt()
+            } else {
+                speed / most + most / jerk
+            };
+            gaining / jerk + brake
+        };
+        (0..n).map(joint).fold(0.0, f32::max)
+    };
+    let mut state = JointState::new(n);
+    let mut ratios = vec![];
+    for (reach, joint) in [(0.4f32, 0), (0.8, 1), (1.2, 3), (1.6, 5)] {
+        // One joint goes `reach`, the others a share of it each their own way.
+        let points = 24;
+        let path: Vec<f32> = (0..points)
+            .flat_map(|p| {
+                let along = ((p as f32 - 2.0) / (points as f32 - 5.0)).clamp(0.0, 1.0);
+                (0..n).map(move |j| {
+                    let share = if j == joint {
+                        1.0
+                    } else {
+                        0.1 * j as f32 - 0.3
+                    };
+                    along * reach * share
+                })
+            })
+            .zip(robot.default_q().iter().cycle())
+            .map(|(d, q)| q + d)
+            .collect();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
+        for k in 6..=10 {
+            let t = 0.05 * k as f32 * trajectory.duration();
+            trajectory.at(t, &mut state);
+            let stop = trajectory.stop(&robot, t).unwrap();
+            stop.check(&robot, Some(&state)).unwrap();
+            ratios.push(stop.duration() / least(&state));
+        }
+    }
     assert!(
-        10 * early_refused <= early,
-        "{early_refused} of {early} stops in a motion's first fifth refused"
-    );
-    // Carrying on only where braking at once finds no stop at all, 66 take longer than going on;
-    // one does.
-    assert!(
-        50 * early_slow <= early,
-        "{early_slow} of {early} stops in a motion's first fifth take longer than going on"
+        ratios.iter().all(|r| (0.995..1.05).contains(r)),
+        "a stop's time over the least there is: {ratios:?}"
     );
 }
 

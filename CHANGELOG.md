@@ -15,6 +15,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   every one. **Breaking:** a `Handover` written as a struct literal without `..Handover::new(..)`
   names it.
 
+### Changed
+
+- `Trajectory::stop` finds the soonest stop along the path, within 2% of the least time the limits
+  allow on straight paths, rather than one that brakes evenly, and finds one from more states. Asked
+  every 10 ms of 327 Panda plans of the benchmark's problems, it refuses 2.5% of the states before
+  a motion's last stretch rather than 14.8%, and the robot comes to rest in 0.40 s on average rather
+  than 0.51 s (going on to the path's end where it refuses). A stop a quarter of the way along is
+  found in 146 µs rather than 541 µs on an M4 Pro. A `Follower` stops so too. Robots that keep torque
+  limits stop as before where the soonest stop would break them.
+
 ## [0.20.3] - 2026-12-14
 
 ### Added

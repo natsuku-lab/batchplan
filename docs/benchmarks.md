@@ -390,6 +390,24 @@ cargo run --release --example timing
 cargo run --release --config 'profile.release.package.batchplan.codegen-units=16' --example timing
 ```
 
+## Stopping along the path
+
+`Trajectory::stop` looks for the soonest stop with an interior-point method (`stop.rs`) and falls back on the evenly braking maps it tried before. `examples/timing.rs` stops its 438 planned motions a quarter of the way along (the fastest of five passes, on one thread) against `2e3a53a`. **Runs:** four alternating rounds, 2026-12-21, one unit, load 2.3 on the Ryzen (balanced power profile) and 5.9 to 7.3 on the M4 Pro; the best of the rounds, per stop, and the stops' mean duration:
+
+| | Ryzen, `2e3a53a` | Ryzen, with it | M4 Pro, `2e3a53a` | M4 Pro, with it | Duration |
+|---|---:|---:|---:|---:|---:|
+| No torque limits | 732 µs | 189 µs | 541 µs | 146 µs | 0.632 to 0.576 s |
+| `--torque` | 916 µs | 288 µs | 699 µs | 227 µs | 0.632 to 0.576 s |
+| `--payload 3` | 1,132 µs | 368 µs | 887 µs | 290 µs | 0.631 to 0.579 s |
+
+The other rows of the example, which time paths, take the same time within 2% and give the same durations.
+
+Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 states; probes that are not among the examples), it refuses 2.5% of the states before a motion's last stretch, against 14.8%, and a robot that goes on to its path's end where a stop is refused comes to rest in 0.40 s on average, against 0.51 s. Spread evenly over whole motions, where a state near the end has no stop but the end and every map is tried in vain, a stop takes 470 µs on the M4 Pro, against 466 µs, and 604 µs on the Ryzen, against 638 µs.
+
+```bash
+cargo run --release --example timing
+```
+
 ## Timing with torque limits
 
 `RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind, on one thread) against `bc3639f`, the best of alternating rounds, per trajectory. **Runs:** three rounds each, one unit, load 1.0 on the Ryzen and 7.9 on the M4 Pro:
@@ -412,9 +430,8 @@ On, the same examples with `--torque`, and with `--payload 3` carrying a 3 kg bl
 | Planned from rest (438) | 234 µs | 451 µs | 525 µs | 174 µs | 342 µs | 404 µs |
 | The hand's straight moves (121) | 186 µs | 444 µs | 448 µs | 129 µs | 337 µs | 340 µs |
 | Replanned while moving (61) | 345 µs | 593 µs | 830 µs | 254 µs | 454 µs | 639 µs |
-| Stopped a quarter of the way (438) | 743 µs | 931 µs | 1,146 µs | 557 µs | 713 µs | 898 µs |
 
-The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans; a probe that is not among the examples), and to the checks of the smoothed map, which bounds per span rule out away from the limits.
+[Stopping](#stopping-along-the-path) has its own table. The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans; a probe that is not among the examples), and to the checks of the smoothed map, which bounds per span rule out away from the limits.
 
 Under the URDF's limits (no acceleration or jerk given: 5 rad/s² and 50 rad/s³) the arm alone never reaches its torques, and the durations are those without the option. Carrying 3 kg, motions from rest take 2.1950 s on average against 2.1730 s, replans from a moving start 3.5668 s against 3.5443 s with 4 of 61 refused (no timing from that start keeps the torques), and 432 of the 438 stops are found.
 
