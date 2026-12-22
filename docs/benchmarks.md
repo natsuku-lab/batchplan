@@ -145,7 +145,7 @@ By batch size, end to end, in solved problems per second:
 
 ### The runs of 2026-12-21
 
-The CPU device has solved IK and optimized trajectories eight configurations at a time since then. Its times for IK, for plans to poses, for optimized plans and for picking, on this page and in the README, are from these runs of that build, in turn with the build before it:
+The CPU device has solved IK and optimized trajectories eight configurations at a time since then. Its times for IK, for plans to poses, for optimized plans and for picking on these two machines, on this page and in the README, are from these runs of that build, in turn with the build before it:
 
 | Examples on every thread, before → after | M4 Pro, 14 threads | Ryzen AI Max+ 395, 32 threads |
 |---|---|---|
@@ -437,14 +437,14 @@ cargo run --release --example timing
 
 ## Planning for time
 
-`PlanOptions::timed` has the planner time its paths itself, on control points placed where the motion passes them at even times ([planning](planning.md#quicker-motions-optional)). `examples/benchmark.rs` plans the 2,600 problems, whose motions it checks as it does without the option: 97.9% of the problems are solved either way (97.8% with an optimized seed). **Runs:** three alternating rounds on each CPU device, 2026-12-21, the best of each; load 3.6 to 20 on the Ryzen (balanced power profile) and 10 to 40 on the M4 Pro, the runs' own threads and a build beside them included. The first and third rows leave out `Trajectory::time`, which the caller still has to call for them and which takes 0.17 ms a path on one M4 Pro thread.
+`PlanOptions::timed` has the planner time its paths itself, on control points placed where the motion passes them at even times ([planning](planning.md#quicker-motions-optional)). `examples/benchmark.rs` plans the 2,600 problems, whose motions it checks as it does without the option: 97.9% of the problems are solved either way (97.8% with an optimized seed). **Runs:** three alternating rounds on each CPU device, 2026-12-21, the best of each; load 3.6 to 20 on the Ryzen (balanced power profile) and 10 to 40 on the M4 Pro, the runs' own threads and a build beside them included. The rows with `seeds: 1` are from three rounds of the build that optimizes eight configurations at a time, the same day (load 19 to 22 on the M4 Pro, 64 to 72 on the Ryzen, of which 49 stood with nothing running). The first and third rows leave out `Trajectory::time`, which the caller still has to call for them and which takes 0.17 ms a path on one M4 Pro thread.
 
 | | Median motion | M4 Pro, plans/s | M4 Pro, one plan (median / p98) | Ryzen, plans/s | Ryzen, one plan (median / p98) |
 |---|---:|---:|---:|---:|---:|
 | Default options | 2.01 s | 22,619 | 0.2 / 1.4 ms | 37,830 | 0.1 / 1.1 ms |
 | `timed` | 1.82 s | 12,163 | 0.5 / 2.0 ms | 15,893 | 0.5 / 2.3 ms |
-| `seeds: 1` | 1.77 s | 601 | 8.8 / 15.5 ms | 629 | 5.8 / 11.7 ms |
-| `seeds: 1`, `timed` | 1.70 s | 576 | 9.1 / 16.8 ms | 607 | 6.1 / 12.2 ms |
+| `seeds: 1` | 1.77 s | 2,647 | 4.3 / 8.1 ms | 3,816 | 2.8 / 5.0 ms |
+| `seeds: 1`, `timed` | 1.70 s | 2,296 | 4.8 / 8.8 ms | 3,234 | 3.3 / 6.5 ms |
 
 On 200 plans of two UR5es, which run on clocks of their own already, the mean motion goes from 1.551 to 1.477 s (4.8% sooner), and planning them all from 124 to 143 ms on the M4 Pro; 85% of the paths take a placed spline, and 91% of 327 Panda plans of the problems above. On 64 Panda moves between random configurations, which run at the velocity limits most of the way, motions are 2.5% sooner. Sampled at 400 Hz, no motion of either robot collides. (Probes that are not among the examples.)
 

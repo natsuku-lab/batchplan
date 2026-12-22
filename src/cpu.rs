@@ -1029,15 +1029,21 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 /// a branch per link pair, the plain loop gone, took 1% to 6% of two Pandas' CPU IK at 100 and
 /// 1,000 targets on a Ryzen AI Max+ 395, on one thread and on all, at one codegen unit and at
 /// sixteen, and none on an M3 Max; `clustered_self_collision_matches_all_pairs_reference` holds the
-/// plain loop and this to one reference. Sphere pairs lower `smin` only with
-/// `CLEARANCE`: the callers without it (the IK step, trajopt's gradient and cost) never read the
-/// self clearance, and out of line the compiler cannot drop that update for them as it does where
-/// `collision` is inlined. Without `CLEARANCE`, a pair of unsplit links is walked as its two links'
-/// sphere ranges, with no lookup or bounds check per pair, not through its entries of
-/// `Robot::self_pairs`. The two are the same pairs in the same order because
-/// `Robot::set_collision_model` lists a checked link pair's sphere pairs as every sphere of its
-/// first link with every sphere of its second, one sphere of the first at a time, none left out;
-/// `a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time` fails if it stops.
+/// plain loop and this to one reference. Sphere pairs lower `smin` only with `CLEARANCE`: the
+/// caller without it, the IK step, never reads the self clearance, and out of line the compiler
+/// cannot drop that update for it as it does where `collision` is inlined. Without `CLEARANCE`, a
+/// pair of unsplit links is walked as its two links' sphere ranges, with no lookup or bounds check
+/// per pair, not through its entries of `Robot::self_pairs`. The two are the same pairs in the same
+/// order because `Robot::set_collision_model` lists a checked link pair's sphere pairs as every
+/// sphere of its first link with every sphere of its second, one sphere of the first at a time,
+/// none left out; `a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time` fails if
+/// it stops.
+// Never inlined: the IK step, the one caller left without `CLEARANCE`, took it in otherwise, and IK
+// from one or two seeds 1% to 2% longer where little collides, on robots without split links too;
+// `evaluate` of 8 and 1,024 Panda configurations, its other caller, takes 4% to 5% less without it.
+// On one thread of a Ryzen AI Max+ 395, averaged over eight link orders, at one codegen unit and at
+// sixteen.
+#[inline(never)]
 fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
     robot: &Robot,
     w: &CollisionWeights,
