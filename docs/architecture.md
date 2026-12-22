@@ -52,6 +52,8 @@ src/
 ├── held.rs          # Held: a held object's spheres, its devices, problems grouped by hold
 ├── timing.rs        # Trajectory: a path timed within the limits; stops; moving starts
 ├── topp.rs          # time-optimal timing (TOPP-RA), smoothed for jerk
+├── stop.rs          # the soonest stop along a path
+├── interior.rs      # the interior-point solver under it
 ├── dynamics.rs      # masses and torque limits: inverse dynamics (RNEA) for torque-limited timing
 ├── live.rs          # Follower and servo: running a motion while the world changes
 │
@@ -82,6 +84,7 @@ Each method follows a published or shipped one, adapted to batches; the module's
 | Blends between motions | Pilz and UR blends at a radius | `join.rs` |
 | Collision spheres | cuRobo's voxel method | `spheres.rs` |
 | Time-optimal timing | TOPP-RA | `topp.rs` |
+| The soonest stop | Debrouwere's jerk-limited path following by convex programs | `stop.rs` |
 | Allowed contacts | MoveIt's allowed collision matrix | `world.rs` |
 | Checks on the meshes | MoveIt with FCL | `meshes.rs` |
 | Grasps of measured points | Dex-Net, GPD | `surface.rs` |
@@ -142,6 +145,8 @@ The robot is spheres; obstacles are boxes, spheres, cylinders, capsules or dista
 ## Timing
 
 A `Trajectory` (`timing.rs`) is the path plus a time map `s = σ(t)`, itself a uniform cubic B-spline, so a timed motion is sampled and checked as a path is. `Trajectory::time` keeps the faster of uniform timing, which bounds the whole curve exactly, and time-optimal timing (`topp.rs`): TOPP-RA, smoothed into the map, solved again slower where the map overshoots, and stretched by what overshoot remains.
+
+`Trajectory::stop` keeps the path and finds a new time map from the state it is in (`stop.rs`): ten spans whose knot interval an interior-point method (`interior.rs`) shortens with the points between free, the velocity, acceleration and jerk rows along them held to their limits. It starts with the rows of the joints that come nearest to each limit, which are few, and adds those of a joint that a map found takes past one. What passes the limits between its samples is measured and taken off them for another go. Where that finds nothing, and where a robot's torque limits, which it does not model, turn its answer down, the stop is a map whose rate falls evenly to nothing. A `Follower` whose soonest stop collides tries that one too, which can take longer and travel less.
 
 With torque limits on, each stage carries `τ = A s̈ + B ṡ² + G` per joint from one Newton-Euler sweep (`dynamics.rs`): two more lines per joint beside acceleration's. Without them no table is built.
 

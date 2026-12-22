@@ -390,6 +390,32 @@ cargo run --release --example timing
 cargo run --release --config 'profile.release.package.batchplan.codegen-units=16' --example timing
 ```
 
+## Stopping along the path
+
+`Trajectory::stop` looks for the soonest stop with an interior-point method (`stop.rs`) and falls back on the evenly braking maps it tried before. `examples/timing.rs` stops its 438 planned motions a quarter of the way along (the fastest of five passes, on one thread) against `2e3a53a`. **Runs:** four alternating rounds, 2026-12-21, one unit, load 3.6 on the Ryzen (balanced power profile) and 3.1 on the M4 Pro; the best of the rounds, per stop, and the stops' mean duration:
+
+| | Ryzen, `2e3a53a` | Ryzen, with it | M4 Pro, `2e3a53a` | M4 Pro, with it | Duration |
+|---|---:|---:|---:|---:|---:|
+| No torque limits | 726 µs | 76 µs | 543 µs | 50 µs | 0.632 to 0.576 s |
+| `--torque` | 916 µs | 174 µs | 697 µs | 131 µs | 0.632 to 0.576 s |
+| `--payload 3` | 1,135 µs | 249 µs | 882 µs | 190 µs | 0.631 to 0.579 s |
+
+With sixteen units the stops take the same within 2%. The rows that time paths give the same durations in the same time, within 1% where both versions are compiled afresh.
+
+Near a motion's end no stop is left but the end, and every map is tried in vain. 49 stops spread evenly over each of 64 motions between random configurations (a probe that is not among the examples; one thread, the fastest of three passes, two alternating rounds) take:
+
+| | M4 Pro, `2e3a53a`: mean, 99th percentile | M4 Pro, with it | Ryzen, `2e3a53a` | Ryzen, with it | Refused |
+|---|---:|---:|---:|---:|---:|
+| Panda | 439, 843 µs | 90, 559 µs | 591, 1,114 µs | 131, 753 µs | 518 to 84 of 2,548 |
+| UR5e | 393, 920 µs | 92, 569 µs | 542, 1,262 µs | 133, 787 µs | 433 to 41 of 1,568 |
+| Two Pandas | 506, 1,688 µs | 346, 1,873 µs | 625, 1,886 µs | 457, 2,197 µs | 918 to 591 of 1,666 |
+
+Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 states; another probe), it refuses 1.6% of the states, against 14.8%, beside the run of refusals each motion ends with, and a robot that goes on to its path's end where a stop is refused comes to rest in 0.39 s on average, against 0.51 s.
+
+```bash
+cargo run --release --example timing
+```
+
 ## Timing with torque limits
 
 `RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind, on one thread) against `bc3639f`, the best of alternating rounds, per trajectory. **Runs:** three rounds each, one unit, load 1.0 on the Ryzen and 7.9 on the M4 Pro:
@@ -412,9 +438,8 @@ On, the same examples with `--torque`, and with `--payload 3` carrying a 3 kg bl
 | Planned from rest (438) | 234 µs | 451 µs | 525 µs | 174 µs | 342 µs | 404 µs |
 | The hand's straight moves (121) | 186 µs | 444 µs | 448 µs | 129 µs | 337 µs | 340 µs |
 | Replanned while moving (61) | 345 µs | 593 µs | 830 µs | 254 µs | 454 µs | 639 µs |
-| Stopped a quarter of the way (438) | 743 µs | 931 µs | 1,146 µs | 557 µs | 713 µs | 898 µs |
 
-The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans; a probe that is not among the examples), and to the checks of the smoothed map, which bounds per span rule out away from the limits.
+[Stopping](#stopping-along-the-path) has its own table. The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans; a probe that is not among the examples), and to the checks of the smoothed map, which bounds per span rule out away from the limits.
 
 Under the URDF's limits (no acceleration or jerk given: 5 rad/s² and 50 rad/s³) the arm alone never reaches its torques, and the durations are those without the option. Carrying 3 kg, motions from rest take 2.1950 s on average against 2.1730 s, replans from a moving start 3.5668 s against 3.5443 s with 4 of 61 refused (no timing from that start keeps the torques), and 432 of the 438 stops are found.
 
