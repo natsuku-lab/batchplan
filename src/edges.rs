@@ -185,7 +185,8 @@ impl<S: Search, F: FnOnce() -> S + Send> Deferred<S, F> {
         self.search.expect("built above")
     }
 
-    fn built(&mut self) -> &mut S {
+    /// The search, built by whichever thread first asks for it.
+    pub(crate) fn built(&mut self) -> &mut S {
         let build = &mut self.build;
         self.search
             .get_or_insert_with(|| build.take().expect("a search is built once")())

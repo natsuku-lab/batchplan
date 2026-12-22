@@ -18,8 +18,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   trajectory at full speed, on control points placed along the path for time where that is quicker
   and stays as clear. Over the benchmark's 2,600 Panda problems the median motion takes 1.82 s
   rather than 2.01 s, and a single plan 0.5 ms rather than 0.2 ms, which leaves out timing the path
-  yourself; with `seeds: 1` too it takes 1.70 s, for about 10 ms a plan. A problem's answer is then
-  its quickest seed. **Breaking:** a `PlanOptions` written as a struct literal without
+  yourself; with `seeds: 1` too it takes 1.70 s, for about 10 ms a plan. A quicker motion has less
+  room to brake: `Trajectory::stop` refuses more often on it, more than half the time on short
+  moves. A problem's answer is then its quickest seed. **Breaking:** a `PlanOptions` written as a struct literal without
   `..Default::default()` names it.
 
 ### Changed

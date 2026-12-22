@@ -69,12 +69,12 @@ impl Brake<'_> {
             .filter(|&j| (0..3).any(|order| guess[j][order] >= most(&guess)[order]))
             .collect();
         for _ in 0..ROUNDS {
-            let aimed = Aimed {
+            let mut aimed = Aimed {
                 brake: self,
                 aim,
                 joints: &joints,
             };
-            (knot, free) = interior::solve(&aimed, knot, free, STEPS)?;
+            (knot, free) = interior::solve(&mut aimed, knot, free, STEPS)?;
             let points = self.points(knot, &free);
             let map: Vec<f32> = points
                 .iter()
@@ -271,7 +271,7 @@ impl Motion for Aimed<'_> {
         limits.chain(steps).collect()
     }
 
-    fn rows(&self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]) {
+    fn rows(&mut self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]) {
         let brake = self.brake;
         let points = brake.points(knot, unknowns);
         let [_, v, a] = brake.state;

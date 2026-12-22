@@ -2511,8 +2511,6 @@ pub(crate) struct Candidate {
     approach: Vec<f32>,
     depart: Vec<f32>,
     transit: Vec<f32>,
-    /// The transit as the planner timed it ([`PlanOptions::timed`]).
-    transit_timed: Option<Trajectory>,
     /// In a handover: the giver, which holds the object at the grasp too, and its IK frame's pose
     /// there; it moves away, the joints the other hand moves held on each straight move, and the
     /// object's pose where it changes hands.
@@ -2566,7 +2564,6 @@ impl Candidate {
             approach: vec![],
             depart: vec![],
             transit: vec![],
-            transit_timed: None,
             giver: None,
             partner: None,
             still: vec![],
@@ -2599,7 +2596,6 @@ impl Candidate {
             approach: vec![],
             depart: vec![],
             transit: vec![],
-            transit_timed: None,
             giver: None,
             partner: None,
             still: vec![],
@@ -3046,7 +3042,6 @@ pub(crate) fn transit(
         match answer {
             Ok(planned) => {
                 c.transit = planned.path.to_vec();
-                c.transit_timed = planned.trajectory.filter(|_| o.timed).cloned();
                 c.passed += 1;
             }
             Err(unplanned) => c.unplanned = Some(unplanned.clone()),
@@ -3111,10 +3106,6 @@ pub(crate) fn choose<E: Clone + Send>(
             candidate: c.index,
             cost,
             transit: match c.transits {
-                // The plan's own timing, but where the hand carries mass the planner knew nothing of.
-                true if on_transit.is_none() && c.transit_timed.is_some() => {
-                    c.transit_timed.clone()
-                }
                 true => Some(Trajectory::capped(
                     robot,
                     &c.transit,

@@ -29,7 +29,7 @@ pub(crate) trait Motion {
 
     /// Every row's value and slope at `knot` and `unknowns`: each value is kept within [-1, 1].
     /// The slope along an unknown past the last is zero.
-    fn rows(&self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]);
+    fn rows(&mut self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]);
 }
 
 /// Where a step stops short of a bound, as a share of the way there.
@@ -48,7 +48,7 @@ const OVERSHOOT: f64 = 2e-3;
 /// The shortest knot interval at which `motion` keeps its rows within [-1, 1], with the unknowns
 /// it does so at, from a first guess at both. `None` where it finds none in `steps` steps.
 pub(crate) fn solve(
-    motion: &impl Motion,
+    motion: &mut impl Motion,
     mut knot: f64,
     mut unknowns: Vec<f64>,
     steps: usize,

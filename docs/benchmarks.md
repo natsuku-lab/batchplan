@@ -431,6 +431,15 @@ On 200 plans of two UR5es, which run on clocks of their own already, the mean mo
 
 A quicker motion has less room to brake: of the stops asked for at 14 even times over the first 56% of each of the 327 Panda plans, 4.5% are refused, against 1.4% on their paths timed by `Trajectory::time`. On the two UR5es 25% are, against 42%, as a placed motion runs both arms on one clock.
 
+Short moves lose the most. Of 300 Panda moves from the ready pose in free space, to goals drawn up to so far from it at each joint but the last, which is held, and the same 14 stops of each planned one (M4 Pro, 2026-12-21, one run; the refusals are counts, which the load does not change):
+
+| Farthest a joint goes | Mean motion | `timed` | Stops refused | `timed` |
+|---|---:|---:|---:|---:|
+| 0.25 rad | 0.646 s | 0.538 s | 7.4% | 60.9% |
+| 0.5 rad | 0.835 s | 0.710 s | 10.3% | 51.6% |
+| 1.5 rad | 1.238 s | 1.157 s | 0.4% | 20.8% |
+| 3 rad | 1.694 s | 1.642 s | 0.0% | 1.6% |
+
 ```bash
 cargo run --release --example benchmark -- --device cpu --timed          # --optimize 1 for the seed
 ```

@@ -70,8 +70,9 @@ pub struct PlanOptions {
     /// Stop optimizing and searching once this much time has passed, and return the best valid
     /// paths so far. The budget is checked between rounds (on a GPU, between submissions of
     /// several rounds), and validation still runs after it; optimization does not start once it
-    /// has passed. Pose goals' first round of IK counts toward it and always runs; their later
-    /// rounds do not start once it has passed. Results then depend on machine speed; without a
+    /// has passed. With [`Self::timed`], the paths it leaves are still timed, as
+    /// [`Trajectory::time`] times them. Pose goals' first round of IK counts toward it and always
+    /// runs; their later rounds do not start once it has passed. Results then depend on machine speed; without a
     /// budget they are the same on every run. A budget longer than the clock can count is none.
     pub time_budget: Option<Duration>,
     /// Times each path too, so that every answer carries a trajectory ([`Planned::trajectory`]) at
@@ -79,8 +80,10 @@ pub struct PlanOptions {
     /// passes them at even times (on the benchmark's Panda problems about 9% less time than
     /// [`Trajectory::time`] of the path). That cuts the path's corners a little, so it is checked
     /// as the path was, and kept only where it keeps the clearance the path keeps; elsewhere, and
-    /// from a moving start, the trajectory is `Trajectory::time`'s. A problem's answer is then its
-    /// quickest seed, not its shortest. False by default: timing adds to the planning time.
+    /// from a moving start, the trajectory is `Trajectory::time`'s. An answer has none where gravity
+    /// alone breaks a torque limit along its path. A quicker motion leaves less room to brake, so
+    /// [`Trajectory::stop`] refuses more often, most of all on short moves. A problem's answer is
+    /// then its quickest seed, not its shortest. False by default: timing adds to the planning time.
     pub timed: bool,
 }
 
@@ -597,7 +600,8 @@ pub struct PlanResult {
 pub struct Planned<'a> {
     /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
     /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
-    /// where the searched path needed them. Separate arm clocks can retain the searched geometry
+    /// where the searched path needed them, and as many as its motion takes time for where the
+    /// planner placed them ([`PlanOptions::timed`]). Separate arm clocks can retain the searched geometry
     /// here. Follow [`Self::trajectory`] when present. An ongoing motion or a seed without
     /// a path has no control points here.
     pub path: &'a [f32],
@@ -616,7 +620,8 @@ impl PlanResult {
         self.failures.len()
     }
 
-    /// The best valid seed, ranked by duration for coordinated motions and by path length otherwise.
+    /// The best valid seed, ranked by duration where the planner timed its paths ([`Planned::trajectory`])
+    /// and by path length otherwise.
     /// Returns the failure if none passed. Panics past the last problem.
     pub fn at(&self, problem: usize) -> std::result::Result<Planned<'_>, &PlanFailure> {
         match self.best(problem) {

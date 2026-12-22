@@ -50,8 +50,16 @@ its control points lie where the motion passes them at even times, which takes l
 `Trajectory::time` of the same path: by how much, and what it costs, is
 [measured](benchmarks.md#planning-for-time). It gains little on a long straight move, which runs at
 the velocity limits most of the way. The motion cuts the path's corners a
-little; it is checked as the path was and keeps the clearance the path keeps. A moving start, an
-`ongoing` motion and `Goal::Stops` keep the timing they have without it.
+little; it is checked as the path was, at the margin the path was accepted at: `clearance`, or less
+where the path itself keeps less. A moving start, an `ongoing` motion and `Goal::Stops` keep the
+timing they have without it, and an answer has no `trajectory` where gravity alone breaks a torque
+limit along its path.
+
+A quicker motion has less room to brake. Leave `timed` off where the robot has to be able to stop
+along its path at any time: on short moves, of half a radian a joint or less, more than half of the
+stops asked for are refused ([measured](benchmarks.md#planning-for-time)). A [task](tasks.md) with
+the option in `TaskOptions::plan` times the placed path itself at full speed, which leaves less room
+still.
 
 With `timed`, a problem's answer is its quickest seed rather than its shortest, so
 `seeds: 1, timed: true` optimizes the searched path once and keeps whichever of the two is

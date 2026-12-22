@@ -64,18 +64,18 @@ pub(crate) fn time_plans(
             .map(|&k| {
                 let item = items[k];
                 let (path, given) = (&result.paths[item], trajectories[item].as_ref());
-                let build = move || Placing::new(on.robot(), problem(item), path, given, o);
+                let build =
+                    move || Placing::new(on.robot(), problem(item), path, given, o, deadline);
                 Deferred::new(None, build)
             })
             .collect();
         let mut searches: Vec<&mut dyn Search> =
             placings.iter_mut().map(|p| p as &mut dyn Search).collect();
         on.search(worlds, &mut searches, deadline)?;
-        let mut placings: Vec<_> = placings.into_iter().map(Deferred::into_inner).collect();
-        on.in_turns(
-            &mut placings,
-            |_, placing| Ok(placing.certified(on, worlds)),
-        )
+        // Those the deadline cut off are timed here, on every thread.
+        on.in_turns(&mut placings, |_, placing| {
+            Ok(placing.built().certified(on, worlds))
+        })
     })?;
     for (group, timed) in groups {
         for (k, timed) in group.into_iter().zip(timed) {
@@ -103,8 +103,9 @@ struct Placing<'a> {
     round: usize,
     /// Whether the path itself is under check, at a clearance `placed` does not keep.
     itself: bool,
-    /// How many states are under check.
+    /// How many states are under check, and where each span's start among them.
     states: usize,
+    spans: Vec<usize>,
     region: Option<Arc<Region>>,
     held: Option<Arc<[bool]>>,
 }
@@ -116,6 +117,7 @@ impl<'a> Placing<'a> {
         path: &'a [f32],
         given: Option<&Trajectory>,
         o: &'a PlanSettings,
+        deadline: Option<Instant>,
     ) -> Self {
         let n = robot.dof();
         let timing = Timing {
@@ -129,9 +131,10 @@ impl<'a> Placing<'a> {
         let from_rest = problem.start_motion.is_none()
             && problem.ongoing.is_none()
             && !matches!(problem.goal, Goal::Stops(_));
+        let in_time = deadline.is_none_or(|deadline| Instant::now() < deadline);
         let placed = timed
             .as_ref()
-            .filter(|_| from_rest)
+            .filter(|_| from_rest && in_time)
             .and_then(|timed| place(robot, path, timed));
         // What the planner's splines keep from the world and between links, most first.
         let ends = vec![path[..n].to_vec(), path[path.len() - n..].to_vec()];
@@ -161,15 +164,18 @@ impl<'a> Placing<'a> {
             round: 0,
             itself: false,
             states: 0,
+            spans: vec![],
             region: (!pins.is_empty()).then(|| Arc::new(Region::new(robot, &pins))),
             held: problem.held_joints(n),
         }
     }
 
-    /// Its trajectory. One placed where samples alone do not show it clear, in the place of a
-    /// certified one or with its links kept no distance apart, has to be certified between them.
+    /// Its trajectory. One placed where samples alone do not show it clear has to be certified
+    /// between them: in the place of a certified one, or checked without a margin from the world or
+    /// between links.
     fn certified(&mut self, on: &Device, worlds: &Worlds) -> Option<Trajectory> {
-        let apart = self.keeps.get(self.round).is_some_and(|k| k.apart > 0.0);
+        let margins = |k: &Arc<Keep>| k.clearance.min(k.apart) >= SPLINE_MARGIN;
+        let apart = self.keeps.get(self.round).is_some_and(margins);
         let sampled = !self.taken || (apart && !self.replaces_certified);
         let certified = |t: &Trajectory| {
             let world = self.problem.world;
@@ -197,7 +203,7 @@ impl Search for Placing<'_> {
             self.o.validate_substeps.max(1),
             self.o.shortcut.resolution,
             &mut states,
-            &mut vec![],
+            &mut self.spans,
         );
         self.states = states.len() / placed.dof;
         Some(EdgeQuery {
@@ -248,7 +254,7 @@ fn place(robot: &Robot, path: &[f32], timed: &Trajectory) -> Option<Trajectory> 
         }
     });
     let per_limit = |limits: &[f32]| limits.iter().map(|&l| 1.0 / f64::from(l)).collect();
-    let placed = Placed {
+    let mut placed = Placed {
         line: &line,
         points,
         per_limit: [
@@ -256,8 +262,15 @@ fn place(robot: &Robot, path: &[f32], timed: &Trajectory) -> Option<Trajectory> 
             per_limit(robot.max_acceleration()),
             per_limit(robot.max_jerk()),
         ],
+        at: vec![0.0; points * n],
+        slope: vec![0.0; points * n],
     };
-    let (_, free) = interior::solve(&placed, f64::from(duration / spans), free.collect(), STEPS)?;
+    let (_, free) = interior::solve(
+        &mut placed,
+        f64::from(duration / spans),
+        free.collect(),
+        STEPS,
+    )?;
     let mut cp = Vec::with_capacity(points * n);
     cp.extend((0..3).flat_map(|_| &path[..n]));
     let (mut position, mut slope) = (vec![0.0; n], vec![0.0; n]);
@@ -266,6 +279,10 @@ fn place(robot: &Robot, path: &[f32], timed: &Trajectory) -> Option<Trajectory> 
         cp.extend(position.iter().map(|&q| q as f32));
     }
     cp.extend((0..3).flat_map(|_| &path[path.len() - n..]));
+    // Joints the path holds still stay where it has them, to the bit.
+    for j in (0..n).filter(|&j| path.chunks(n).all(|point| point[j] == path[j])) {
+        cp.iter_mut().skip(j).step_by(n).for_each(|q| *q = path[j]);
+    }
     // The differences of its control points bound the whole motion.
     let knot = ROOM * timing::uniform_knot(robot, &cp);
     if knot * spans >= duration {
@@ -392,6 +409,9 @@ struct Placed<'a> {
     points: usize,
     /// One over each joint's velocity, acceleration and jerk limits.
     per_limit: [Vec<f64>; 3],
+    /// Every point's joints and their slope along the line, written at each step.
+    at: Vec<f64>,
+    slope: Vec<f64>,
 }
 
 /// The first, second and third differences of points `i..i + 4`.
@@ -424,21 +444,18 @@ impl Motion for Placed<'_> {
         differences.chain(steps.map(|i| block(i, 1))).collect()
     }
 
-    fn rows(&self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]) {
+    fn rows(&mut self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]) {
         let n = self.line.n;
+        let line = self.line;
         let along = |k: usize| match k.checked_sub(3) {
             None => 0.0,
-            Some(i) => unknowns
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| self.line.length()),
+            Some(i) => unknowns.get(i).copied().unwrap_or_else(|| line.length()),
         };
-        let mut c = vec![0.0; self.points * n];
-        let mut d = c.clone();
-        let points = c.chunks_mut(n).zip(d.chunks_mut(n));
+        let points = self.at.chunks_mut(n).zip(self.slope.chunks_mut(n));
         for (k, (position, slope)) in points.enumerate() {
-            self.line.point(along(k), position, slope);
+            line.point(along(k), position, slope);
         }
+        let (c, d) = (&self.at, &self.slope);
         let free = self.free();
         let [differences, steps] = self.windows();
         let mut row = 0;

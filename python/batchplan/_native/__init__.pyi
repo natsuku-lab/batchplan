@@ -3254,16 +3254,19 @@ class PlanOptions:
     @property
     def time_budget(self) -> float | None:
         """Seconds after which optimizing and searching stop and the best valid paths so far are
-        returned; validation still runs after it. Pose goals' first round of IK counts toward
-        it and always runs; their later rounds do not start once it has passed. Results then
-        depend on machine speed; without a budget they are the same on every run.
+        returned; validation still runs after it, and so does timing the paths with `timed`.
+        Pose goals' first round of IK counts toward it and always runs; their later rounds do
+        not start once it has passed. Results then depend on machine speed; without a budget
+        they are the same on every run.
         """
     @property
     def timed(self) -> bool:
         """Times each path too, so that every answer carries a `trajectory` at full speed: where it
         is quicker, on control points placed along the path where the motion passes them at even
         times. It is checked as the path was and kept only where it keeps the clearance the path
-        keeps. An answer is then its problem's quickest seed, not its shortest.
+        keeps. An answer has none where gravity alone breaks a torque limit along its path. A
+        quicker motion leaves less room to brake, so `Trajectory.stop` refuses more often, most
+        of all on short moves. An answer is then its problem's quickest seed, not its shortest.
         """
     @override
     def __repr__(self) -> str: ...

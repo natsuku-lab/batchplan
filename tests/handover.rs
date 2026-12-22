@@ -149,7 +149,28 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
             durations.is_sorted(),
             "{name}: quickest first, {durations:?}"
         );
+        // On paths the planner placed for time the transits are as quick, within half a percent, or
+        // quicker, and still end where the move in begins.
+        let mut o = TaskOptions::default();
+        o.plan.timed = true;
+        let quicker = batchplan::handover(&device, &worlds, std::slice::from_ref(&task), &o);
+        let quicker = quicker.unwrap();
+        let quicker = quicker[0]
+            .as_ref()
+            .unwrap_or_else(|f| panic!("{name}: {f}"));
+        let mut both = 0;
         for plan in plans {
+            let same = |other: &&TaskPlan<Handed>| other.candidate == plan.candidate;
+            let Some(timed) = quicker.iter().find(same) else {
+                continue;
+            };
+            both += 1;
+            let (was, now) = (plan.transit.as_ref(), timed.transit.as_ref());
+            let (was, now) = (was.unwrap().duration(), now.unwrap().duration());
+            assert!(now <= 1.005 * was, "{name}: {now} s where {was} s");
+        }
+        assert!(both > 1, "{name}: {both} meetings planned both ways");
+        for plan in plans.iter().chain(quicker) {
             let (meeting, grasp) = (
                 task.meetings[plan.candidate / task.grasps.len()],
                 task.grasps[plan.candidate % task.grasps.len()],
