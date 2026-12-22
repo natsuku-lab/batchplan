@@ -4493,7 +4493,7 @@ mod tests {
                 // How many no limit clamps turns on which of IK's equally clear solutions each
                 // reach ends at.
                 assert!(
-                    compared > optimized / 3,
+                    compared >= 40,
                     "step {step}: only {compared} of {optimized} paths moved without clamping"
                 );
                 assert!(

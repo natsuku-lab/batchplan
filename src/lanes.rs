@@ -12,8 +12,8 @@
 // `Device::clearance` of 16,384 configurations among tabletops took 10 to 12 times as long on one
 // thread of a Ryzen AI Max+ 395, its helpers compiled without the level dispatched to, and 6% to
 // 15% longer on an M3 Max, at one codegen unit and at sixteen. The functions that enter the level
-// again (the `*_clustered`, `*_guarded` and `grids_*` passes, `edges::keeps_apart`) are not, each
-// for the reason its comment gives.
+// again (the clearances' `*_clustered`, `*_guarded` and `grids_*` passes, `edges::keeps_apart`) are
+// not, each for the reason its comment gives.
 
 use std::collections::BTreeMap;
 
@@ -3984,8 +3984,8 @@ fn grid_values<S: Simd>(g: &PlacedGrid, p: V3<S>) -> F<S> {
 }
 
 /// Working memory for [`Lanes::cost_at`]: its lanes, each link's collision wrench (force, and
-/// moment about the world's origin), zero between calls because the pass down the tree zeroes each
-/// as it reads it, and the gradient by joint.
+/// moment about the world's origin), a moving link's zero between calls because the pass down the
+/// tree zeroes each as it reads it, and the gradient by joint.
 pub(crate) struct CostLanes {
     lanes: LaneScratch,
     /// The axis of each link that turns, in its own frame. Here rather than in `Lanes`, whose
@@ -4229,6 +4229,7 @@ impl Lanes {
 
     /// The world's distance grids' part of `cost`: a lane's spheres are looked up one at a time,
     /// where the grid's box is within their margin.
+    #[inline(always)]
     fn grids_cost<S: Simd, const GRADIENT: bool>(
         &self,
         simd: S,
@@ -4238,62 +4239,57 @@ impl Lanes {
         sum: &mut Sum<S>,
         s: &mut CostLanes,
     ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let state = &mut s.lanes.state;
-                let guards = world.grid_touch.has_guards();
-                for &(link, first, end, b) in parts.world_links {
-                    let bc = self.bound_center(simd, link, state);
-                    let mut wrench = Wrench::zero(simd);
-                    let mut hit = false;
-                    for (j, g) in world.grids.iter().enumerate() {
-                        if world.grid_touch.contains(j, link) {
-                            continue;
-                        }
-                        let (shift, margin) = if guards {
-                            guarded_margin(world.grid_touch.guard(j, link), w.margin)
-                        } else {
-                            (0.0, w.margin)
-                        };
-                        // The gap to the grid's box is no less than zero inside it, where only the
-                        // values tell how deep a point is: a negative guard cannot be read off it.
-                        let gate = (margin + shift).max(0.0);
-                        let near = grid_gap(&g.bounds, bc, b[3]).simd_le(gate);
-                        if !near.any_true() {
-                            continue;
-                        }
-                        self.place(simd, link, state);
-                        for i in first..end {
-                            let c = V3::load(simd, &state.centers[i]);
-                            let close = near & grid_gap(&g.bounds, c, self.radius[i]).simd_le(gate);
-                            if !close.any_true() {
-                                continue;
-                            }
-                            let (d, gradient) = grid_values_and_gradients(g, c, close);
-                            let pen = F::splat(simd, margin + self.radius[i] + shift) - d;
-                            let close = close & pen.simd_gt(0.0);
-                            if !close.any_true() {
-                                continue;
-                            }
-                            hit = true;
-                            let pen = close.select(pen, F::splat(simd, 0.0));
-                            sum.add::<GRADIENT>(pen, w.world, c, gradient, &mut wrench);
-                        }
-                    }
-                    if GRADIENT && hit {
-                        sum.touched = true;
-                        wrench.add_to(
-                            simd,
-                            link,
-                            /* negated */ false,
-                            &mut s.force,
-                            &mut s.moment,
-                        );
-                    }
+        let state = &mut s.lanes.state;
+        let guards = world.grid_touch.has_guards();
+        for &(link, first, end, b) in parts.world_links {
+            let bc = self.bound_center(simd, link, state);
+            let mut wrench = Wrench::zero(simd);
+            let mut hit = false;
+            for (j, g) in world.grids.iter().enumerate() {
+                if world.grid_touch.contains(j, link) {
+                    continue;
                 }
-            },
-        );
+                let (shift, margin) = if guards {
+                    guarded_margin(world.grid_touch.guard(j, link), w.margin)
+                } else {
+                    (0.0, w.margin)
+                };
+                // The gap to the grid's box is no less than zero inside it, where only the
+                // values tell how deep a point is: a negative guard cannot be read off it.
+                let gate = (margin + shift).max(0.0);
+                let near = grid_gap(&g.bounds, bc, b[3]).simd_le(gate);
+                if !near.any_true() {
+                    continue;
+                }
+                self.place(simd, link, state);
+                for i in first..end {
+                    let c = V3::load(simd, &state.centers[i]);
+                    let close = near & grid_gap(&g.bounds, c, self.radius[i]).simd_le(gate);
+                    if !close.any_true() {
+                        continue;
+                    }
+                    let (d, gradient) = grid_values_and_gradients(g, c, close);
+                    let pen = F::splat(simd, margin + self.radius[i] + shift) - d;
+                    let close = close & pen.simd_gt(0.0);
+                    if !close.any_true() {
+                        continue;
+                    }
+                    hit = true;
+                    let pen = close.select(pen, F::splat(simd, 0.0));
+                    sum.add::<GRADIENT>(pen, w.world, c, gradient, &mut wrench);
+                }
+            }
+            if GRADIENT && hit {
+                sum.touched = true;
+                wrench.add_to(
+                    simd,
+                    link,
+                    /* negated */ false,
+                    &mut s.force,
+                    &mut s.moment,
+                );
+            }
+        }
     }
 
     /// A link pair's part of `cost`. A sphere pair's two forces are equal and opposite along the
@@ -5770,6 +5766,15 @@ mod tests {
             "budget 512 on UR5e must put multiple clusters on its links"
         );
         lanes_match_the_scalar_twin(&ur5e_dense, /* arm */ true);
+        // Two arms, whose costs with one arm's joints held keep its pairs with the other.
+        let two = panda_ring(2);
+        let mut rng = Rng::new(17);
+        let q: Vec<f32> = (0..256 * two.dof())
+            .map(|i| i % two.dof())
+            .map(|j| rng.range(two.lower[j], two.upper[j]))
+            .collect();
+        let [_, own] = costs_match_the_scalar_twin(&two, &[scene(1.0)], &vec![WorldId(0); 256], &q);
+        assert!(own > 50, "only {own} costs of two arms themselves");
         // Self-collision buffers that narrow every link's spheres as far as a model may: the
         // world's checks still rule a link out by its spheres whole.
         let cached = || CollisionModel::load("assets/franka/panda_collision.json").unwrap();
@@ -5865,12 +5870,15 @@ mod tests {
             (5, checked[checked.len() / 2], -0.02),
             (6, checked[checked.len() / 2], 0.025),
         ];
-        for (obstacle, link, clearance) in guards {
+        let guard = |world: &mut World, obstacle: usize, link: &str, clearance: f32| {
             let touch = Touch {
                 clearance: Some(clearance),
                 ..Touch::new([link])
             };
-            guarded[ObstacleId(obstacle)].touch.push(touch);
+            world[ObstacleId(obstacle)].touch.push(touch);
+        };
+        for (obstacle, link, clearance) in guards {
+            guard(&mut guarded, obstacle, link, clearance);
         }
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(std::slice::from_ref(&guarded)).unwrap();
@@ -5902,6 +5910,16 @@ mod tests {
         let [pushed, _] =
             costs_match_the_scalar_twin(&robot, std::slice::from_ref(&guarded), &item_world, &q);
         assert!(pushed > 50, "only {pushed} costs of the guarded world");
+        // Guards deeper than the spheres' radii, whose reach is below zero: into a box, and into
+        // the grids, where a sphere's gap to the grid's box says nothing of how deep it is.
+        let mut deep = scene(1.0);
+        guard(&mut deep, 0, checked[checked.len() - 1], -0.1);
+        for grid in [5, 6] {
+            for link in &checked {
+                guard(&mut deep, grid, link, -0.05);
+            }
+        }
+        costs_match_the_scalar_twin(&robot, &[deep], &item_world, &q);
         let prepared = crate::cpu::prepare(&robot, std::slice::from_ref(&guarded)).unwrap();
         let mut lane_checker = Lanes::new(&robot);
         lane_checker.level = Level::new();

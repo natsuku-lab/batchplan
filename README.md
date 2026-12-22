@@ -175,7 +175,7 @@ Planning runs on CPU threads on either device; IK and trajectory optimization al
 | 512 | 22,586 | **33,953** | **66,921** | 61,243 |
 | 4,096 | 39,786 | **41,259** | **98,772** | 73,143 |
 
-A GPU call costs 1.3 ms on the Radeon (2.1 ms on the M4 Pro), so one problem at a time runs 5–8 times faster on the CPU. The Radeon overtakes its CPU at 512 problems per call and solves 1.4 times as many at 4,096; the M4 Pro's GPU only draws level with its CPU there.
+A GPU call costs 1.3 ms on the Radeon (1.9 ms on the M4 Pro), so one problem at a time runs 5–8 times faster on the CPU. The Radeon overtakes its CPU at 512 problems per call and solves 1.4 times as many at 4,096; the M4 Pro's GPU only draws level with its CPU there.
 
 ## Working on batchplan
 

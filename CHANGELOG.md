@@ -34,13 +34,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   way along is found in 50 µs rather than 543 µs on an M4 Pro. Where no quicker stop is found, as
   where one would break a robot's torque limits, it brakes evenly as before. A `Follower` stops so
   too, and evenly where only that stays clear.
-- The CPU device solves IK and optimizes trajectories eight configurations at a time. On one thread
-  of an M4 Pro and of a Ryzen AI Max+ 395, IK for 1,000 Panda targets among tabletop clutter at the
-  default options takes 181 ms rather than 459 ms and 129 ms rather than 583 ms, and for one target
-  0.11 ms rather than 0.36 ms and 0.08 ms rather than 0.48 ms; two Pandas' IK is 2.3 and 4.1 times
-  as fast. Plans of 16 problems past a ball with 4 optimized seeds take 40 ms rather than 129 ms and
-  39 ms rather than 170 ms. A robot of several hundred spheres gains least, 1.5 and 3 times. IK from
-  one or two seeds, `evaluate`, clearances and plans without optimized seeds take as long as before.
+- The CPU device solves IK and optimizes trajectories eight configurations at a time. On every
+  thread of an M4 Pro and of a Ryzen AI Max+ 395, IK for 1,000 Panda targets with collision spheres
+  takes 14.9 ms rather than 36.1 ms and 8.7 ms rather than 31.4 ms, and 256 plans past a ball with 4
+  optimized seeds take 96 ms rather than 308 ms and 74 ms rather than 287 ms. A robot of several
+  hundred spheres gains least, 1.5 and 3 times. IK from one or two seeds, `evaluate`, clearances and
+  plans without optimized seeds take as long as before.
 - What the CPU's IK returns differs from the last release's by rounding: every problem set measured
   solves as many targets, but where two solutions keep the same clearance to a few micrometres,
   `best` may name the other one, and a plan to a pose end there. A problem still solves the same to
