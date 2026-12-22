@@ -299,8 +299,7 @@ impl Follower {
         if let Cow::Owned(pinned) = held::pinned(&o.holding, &o.constraints) {
             o.constraints = pinned;
         }
-        let points = &trajectory.control_points;
-        let goal = points[points.len() - trajectory.dof..].to_vec();
+        let goal = trajectory.end();
         // A replan's goal must keep them, or planning refuses it with the robot moving.
         if o.keeps == Keeps::Goal
             && let Some(why) = constraint::breach(robot, &o.constraints, &goal)

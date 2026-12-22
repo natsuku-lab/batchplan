@@ -11,6 +11,7 @@
 //!   timing of the same path, smoothed and stretched until velocity, acceleration and jerk, sampled
 //!   densely along it, keep their limits.
 
+mod clocks;
 mod remaining;
 #[cfg(feature = "plan")]
 mod sweep;
@@ -162,6 +163,11 @@ pub struct Near {
 /// stop ([`Trajectory::stop`]) starts partway along its path and comes to rest before its end, its
 /// time map's last three points equal. Plain data, so it can be sent to another process;
 /// [`Trajectory::check`] verifies one before it runs.
+///
+/// Joints can run on clocks of their own: in a plan of several arms or around an
+/// [ongoing](crate::PlanProblem::ongoing) motion, and in a stop that goes on for a moment before it
+/// brakes. The fields then hold the motion of the other joints alone: read such a trajectory with
+/// [`Trajectory::at`] or [`Trajectory::sample`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Trajectory {
@@ -176,6 +182,46 @@ pub struct Trajectory {
     pub time_points: Vec<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remaining: Option<Box<Remaining>>,
+}
+
+/// A time map: a uniform cubic B-spline of `points`, `knot` seconds apart, held at its two ends.
+#[derive(Clone, Copy)]
+pub(crate) struct TimeMap<'a> {
+    pub(crate) knot: f32,
+    pub(crate) points: &'a [f32],
+}
+
+impl TimeMap<'_> {
+    pub(crate) fn spans(&self) -> usize {
+        self.points.len() - 3
+    }
+
+    pub(crate) fn duration(&self) -> f32 {
+        self.spans() as f32 * self.knot
+    }
+
+    /// Where it is at `t`, with its first and second derivatives per second.
+    pub(crate) fn at(&self, t: f32) -> (f32, f32, f32) {
+        let (h, maps) = (self.knot, self.spans());
+        // t / h at t = duration() can round to just under the last span's end.
+        let x = if h <= 0.0 || t <= 0.0 {
+            0.0
+        } else if t >= self.duration() {
+            maps as f32
+        } else {
+            (t / h).min(maps as f32)
+        };
+        let m = (x as usize).min(maps - 1);
+        let u = x - m as f32;
+        let (s, points) = (spline::basis(u), [0, 1, 2, 3].map(|i| self.points[m + i]));
+        let s = s.iter().zip(&points).map(|(w, p)| w * p).sum::<f32>();
+        if h > 0.0 {
+            let [sd, sdd] = spline::Rates::at(u).of(points);
+            (s, sd / h, sdd / (h * h))
+        } else {
+            (s, 0.0, 0.0)
+        }
+    }
 }
 
 /// The values of `d`-th differences of control points: (width, weights).
@@ -429,25 +475,14 @@ impl Trajectory {
         let span = (s as usize).min(spans - 1);
         let v = s - span as f32;
         let cp = &self.control_points;
-        spline::blend(cp, n, span, spline::basis(v), &mut out.position);
-        // The spline lies between the least and greatest of the four points it blends, which
-        // rounding can leave: past a joint limit the points touch. Points that are all NaN leave
-        // the position NaN.
-        for (j, p) in out.position.iter_mut().enumerate() {
-            let c = |i: usize| cp[(span + i) * n + j];
-            let lo = c(0).min(c(1)).min(c(2).min(c(3)));
-            let hi = c(0).max(c(1)).max(c(2).max(c(3)));
-            if lo <= hi {
-                *p = p.clamp(lo, hi);
-            }
-        }
-        spline::blend(cp, n, span, spline::basis_d1(v), &mut out.velocity);
-        spline::blend(cp, n, span, spline::basis_d2(v), &mut out.acceleration);
-        for j in 0..n {
-            let (p1, p2) = (out.velocity[j], out.acceleration[j]);
-            out.velocity[j] = p1 * sd;
-            out.acceleration[j] = p2 * sd * sd + p1 * sdd;
-        }
+        spline::state(
+            &cp[span * n..],
+            v,
+            [sd, sdd],
+            &mut out.position,
+            &mut out.velocity,
+            &mut out.acceleration,
+        );
         // At rest at an end of the path, the position is exactly that end's control point (the
         // blend of three equal points can round off by one unit in the last place). A stop's map
         // ends before the path does, and starts partway along it.
@@ -468,27 +503,13 @@ impl Trajectory {
     /// Where the time map is at time `t` (clamped to the trajectory): the path parameter `s`, and
     /// its first and second derivatives per second.
     pub(crate) fn map_at(&self, t: f32) -> (f32, f32, f32) {
-        let (h, maps) = (self.knot_interval, self.time_points.len() - 3);
-        // t / h at t = duration() can round to just under the last span's end.
-        let x = if h <= 0.0 || t <= 0.0 {
-            0.0
-        } else if t >= self.native_duration() {
-            maps as f32
-        } else {
-            (t / h).min(maps as f32)
-        };
-        let m = (x as usize).min(maps - 1);
-        let u = x - m as f32;
-        let tp = &self.time_points;
-        let at = |w: [f32; 4]| (0..4).map(|i| w[i] * tp[m + i]).sum::<f32>();
-        if h > 0.0 {
-            (
-                at(spline::basis(u)),
-                at(spline::basis_d1(u)) / h,
-                at(spline::basis_d2(u)) / (h * h),
-            )
-        } else {
-            (at(spline::basis(u)), 0.0, 0.0)
+        self.time_map().at(t)
+    }
+
+    fn time_map(&self) -> TimeMap<'_> {
+        TimeMap {
+            knot: self.knot_interval,
+            points: &self.time_points,
         }
     }
 
@@ -506,12 +527,15 @@ impl Trajectory {
     /// This trajectory from time `t` on, braking to rest along its path: a controlled stop, on a
     /// path already checked, for when the motion must not go on (an obstacle appeared, a replan
     /// failed). It starts in the state at `t` and comes to rest in about the least time the
-    /// velocity, acceleration and jerk limits allow along the path, or braking at an even rate where
-    /// no quicker stop is found, as where that would break the robot's torque limits; verify it with
-    /// [`Trajectory::check`] from the state at `t`. It keeps the joints' limits; caps on a hand's
-    /// speed ([`Timing::hand_speeds`]) are not kept. Errors with [`Error::Unsafe`] if no such stop
-    /// ends before the path does, where this trajectory comes to rest anyway. A moving command with
-    /// overlapping clocks returns `Error::Unsafe` when no brake along their joint path is available.
+    /// velocity, acceleration and jerk limits allow along the path. Where no such stop is found, as
+    /// where it would break the robot's torque limits, it brakes at an even rate, or goes on for a
+    /// moment before it brakes, as while a motion gathers speed; verify it with
+    /// [`Trajectory::check`] from the state at `t`. Joints on clocks of their own, as arms planned
+    /// together can be, slow as one, so they pass through the configurations they were checked at.
+    /// It keeps the joints' limits; caps on a hand's speed ([`Timing::hand_speeds`]) are not kept.
+    /// Errors with [`Error::Unsafe`] if it finds none that ends before the path does, where this
+    /// trajectory comes to rest anyway. One that brakes evenly may rest later than that, having
+    /// travelled less.
     pub fn stop(&self, robot: &Robot, t: f32) -> Result<Self> {
         self.stop_carrying(robot, t, None, /* evenly */ false)
     }
@@ -531,6 +555,19 @@ impl Trajectory {
             self.dof,
             robot.dof()
         );
+        ensure_input!(!t.is_nan(), "a stop needs the time it starts at, got NaN");
+        let t = t.clamp(0.0, self.duration());
+        let none = || {
+            Error::Unsafe(format!(
+                "no stop from {t} s ends before the path does; the trajectory comes to rest there"
+            ))
+        };
+        let stop_on_clocks = |state: &JointState| {
+            let owned = carried.and_then(|c| Dynamics::new(robot, Some(c)));
+            let dynamics = robot.cached_dynamics.as_deref();
+            let dynamics = dynamics.map(|own| owned.as_ref().unwrap_or(own));
+            self.brake_clocks(robot, t, state, dynamics)
+        };
         if self.remaining.is_some() {
             let mut state = JointState::new(self.dof);
             self.at(t, &mut state);
@@ -542,7 +579,9 @@ impl Trajectory {
             {
                 return Self::timed(robot, &state.position.repeat(7), 1., &[], carried);
             }
-            return Err(Error::Unsafe("a shared path-preserving brake is unavailable for overlapping clocks; the command comes to rest at its end".into()));
+            // On clocks of their own there is no even brake.
+            let stop = (!evenly).then(|| stop_on_clocks(&state)).flatten();
+            return stop.ok_or_else(none);
         }
         let (s0, v0, a0) = self.map_at(t);
         // At rest already (as where a path ends at rest under a uniform map that does not slow):
@@ -570,12 +609,16 @@ impl Trajectory {
             runs_forward(map)
                 && topp::within_limits(robot, cp, torques.as_ref(), knot, map, s0, margin)
         };
+        let path = stop::Spline {
+            dof: n,
+            control_points: cp,
+        };
         let brake = stop::Brake {
             robot,
-            cp,
+            path: &path,
             state: [s0, v0, a0].map(f64::from),
         };
-        let (time, own) = braking(robot, &state);
+        let time = braking(robot, &state);
         let along = |knot_interval: f32, map: &[f32]| Self {
             remaining: None,
             dof: n,
@@ -585,7 +628,7 @@ impl Trajectory {
         };
         let soonest = || {
             let time = time.min(self.native_duration() - t);
-            brake.soonest(f64::from(time), own, |knot, map| {
+            brake.soonest(f64::from(time), |knot, map| {
                 // The knots of a short stop lie too close for f32 points to hold a small
                 // acceleration.
                 let mut first = JointState::new(n);
@@ -593,27 +636,97 @@ impl Trajectory {
                 same_state(robot, &first, &state) && kept(knot, map, /* margin */ false)
             })
         };
-        let stop = (v0 > 0.0 && !evenly).then(soonest).flatten().or_else(|| {
-            // Braking evenly, at once or after a span that carries on with the trajectory's jerk,
-            // half of it or none (one where the map has none): from a state near a jerk limit, as
-            // while a motion still gathers speed, braking at once breaks it. It is what is left
-            // where the solver finds nothing, as where the robot keeps torque limits, of which it
-            // knows nothing.
-            let later: &[f32] = if j0 == 0.0 {
-                &[0.0]
-            } else {
-                &[j0, 0.5 * j0, 0.0]
-            };
-            even_stop([s0, v0, a0], later, spans, |knot, map| {
-                kept(knot, map, /* margin */ true)
-            })
-        });
-        let Some((tau, map)) = stop else {
-            return Err(Error::Unsafe(format!(
-                "no stop from {t} s ends before the path does; the trajectory comes to rest there"
-            )));
+        let moving = v0 > 0.0 && !evenly;
+        if moving && let Some((tau, map)) = soonest() {
+            return Ok(along(tau, &map));
+        }
+        // Braking evenly, at once or after a span that carries on with the trajectory's jerk, half
+        // of it or none (one where the map has none): from a state near a jerk limit, as while a
+        // motion still gathers speed, braking at once breaks it. It is what is left where the
+        // solver finds nothing, as where the robot keeps torque limits, of which it knows nothing.
+        let later: &[f32] = if j0 == 0.0 {
+            &[0.0]
+        } else {
+            &[j0, 0.5 * j0, 0.0]
         };
-        Ok(along(tau, &map))
+        let stop = even_stop([s0, v0, a0], later, spans, |knot, map| {
+            kept(knot, map, /* margin */ true)
+        });
+        let stop = stop.map(|(tau, map)| along(tau, &map));
+        // Going on for a little before it brakes, last, as its nine tries take the longest: where
+        // braking evenly finds nothing, or nothing that rests before the motion does.
+        let rests = self.duration() - t;
+        if moving
+            && stop.as_ref().is_none_or(|stop| stop.duration() >= rests)
+            && let Some(later) = stop_on_clocks(&state)
+        {
+            return Ok(later);
+        }
+        stop.ok_or_else(none)
+    }
+
+    /// [`Self::stop`] by slowing the clock all of its joints run on, at once or after it has gone
+    /// on for a little: `state` is the one at `t`. `None` where it finds no such stop.
+    fn brake_clocks(
+        &self,
+        robot: &Robot,
+        t: f32,
+        state: &JointState,
+        dynamics: Option<&Dynamics>,
+    ) -> Option<Self> {
+        let n = self.dof;
+        // Nothing moves on the stop's own path: every joint keeps the clock it is on.
+        let mut rest = Self {
+            remaining: None,
+            dof: n,
+            control_points: state.position.repeat(7),
+            knot_interval: 0.0,
+            time_points: linear(4),
+        };
+        Remaining::attach(&mut rest, self, t, &(0..n).collect::<Vec<_>>());
+        let path = clocks::Clocks::new(&rest);
+        let least = braking(robot, state);
+        let mut later = JointState::new(n);
+        WAITS.into_iter().find_map(|wait| {
+            let after = wait * least;
+            rest.at(after, &mut later);
+            let time = braking(robot, &later);
+            if after + OWN_REST * time >= rest.duration() {
+                return None;
+            }
+            let time = f64::from(time);
+            let brake = stop::Brake {
+                robot,
+                path: &path,
+                state: [f64::from(after), 1.0, 0.0],
+            };
+            let slowed = |knot: f32, map: &[f32]| {
+                let mut slowed = rest.clone();
+                let brake = remaining::Brake {
+                    after,
+                    knot,
+                    points: map.to_vec(),
+                };
+                slowed.knot_interval = 0.25 * brake.duration();
+                let clocks = slowed.remaining.as_mut().expect("its joints' clocks");
+                clocks.brake(brake);
+                slowed
+            };
+            let (knot, map) = brake.soonest(time, |knot, map| {
+                let points: Vec<f64> = map.iter().map(|&p| f64::from(p)).collect();
+                let shares = brake.shares(f64::from(knot), &points);
+                knot >= remaining::SHORTEST_KNOT
+                    && shares.iter().flatten().all(|&share| share <= CLOCK_LIMIT)
+                    && dynamics.is_none_or(|dynamics| {
+                        // Most maps past a torque limit are past it at a few samples.
+                        let stop = slowed(knot, map);
+                        let mut passes = [CHECK_SAMPLES / 16, CHECK_SAMPLES].into_iter();
+                        passes.all(|n| stop.over_torque(robot, dynamics, n).is_none())
+                    })
+            })?;
+            // Going on may come to rest sooner yet.
+            Some(slowed(knot, &map)).filter(|stop| stop.duration() < rest.duration())
+        })
     }
 
     /// The trajectory sampled `hz` times per second, from its start to its exact end.
@@ -653,7 +766,8 @@ impl Trajectory {
 
     /// Verifies the trajectory starts from `from` (at rest for `None`), ends at rest, and stays
     /// finite and within the robot's position, velocity, acceleration and jerk limits: exactly for
-    /// uniform timing, at 64 points per time-map span otherwise. Where the robot keeps
+    /// uniform timing, at 64 points per time-map span otherwise, and at 9 between any two knots of
+    /// the clocks and paths where a stop slows joints on clocks of their own. Where the robot keeps
     /// torque limits ([`RobotOptions::torque`](crate::RobotOptions::torque)), every joint's torque
     /// is checked too, by its inverse dynamics at 64 points per time-map span, carrying what the
     /// robot has attached.
@@ -683,7 +797,7 @@ impl Trajectory {
         })?;
         let limits = robot.torque_limits();
         let mut load = vec![0.0f32; n];
-        self.torques(robot, dynamics, |torque| {
+        self.torques(robot, dynamics, CHECK_SAMPLES, |torque| {
             for j in 0..n {
                 let limit = if torque[j] >= 0.0 {
                     limits[j][1]
@@ -699,9 +813,15 @@ impl Trajectory {
         Ok(load)
     }
 
-    /// Calls `each` with the joints' torques at 64 points per time-map span (once where it does
-    /// not move), as long as it returns true.
-    fn torques(&self, robot: &Robot, dynamics: &Dynamics, mut each: impl FnMut(&[f32]) -> bool) {
+    /// Calls `each` with the joints' torques at `samples` points per time-map span (once where it
+    /// does not move), as long as it returns true.
+    fn torques(
+        &self,
+        robot: &Robot,
+        dynamics: &Dynamics,
+        samples: usize,
+        mut each: impl FnMut(&[f32]) -> bool,
+    ) {
         let n = self.dof;
         let (cp, tp, h) = (&self.control_points, &self.time_points, self.knot_interval);
         let mut ws = crate::dynamics::InverseWorkspace::default();
@@ -722,9 +842,8 @@ impl Trajectory {
             };
             if visit(0.) {
                 for span in self.clock_knots().windows(2) {
-                    for k in 1..=CHECK_SAMPLES {
-                        let time =
-                            span[0] + (span[1] - span[0]) * (k as f32 / CHECK_SAMPLES as f32);
+                    for k in 1..=samples {
+                        let time = span[0] + (span[1] - span[0]) * (k as f32 / samples as f32);
                         if !visit(time) {
                             return;
                         }
@@ -742,8 +861,8 @@ impl Trajectory {
         let spans = cp.len() / n - 3;
         let mut out = vec![0.0f32; 3 * n];
         for m in 0..tp.len() - 3 {
-            for sample in 0..=CHECK_SAMPLES {
-                let weights = topp::map_weights(sample as f32 / CHECK_SAMPLES as f32);
+            for sample in 0..=samples {
+                let weights = topp::map_weights(sample as f32 / samples as f32);
                 let s = topp::derivatives(cp, n, h, tp, m, &weights, &mut out);
                 let span = (s.max(0.0) as usize).min(spans - 1);
                 spline::blend(cp, n, span, spline::basis(s - span as f32), &mut q);
@@ -754,6 +873,28 @@ impl Trajectory {
                 }
             }
         }
+    }
+
+    /// The first joint whose torque passes its limits at `samples` points per time-map span, the
+    /// torque, and the limits.
+    fn over_torque(
+        &self,
+        robot: &Robot,
+        dynamics: &Dynamics,
+        samples: usize,
+    ) -> Option<(usize, f32, [f32; 2])> {
+        let limits = robot.torque_limits();
+        let mut over = None;
+        self.torques(robot, dynamics, samples, |torque| {
+            let past = (0..self.dof).find(|&j| {
+                let [lo, hi] = limits[j];
+                // False for NaN too.
+                !(torque[j] <= hi + 1e-3 * hi.abs() && torque[j] >= lo - 1e-3 * lo.abs())
+            });
+            over = past.map(|j| (j, torque[j], limits[j]));
+            over.is_none()
+        });
+        over
     }
 
     /// [`Self::check`] from `start` but for the torques: for a trajectory just timed, which keeps
@@ -885,6 +1026,10 @@ impl Trajectory {
                     "ongoing joints start in motion"
                 );
             }
+            // A source keeps its limits on its own clock, as checked above.
+            if r.slowed() {
+                clocks::Clocks::new(self).check(robot)?;
+            }
         }
         match start {
             None if recording => {}
@@ -985,24 +1130,13 @@ impl Trajectory {
                 }
             }
         }
-        if let Some(dynamics) = robot.cached_dynamics.as_deref().filter(|_| torque) {
-            let limits = robot.torque_limits();
-            let mut over = None;
-            self.torques(robot, dynamics, |torque| {
-                let past = (0..n).find(|&j| {
-                    let [lo, hi] = limits[j];
-                    // False for NaN too.
-                    !(torque[j] <= hi + 1e-3 * hi.abs() && torque[j] >= lo - 1e-3 * lo.abs())
-                });
-                over = past.map(|j| (j, torque[j], limits[j]));
-                over.is_none()
-            });
-            if let Some((j, torque, [lo, hi])) = over {
-                return Err(Error::Unsafe(format!(
-                    "joint '{}' needs torque {torque}, past its limits [{lo}, {hi}]",
-                    robot.joint_names()[j]
-                )));
-            }
+        if let Some(dynamics) = robot.cached_dynamics.as_deref().filter(|_| torque)
+            && let Some((j, torque, [lo, hi])) = self.over_torque(robot, dynamics, CHECK_SAMPLES)
+        {
+            return Err(Error::Unsafe(format!(
+                "joint '{}' needs torque {torque}, past its limits [{lo}, {hi}]",
+                robot.joint_names()[j]
+            )));
         }
         Ok(())
     }
@@ -1143,6 +1277,16 @@ fn stop_map(
     end
 }
 
+/// How long a stop on the joints' own clocks goes on for before it brakes, as shares of the least
+/// time any stop takes from where it is asked for, in the order tried.
+const WAITS: [f32; 9] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1.2, 1.6];
+/// Where the motion comes to rest by itself within this many times the least time any stop takes, no
+/// stop on its clocks is looked for: of 7,762 goes at one there, on a Panda, two Pandas and another
+/// robot of two arms, 225 found one, each to save less than a seventh of the time.
+const OWN_REST: f32 = 1.15;
+/// The most of a limit such a stop may take: [`Trajectory::check`] takes a thousandth past it.
+const CLOCK_LIMIT: f64 = 1.0005;
+
 /// Spans a stop's time map tries: more brake more evenly, closer to a constant deceleration.
 const STOP_SPANS: [usize; 5] = [2, 3, 4, 6, 8];
 const STOP_MAX_SPANS: usize = 8;
@@ -1267,30 +1411,21 @@ fn largest_difference(cp: &[f32], n: usize, j: usize, width: usize, weights: &[f
         .fold(0.0, f32::max)
 }
 
-/// About how long the joint that takes longest takes to brake from `state` by its acceleration and
-/// jerk limits (losing the acceleration it speeds up by, then its speed), and the most of the
-/// velocity and acceleration limits any joint is at there.
-fn braking(robot: &Robot, state: &JointState) -> (f32, [f64; 2]) {
-    let limits = [robot.max_velocity(), robot.max_acceleration()];
-    let most = |x: &[f32], limits: &[f32]| {
-        let shares = x.iter().zip(limits).map(|(x, l)| f64::from((x / l).abs()));
-        shares.fold(0.0, f64::max)
-    };
-    let shares = [
-        most(&state.velocity, limits[0]),
-        most(&state.acceleration, limits[1]),
-    ];
+/// The least time the joint that takes longest takes to come to rest from `state` by its
+/// acceleration and jerk limits: losing the acceleration it gains speed by, then its speed.
+fn braking(robot: &Robot, state: &JointState) -> f32 {
     let time = (0..robot.dof()).map(|j| {
-        let (most, jerk) = (limits[1][j], robot.max_jerk()[j]);
+        let (most, jerk) = (robot.max_acceleration()[j], robot.max_jerk()[j]);
         let (v, a) = (state.velocity[j], state.acceleration[j]);
-        let gaining = if a * v > 0.0 { a.abs() } else { 0.0 };
+        // How fast it gains speed. One that loses it is as far into braking from a greater speed.
+        let gaining = if v < 0.0 { -a } else { a };
         let speed = v.abs() + gaining * gaining / (2.0 * jerk);
         let brake = if speed * jerk < most * most {
             2.0 * (speed / jerk).sqrt()
         } else {
             speed / most + most / jerk
         };
-        gaining / jerk + brake
+        (gaining / jerk + brake).max(a.abs() / jerk)
     });
-    (time.fold(1e-3, f32::max), shares)
+    time.fold(1e-3, f32::max)
 }

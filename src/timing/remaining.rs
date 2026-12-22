@@ -2,50 +2,135 @@
 
 use std::sync::Arc;
 
-use super::{JointState, RANGE_SLACK, Trajectory};
+use super::{JointState, RANGE_SLACK, TimeMap, Trajectory, runs_forward};
 use crate::error::{Result, ensure_input};
 use crate::{Robot, spline};
+
+/// The least time (s) between a brake's knots: ten times what [`super::clocks::Clocks`] takes for
+/// one knot, so the check samples every span of every brake.
+pub(super) const SHORTEST_KNOT: f32 = 1e-6;
+
+/// One step of the way from a trajectory's clock back into a source's.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Step {
+    /// So many seconds later, or earlier where negative, but never before zero.
+    Shift(f32),
+    /// Slowed to rest by [`Trajectory::stop`].
+    Brake(Arc<Brake>),
+}
+
+/// A clock that runs on until `after`, then slows to rest: from there its time is a time map from
+/// seconds to seconds, whose last three points are equal.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Brake {
+    pub(crate) after: f32,
+    pub(crate) knot: f32,
+    pub(crate) points: Vec<f32>,
+}
+
+impl Brake {
+    pub(super) fn map(&self) -> TimeMap<'_> {
+        TimeMap {
+            knot: self.knot,
+            points: &self.points,
+        }
+    }
+
+    /// When it comes to rest.
+    pub(super) fn duration(&self) -> f32 {
+        self.after + self.map().duration()
+    }
+
+    /// Where it is at `t`, with its first and second derivatives.
+    fn at(&self, t: f32) -> (f32, f32, f32) {
+        if t < self.after {
+            return (t, 1., 0.);
+        }
+        if t >= self.duration() {
+            return (self.map().at(f32::INFINITY).0, 0., 0.);
+        }
+        self.map().at(t - self.after)
+    }
+
+    #[cfg(feature = "plan")]
+    /// Bounds on where it is over [lo, hi].
+    fn range(&self, lo: f32, hi: f32) -> [f32; 2] {
+        let least = if lo < self.after { lo } else { f32::INFINITY };
+        let most = if hi < self.after { hi } else { 0. };
+        if hi < self.after {
+            return [least, most];
+        }
+        let map = self
+            .map()
+            .range((lo - self.after).next_down(), (hi - self.after).next_up());
+        let [low, high] = match map {
+            Some((low, high)) => [
+                (low.max(0.) as f32).next_down().max(0.),
+                (high.max(0.) as f32).next_up(),
+            ],
+            None => [self.at(lo).0, self.at(hi).0],
+        };
+        [least.min(low), most.max(high)]
+    }
+
+    /// When it gets to `value`: infinity where it stops short of it.
+    fn inverse(&self, value: f64) -> f64 {
+        let after = f64::from(self.after);
+        match value < after {
+            true => value,
+            false => after + self.map().inverse(value),
+        }
+    }
+}
+
+impl Step {
+    /// Where it takes `t`.
+    fn at(&self, t: f32) -> f32 {
+        match self {
+            Self::Shift(by) => (t + by).max(0.),
+            Self::Brake(brake) => brake.at(t).0.max(0.),
+        }
+    }
+}
 
 /// One still-moving native trajectory retained for a disjoint subset of joints.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RetainedTrack {
     /// Native trajectory (`source.remaining.is_none()`).
     pub(crate) source: Arc<Trajectory>,
-    /// Clock shifts applied in order from the owning trajectory's clock back into `source`'s
-    /// native clock (`u = (u + step).max(0.)`), preserving the exact order of floating-point
-    /// additions across handoffs. Non-negative elapsed offsets come first; at most one trailing
-    /// negative step records a departure delay on `source`'s own joints.
-    pub(crate) steps: Vec<f32>,
+    /// The way from the owning trajectory's clock back into `source`'s native clock, in order,
+    /// preserving the exact order of floating-point additions across handoffs. At most one trailing
+    /// negative shift records a departure delay on `source`'s own joints.
+    pub(crate) steps: Vec<Step>,
     /// Joints driven by `source`. Disjoint across all tracks and `parked`.
     pub(crate) joints: Vec<usize>,
 }
 
-fn eval_steps(steps: &[f32], t: f32) -> f32 {
-    let mut u = if t <= 0. { 0. } else { t };
-    for &step in steps {
-        u = (u + step).max(0.);
-    }
-    u
-}
-
 impl RetainedTrack {
+    /// When it comes to rest: at its source's end, or where a brake on the way there has stopped.
     pub(crate) fn duration(&self) -> f32 {
-        let end = self.source.native_duration();
-        if self.time(0.) >= end {
+        if self.rests(0.) {
             return 0.;
         }
-        if self.time(f32::MAX) < end {
+        if !self.rests(f32::MAX) {
             return f32::INFINITY;
         }
         // Invert the step chain in f64 for an exact starting guess, then verify on the actual f32
         // clock; fall back to bit-level binary search on non-negative f32s for edge cases.
-        let dt = (self.inverse_time(end) as f32).max(0.);
+        let end = f64::from(self.source.native_duration());
+        let mut guess = self.inverse(self.steps.len(), end);
+        for (k, step) in self.steps.iter().enumerate() {
+            if let Step::Brake(brake) = step {
+                guess = guess.min(self.inverse(k, f64::from(brake.duration())));
+            }
+        }
+        let dt = (guess as f32).max(0.);
         if dt.is_finite() {
-            if self.time(dt) >= end {
-                if dt == 0. || self.time(dt.next_down()) < end {
+            if self.rests(dt) {
+                if dt == 0. || !self.rests(dt.next_down()) {
                     return dt;
                 }
-            } else if dt < f32::MAX && self.time(dt.next_up()) >= end {
+            } else if dt < f32::MAX && self.rests(dt.next_up()) {
                 return dt.next_up();
             }
         }
@@ -53,7 +138,7 @@ impl RetainedTrack {
         let mut hi = f32::MAX.to_bits();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.time(f32::from_bits(mid)) >= end {
+            if self.rests(f32::from_bits(mid)) {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -64,31 +149,104 @@ impl RetainedTrack {
 
     #[inline]
     pub(super) fn time(&self, t: f32) -> f32 {
-        eval_steps(&self.steps, t).clamp(0., self.source.native_duration())
+        self.unclamped_time(t)
+            .clamp(0., self.source.native_duration())
     }
 
     fn unclamped_time(&self, t: f32) -> f32 {
-        eval_steps(&self.steps, t)
+        self.steps.iter().fold(t.max(0.), |t, step| step.at(t))
     }
 
-    fn inverse_time(&self, target: f32) -> f64 {
-        let mut need = f64::from(target);
-        for &step in self.steps.iter().rev() {
-            need = (need - f64::from(step)).max(0.);
+    /// Whether it is at rest for good at `t`.
+    fn rests(&self, t: f32) -> bool {
+        let mut t = t.max(0.);
+        for step in &self.steps {
+            if let Step::Brake(brake) = step
+                && t >= brake.duration()
+            {
+                return true;
+            }
+            t = step.at(t);
         }
-        need
+        t >= self.source.native_duration()
+    }
+
+    /// The source's clock at `t`, and how fast it runs, with how fast that changes: 1 and 0 but
+    /// where a brake slows it.
+    fn clock(&self, t: f32) -> [f32; 3] {
+        let mut clock = [t.max(0.), 1., 0.];
+        for step in &self.steps {
+            let [at, rate, bend] = clock;
+            clock = match step {
+                Step::Shift(_) => [step.at(at), rate, bend],
+                Step::Brake(brake) => {
+                    let (at, first, second) = brake.at(at);
+                    let bend = second * rate * rate + first * bend;
+                    [at.max(0.), first * rate, bend]
+                }
+            };
+        }
+        clock[0] = clock[0].clamp(0., self.source.native_duration());
+        clock
+    }
+
+    #[cfg(feature = "plan")]
+    /// The source's clock over [lo, hi]: from no later than its least there to no sooner than its
+    /// greatest. A shift is monotone in f32; a brake's own rounding is not.
+    pub(super) fn range(&self, lo: f32, hi: f32) -> [f32; 2] {
+        let ends =
+            self.steps
+                .iter()
+                .fold([lo, hi].map(|t| t.max(0.)), |[lo, hi], step| match step {
+                    Step::Shift(_) => [step.at(lo), step.at(hi)],
+                    Step::Brake(brake) => brake.range(lo, hi),
+                });
+        ends.map(|t| t.min(self.source.native_duration()))
+    }
+
+    /// When the first `through` steps lead to `target`: infinity where a brake stops short of it.
+    fn inverse(&self, through: usize, target: f64) -> f64 {
+        let back = |need: f64, step: &Step| match step {
+            Step::Shift(by) => (need - f64::from(*by)).max(0.),
+            Step::Brake(brake) => brake.inverse(need),
+        };
+        self.steps[..through].iter().rev().fold(target, back)
+    }
+
+    /// The knots of its brakes and of its source's time map, on the owning trajectory's clock.
+    fn knots(&self) -> impl Iterator<Item = f64> + '_ {
+        let brakes = self.steps.iter().enumerate().filter_map(|(k, step)| {
+            let Step::Brake(brake) = step else {
+                return None;
+            };
+            Some((k, brake.after, brake.map()))
+        });
+        let maps = brakes.chain([(self.steps.len(), 0., self.source.time_map())]);
+        maps.flat_map(move |(through, after, map)| {
+            (0..=map.spans())
+                .map(move |k| self.inverse(through, f64::from(after + k as f32 * map.knot)))
+        })
     }
 
     fn waits_at_start(&self) -> bool {
         let mut u = 0.0f32;
-        for &step in &self.steps {
-            let next = u + step;
-            if next < 0. {
+        for step in &self.steps {
+            if let Step::Shift(by) = step
+                && u + by < 0.
+            {
                 return true;
             }
-            u = next;
+            u = step.at(u);
         }
         false
+    }
+
+    /// Where its joints are at the start of the owning trajectory's clock, for one that rests there.
+    fn park(&self, parked: &mut Vec<(usize, f32)>) {
+        let mut position = vec![0.; self.source.dof];
+        self.source
+            .native_position_into(self.time(0.), &mut position);
+        parked.extend(self.joints.iter().map(|&j| (j, position[j])));
     }
 }
 
@@ -118,6 +276,20 @@ impl Remaining {
         }
     }
 
+    /// Slows every clock.
+    pub(super) fn brake(&mut self, brake: Brake) {
+        let brake = Arc::new(brake);
+        for track in &mut self.tracks {
+            track.steps.insert(0, Step::Brake(Arc::clone(&brake)));
+        }
+    }
+
+    /// Whether a brake slows any of its clocks.
+    pub(super) fn slowed(&self) -> bool {
+        let mut steps = self.tracks.iter().flat_map(|track| &track.steps);
+        steps.any(|step| matches!(step, Step::Brake(_)))
+    }
+
     pub(crate) fn duration(&self) -> f32 {
         self.tracks
             .iter()
@@ -125,7 +297,6 @@ impl Remaining {
             .fold(0.0f32, f32::max)
     }
 
-    #[cfg(feature = "plan")]
     /// Flattens `source` shifted by `elapsed` on `hold` into `target.remaining`, dropping any
     /// retained track that has already come to rest by `t = 0`.
     pub(crate) fn attach(
@@ -151,12 +322,18 @@ impl Remaining {
                 }
             }
         }
+        // A track that rests from the start on is parked where it does.
+        let mut keep = |track: RetainedTrack| match track.rests(0.) {
+            true => track.park(&mut parked),
+            false => tracks.push(track),
+        };
+        let mut resting = vec![];
         if let Some(sr) = &source.remaining {
             let mut per_track: Vec<Vec<usize>> = vec![Vec::new(); sr.tracks.len()];
             let mut own_joints = Vec::new();
             for &j in hold {
                 if let Some(&(_, pos)) = sr.parked.iter().find(|&&(k, _)| k == j) {
-                    parked.push((j, pos));
+                    resting.push((j, pos));
                 } else if let Some(ti) = sr.tracks.iter().position(|tr| tr.joints.contains(&j)) {
                     per_track[ti].push(j);
                 } else {
@@ -169,59 +346,42 @@ impl Remaining {
                 }
                 let mut steps = Vec::with_capacity(tr.steps.len() + usize::from(elapsed != 0.));
                 if elapsed != 0. {
-                    steps.push(elapsed);
+                    steps.push(Step::Shift(elapsed));
                 }
                 steps.extend_from_slice(&tr.steps);
-                if eval_steps(&steps, 0.) >= tr.source.native_duration() {
-                    for j in joints {
-                        parked.push((j, tr.source.native_end_joint(j)));
-                    }
-                } else {
-                    tracks.push(RetainedTrack {
-                        source: Arc::clone(&tr.source),
-                        steps,
-                        joints,
-                    });
-                }
+                keep(RetainedTrack {
+                    source: Arc::clone(&tr.source),
+                    steps,
+                    joints,
+                });
             }
             if !own_joints.is_empty() {
                 let mut steps = Vec::with_capacity(2);
                 if elapsed != 0. {
-                    steps.push(elapsed);
+                    steps.push(Step::Shift(elapsed));
                 }
                 if sr.delay != 0. {
-                    steps.push(-sr.delay);
+                    steps.push(Step::Shift(-sr.delay));
                 }
-                if eval_steps(&steps, 0.) >= source.native_duration() {
-                    for j in own_joints {
-                        parked.push((j, source.native_end_joint(j)));
-                    }
-                } else {
-                    tracks.push(RetainedTrack {
-                        source: Arc::new(source.clone_native()),
-                        steps,
-                        joints: own_joints,
-                    });
-                }
-            }
-        } else if !hold.is_empty() {
-            if elapsed >= source.native_duration() {
-                for &j in hold {
-                    parked.push((j, source.native_end_joint(j)));
-                }
-            } else {
-                let steps = if elapsed != 0. {
-                    vec![elapsed]
-                } else {
-                    Vec::new()
-                };
-                tracks.push(RetainedTrack {
+                keep(RetainedTrack {
                     source: Arc::new(source.clone_native()),
                     steps,
-                    joints: hold.to_vec(),
+                    joints: own_joints,
                 });
             }
+        } else if !hold.is_empty() {
+            let steps = if elapsed != 0. {
+                vec![Step::Shift(elapsed)]
+            } else {
+                Vec::new()
+            };
+            keep(RetainedTrack {
+                source: Arc::new(source.clone_native()),
+                steps,
+                joints: hold.to_vec(),
+            });
         }
+        parked.append(&mut resting);
         target.remaining = Some(Box::new(Self {
             tracks,
             parked,
@@ -235,11 +395,16 @@ impl Remaining {
         let mut tracks = Vec::new();
         let mut parked = Vec::new();
         let mut own_joints = Vec::new();
+        let mut keep = |track: RetainedTrack| match track.rests(0.) {
+            true => track.park(&mut parked),
+            false => tracks.push(track),
+        };
+        let mut resting = vec![];
         if let Some(prev_rem) = previous.remaining.take() {
             let mut per_track: Vec<Vec<usize>> = vec![Vec::new(); prev_rem.tracks.len()];
             for &j in owned {
                 if let Some(&(_, pos)) = prev_rem.parked.iter().find(|&&(k, _)| k == j) {
-                    parked.push((j, pos));
+                    resting.push((j, pos));
                 } else if let Some(ti) =
                     prev_rem.tracks.iter().position(|tr| tr.joints.contains(&j))
                 {
@@ -252,49 +417,28 @@ impl Remaining {
                 if joints.is_empty() {
                     continue;
                 }
-                if tr.unclamped_time(0.) >= tr.source.native_duration() {
-                    for j in joints {
-                        parked.push((j, tr.source.native_end_joint(j)));
-                    }
-                } else {
-                    tracks.push(RetainedTrack {
-                        source: tr.source,
-                        steps: tr.steps,
-                        joints,
-                    });
-                }
+                keep(RetainedTrack { joints, ..tr });
             }
             if !own_joints.is_empty() {
                 let steps = if prev_rem.delay != 0. {
-                    vec![-prev_rem.delay]
+                    vec![Step::Shift(-prev_rem.delay)]
                 } else {
                     Vec::new()
                 };
-                if eval_steps(&steps, 0.) >= previous.native_duration() {
-                    for j in own_joints {
-                        parked.push((j, previous.native_end_joint(j)));
-                    }
-                } else {
-                    tracks.push(RetainedTrack {
-                        source: Arc::new(previous),
-                        steps,
-                        joints: own_joints,
-                    });
-                }
-            }
-        } else if !owned.is_empty() {
-            if previous.native_duration() <= 0. {
-                for &j in owned {
-                    parked.push((j, previous.native_end_joint(j)));
-                }
-            } else {
-                tracks.push(RetainedTrack {
+                keep(RetainedTrack {
                     source: Arc::new(previous),
-                    steps: Vec::new(),
-                    joints: owned.to_vec(),
+                    steps,
+                    joints: own_joints,
                 });
             }
+        } else if !owned.is_empty() {
+            keep(RetainedTrack {
+                source: Arc::new(previous),
+                steps: Vec::new(),
+                joints: owned.to_vec(),
+            });
         }
+        parked.append(&mut resting);
         target.remaining = Some(Box::new(Self {
             tracks,
             parked,
@@ -322,12 +466,23 @@ impl Remaining {
                 ensure_input!(!seen[j], "duplicate ongoing joint {j}");
                 seen[j] = true;
             }
-            for (k, &step) in track.steps.iter().enumerate() {
-                ensure_input!(step.is_finite(), "invalid ongoing time");
-                ensure_input!(
-                    step >= 0. || k + 1 == track.steps.len(),
-                    "invalid ongoing time"
-                );
+            for (k, step) in track.steps.iter().enumerate() {
+                let valid = match step {
+                    Step::Shift(by) => by.is_finite() && (*by >= 0. || k + 1 == track.steps.len()),
+                    Step::Brake(brake) => {
+                        let (points, last) = (&brake.points, brake.points.len().saturating_sub(3));
+                        brake.after >= 0.
+                            && brake.knot >= SHORTEST_KNOT
+                            && points.len() >= 4
+                            && points.iter().all(|p| p.is_finite())
+                            && points[last..].iter().all(|&p| p == points[last])
+                            && runs_forward(points)
+                            && (brake.map().at(0.).0 - brake.after).abs()
+                                <= 1e-5 * (1. + brake.after)
+                            && brake.duration().is_finite()
+                    }
+                };
+                ensure_input!(valid, "invalid ongoing time");
             }
             if check_sources {
                 track.source.check_recording(robot)?;
@@ -364,7 +519,6 @@ impl Remaining {
 }
 
 impl Trajectory {
-    #[cfg(feature = "plan")]
     fn clone_native(&self) -> Self {
         Self {
             dof: self.dof,
@@ -373,13 +527,6 @@ impl Trajectory {
             time_points: self.time_points.clone(),
             remaining: None,
         }
-    }
-
-    #[cfg(feature = "plan")]
-    fn native_end_joint(&self, j: usize) -> f32 {
-        let mut pos = vec![0.; self.dof];
-        self.native_position_into(self.native_duration(), &mut pos);
-        pos[j]
     }
 
     // Merge the time-map knots on the common clock. Sampling each resulting interval keeps
@@ -395,15 +542,8 @@ impl Trajectory {
             }
         }
         if let Some(r) = &self.remaining {
-            for track in &r.tracks {
-                let src = &track.source;
-                for k in 0..=src.time_points.len() - 3 {
-                    let t = track.inverse_time(k as f32 * src.knot_interval) as f32;
-                    if t > 0. && t < end {
-                        knots.push(t);
-                    }
-                }
-            }
+            let all = r.tracks.iter().flat_map(RetainedTrack::knots);
+            knots.extend(all.map(|t| t as f32).filter(|&t| t > 0. && t < end));
         }
         knots.sort_unstable_by(f32::total_cmp);
         knots.dedup();
@@ -525,7 +665,14 @@ impl Trajectory {
         }
     }
 
-    fn native_joints_at_into(&self, t: f32, joints: &[usize], out: &mut JointState) {
+    /// The state of `joints` at `t` of this trajectory's own clock, which itself runs at `rate` and
+    /// changes that by `bend`.
+    fn native_joints_at_into(
+        &self,
+        [t, rate, bend]: [f32; 3],
+        joints: &[usize],
+        out: &mut JointState,
+    ) {
         let n = self.dof;
         let (s, sd, sdd) = self.map_at(t);
         let spans = self.spans();
@@ -534,8 +681,6 @@ impl Trajectory {
         let u = s - span as f32;
         let cp = &self.control_points;
         let w0 = spline::basis(u);
-        let w1 = spline::basis_d1(u);
-        let w2 = spline::basis_d2(u);
         let start = t <= 0. || self.knot_interval <= 0.;
         let end = if start && s <= 1e-3 {
             Some(0)
@@ -552,6 +697,7 @@ impl Trajectory {
                 .all(|row| row == first)
                 .then_some(first)
         });
+        let rates = spline::Rates::at(u);
         for &j in joints {
             let p0 = cp[span * n + j];
             let p1 = cp[(span + 1) * n + j];
@@ -565,11 +711,11 @@ impl Trajectory {
                 let hi = p0.max(p1).max(p2.max(p3));
                 if lo <= hi { raw.clamp(lo, hi) } else { raw }
             };
-            let v = w1[0] * p0 + w1[1] * p1 + w1[2] * p2 + w1[3] * p3;
-            let a = w2[0] * p0 + w2[1] * p1 + w2[2] * p2 + w2[3] * p3;
+            let [v, a] = rates.of([p0, p1, p2, p3]);
             out.position[j] = pos;
-            out.velocity[j] = v * sd;
-            out.acceleration[j] = a * sd * sd + v * sdd;
+            let (velocity, acceleration) = (v * sd, a * sd * sd + v * sdd);
+            out.velocity[j] = velocity * rate;
+            out.acceleration[j] = acceleration * rate * rate + velocity * bend;
         }
     }
 
@@ -579,7 +725,7 @@ impl Trajectory {
         for track in &r.tracks {
             track
                 .source
-                .native_joints_at_into(track.time(t), &track.joints, out);
+                .native_joints_at_into(track.clock(t), &track.joints, out);
         }
         for &(j, pos) in &r.parked {
             out.position[j] = pos;

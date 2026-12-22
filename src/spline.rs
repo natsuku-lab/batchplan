@@ -39,6 +39,37 @@ pub(crate) fn basis_d2(u: f32) -> [f32; 4] {
     [1.0 - u, 3.0 * u - 2.0, 1.0 - 3.0 * u, u]
 }
 
+/// The first two derivatives with respect to `u` at one place of a span, from the differences
+/// between its points, which are exact in f32 where the points lie close: from [`basis_d1`] and
+/// [`basis_d2`] on the points themselves, the rounding of points of 1 rad 10 ms apart is 1e-3
+/// rad/s².
+#[derive(Clone, Copy)]
+pub(crate) struct Rates {
+    first: [f32; 3],
+    second: [f32; 2],
+}
+
+impl Rates {
+    #[inline]
+    pub(crate) fn at(u: f32) -> Self {
+        let v = 1.0 - u;
+        Self {
+            first: [0.5 * v * v, 0.5 + u * v, 0.5 * u * u],
+            second: [v, u],
+        }
+    }
+
+    /// Those of the span of points `p`.
+    #[inline]
+    pub(crate) fn of(self, p: [f32; 4]) -> [f32; 2] {
+        let d = [p[1] - p[0], p[2] - p[1], p[3] - p[2]];
+        [
+            self.first[0] * d[0] + self.first[1] * d[1] + self.first[2] * d[2],
+            self.second[0] * (d[1] - d[0]) + self.second[1] * (d[2] - d[1]),
+        ]
+    }
+}
+
 /// Weights for the third derivative, constant along a span.
 pub(crate) const BASIS_D3: [f32; 4] = [-1.0, 3.0, -3.0, 1.0];
 
@@ -53,6 +84,36 @@ pub(crate) fn sample_u(s: usize, per_span: usize) -> f32 {
 pub(crate) fn blend(cp: &[f32], dof: usize, span: usize, weights: [f32; 4], out: &mut [f32]) {
     for (j, o) in out.iter_mut().enumerate().take(dof) {
         *o = (0..4).map(|i| weights[i] * cp[(span + i) * dof + j]).sum();
+    }
+}
+
+/// Each joint's position, velocity and acceleration at `u` of the span `cp` starts with, which goes
+/// by at `rate` and changes that by `bend`. The spline lies between the least and greatest of the
+/// four points it blends, which rounding can leave: past a joint limit the points touch. Points
+/// that are all NaN leave the position NaN. The outputs are arguments of their own, which tells the
+/// compiler that they do not overlap: as slices of one struct's vectors, sixteen codegen units
+/// left the loop scalar, and 14 joints took 1.9 times as long on an M4 Pro.
+pub(crate) fn state(
+    cp: &[f32],
+    u: f32,
+    [rate, bend]: [f32; 2],
+    position: &mut [f32],
+    velocity: &mut [f32],
+    acceleration: &mut [f32],
+) {
+    let n = position.len();
+    let (basis, rates) = (basis(u), Rates::at(u));
+    let rows = [0, 1, 2, 3].map(|i| &cp[i * n..][..n]);
+    let (velocity, acceleration) = (&mut velocity[..n], &mut acceleration[..n]);
+    for j in 0..n {
+        let p = rows.map(|row| row[j]);
+        let at = basis[0] * p[0] + basis[1] * p[1] + basis[2] * p[2] + basis[3] * p[3];
+        let lo = p[0].min(p[1]).min(p[2].min(p[3]));
+        let hi = p[0].max(p[1]).max(p[2].max(p[3]));
+        position[j] = if lo <= hi { at.clamp(lo, hi) } else { at };
+        let [first, second] = rates.of(p);
+        velocity[j] = first * rate;
+        acceleration[j] = second * rate * rate + first * bend;
     }
 }
 

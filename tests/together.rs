@@ -2,9 +2,11 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
+use batchplan::rng::Rng;
 use batchplan::{
-    Device, Goal, Hand, JointState, Obstacle, PlanFailure, PlanOptions, PlanProblem, Robot, Stop,
-    Timing, Trajectory, World, WorldId, Worlds,
+    Device, Error, FollowStatus, Follower, FollowerOptions, Goal, Hand, JointState, Keeps,
+    Obstacle, PlanFailure, PlanOptions, PlanProblem, Robot, Stop, Timing, Trajectory, World,
+    WorldId, Worlds,
 };
 
 /// Joint-space arc length measured independently from positions along the trajectory.
@@ -732,4 +734,167 @@ fn a_stop_where_another_hand_starts_is_reached_once_that_hand_has_left() {
             "a leg the caller gives is the one the cart takes"
         );
     }
+}
+
+/// Two arms stop before they brake for their goals, on one clock or each on its own, along the
+/// motion they were checked on: every joint is where the plan had it at one and the same time, so
+/// the arms meet in no configuration the plan does not go through.
+#[test]
+fn two_arms_stop_together_along_their_checked_motion() {
+    let robot = common::two_pandas().unwrap();
+    let n = robot.dof();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let mut rng = Rng::new(5);
+    let mut free = vec![];
+    while free.len() < 160 {
+        let (low, high) = (robot.lower(), robot.upper());
+        let q: Vec<f32> = robot
+            .default_q()
+            .iter()
+            .zip(low.iter().zip(high))
+            .map(|(q, (lo, hi))| (q + 0.3 * rng.range(-1.0, 1.0) * (hi - lo)).clamp(*lo, *hi))
+            .collect();
+        let contacts = device.contacts(&worlds, &[WorldId(0)], &q, 0.01, &[]);
+        if contacts.unwrap()[0].is_empty() {
+            free.push(q);
+        }
+    }
+    let pairs = free.as_chunks::<2>().0.iter();
+    let problems: Vec<_> = pairs
+        .map(|pair| PlanProblem::new(&pair[0][..], pair[1].clone()))
+        .collect();
+    let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
+    // On one clock, and on a clock each.
+    let (mut motions, mut asked, mut refused) = ([0; 2], [0; 2], [0; 2]);
+    let (mut hasty, mut reanchored) = (0, 0);
+    let (mut state, mut at) = (JointState::new(n), JointState::new(n));
+    for plan in (0..problems.len()).filter_map(|i| plans.at(i).ok()) {
+        let timed = || Trajectory::time(&robot, plan.path, &Timing::default()).unwrap();
+        let motion = plan.trajectory.cloned().unwrap_or_else(timed);
+        let mut json = serde_json::to_value(&motion).unwrap();
+        let clocks = usize::from(json.get("remaining").is_some());
+        motions[clocks] += 1;
+        if clocks == 1 {
+            // Brought from rest to rest 0.4 s on within nanoseconds, before a sample can see it.
+            let brake =
+                serde_json::json!({"after": 0, "knot": 1e-9, "points": [0, 0, 0, 0.4, 0.4, 0.4]});
+            for track in json["remaining"]["tracks"].as_array_mut().unwrap() {
+                let steps = track["steps"].as_array_mut().unwrap();
+                steps.insert(0, serde_json::json!({ "Brake": brake }));
+            }
+            let leap: Trajectory = serde_json::from_value(json).unwrap();
+            assert!(leap.check(&robot, None).is_err());
+            // A follower whose robot was held back replans to where such a motion ends, which its
+            // control points do not say.
+            let options = FollowerOptions {
+                keeps: Keeps::Goal,
+                ..FollowerOptions::default()
+            };
+            let mut follower =
+                Follower::try_new(&robot, WorldId(0), motion.clone(), 0.0, options).unwrap();
+            motion.at(0.0, &mut state);
+            let late = 0.5 * motion.duration();
+            let tick = follower.tick(&device, &worlds, late, Some(&state)).unwrap();
+            if matches!(tick.status, FollowStatus::Reanchored { .. }) {
+                reanchored += 1;
+                let ends = follower.trajectory().end();
+                let off = ends.iter().zip(motion.end()).map(|(a, b)| (a - b).abs());
+                assert!(off.fold(0.0, f32::max) < 1e-4, "replanned to {ends:?}");
+            }
+        }
+        for k in 1..=12 {
+            let t = 0.05 * k as f32 * motion.duration();
+            motion.at(t, &mut state);
+            asked[clocks] += 1;
+            let Ok(stop) = motion.stop(&robot, t) else {
+                refused[clocks] += 1;
+                continue;
+            };
+            stop.check(&robot, Some(&state)).unwrap();
+            // An even brake, which only one clock has, may rest later, having travelled less.
+            assert!(clocks == 0 || stop.duration() < motion.duration() - t);
+            let mut apart = |stop: &Trajectory, time: f32, on: f32| {
+                stop.at(time, &mut state);
+                motion.at(on, &mut at);
+                let pairs = state.position.iter().zip(&at.position);
+                pairs.map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+            };
+            let mut along = |stop: &Trajectory, mut on: f32| {
+                for sample in 1..=16 {
+                    let time = stop.duration() * sample as f32 / 16.0;
+                    // The motion's time where the stop is by now, no sooner than the last one: a
+                    // stop may run a little ahead of the motion before it brakes.
+                    let (mut before, mut after) = (on, on + 1.2 * stop.duration() / 16.0);
+                    for _ in 0..40 {
+                        let third = (after - before) / 3.0;
+                        if apart(stop, time, before + third) < apart(stop, time, after - third) {
+                            after -= third;
+                        } else {
+                            before += third;
+                        }
+                    }
+                    on = before;
+                    let off = apart(stop, time, on);
+                    assert!(
+                        off < 1e-4,
+                        "{off} rad off the motion {time} s into a stop at {t} s"
+                    );
+                }
+            };
+            along(&stop, t);
+            // The velocity and acceleration it gives a controller are its motion's.
+            for sample in 1..16 {
+                let (time, step) = (stop.duration() * sample as f32 / 16.0, 2e-3);
+                stop.at(time - step, &mut state);
+                stop.at(time + step, &mut at);
+                let (before, after) = (state.clone(), at.clone());
+                stop.at(time, &mut state);
+                for j in 0..n {
+                    let rate = |a: &[f32], b: &[f32]| (b[j] - a[j]) / (2.0 * step);
+                    let velocity = rate(&before.position, &after.position);
+                    let acceleration = rate(&before.velocity, &after.velocity);
+                    assert!((state.velocity[j] - velocity).abs() < 1e-3);
+                    // The jerk may jump within the step.
+                    let most = 1.1 * robot.max_jerk()[j] * step;
+                    assert!((state.acceleration[j] - acceleration).abs() < most);
+                }
+            }
+            if k % 4 != 0 {
+                continue;
+            }
+            // One that brakes at once from the same state is refused: its sources keep their
+            // limits, but not on such a clock.
+            motion.at(t, &mut state);
+            let mut json = serde_json::to_value(&stop).unwrap();
+            for track in json
+                .pointer_mut("/remaining/tracks")
+                .map_or(&mut vec![], |t| t.as_array_mut().expect("a list of clocks"))
+            {
+                let points = track.pointer_mut("/steps/0/Brake/points").unwrap();
+                let points = points.as_array_mut().unwrap();
+                let rests = points[3].clone();
+                points[3..].fill(rests);
+                hasty += 1;
+            }
+            let sudden: Trajectory = serde_json::from_value(json).unwrap();
+            if sudden != stop {
+                let refused = sudden.check(&robot, Some(&state));
+                assert!(matches!(refused, Err(Error::Unsafe(_))), "{refused:?}");
+            }
+            // A stop is stopped as any motion is.
+            let early = 0.1 * stop.duration();
+            stop.at(early, &mut state);
+            if let Ok(sooner) = stop.stop(&robot, early) {
+                sooner.check(&robot, Some(&state)).unwrap();
+            }
+        }
+    }
+    assert!(motions.iter().all(|&m| m >= 5), "motions {motions:?}");
+    assert!(hasty >= 10, "only {hasty} clocks braked at once");
+    assert!(reanchored >= 5, "only {reanchored} motions replanned");
+    assert!(
+        (0..2).all(|clocks| 25 * refused[clocks] <= asked[clocks]),
+        "{refused:?} of {asked:?} stops refused"
+    );
 }
