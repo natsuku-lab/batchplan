@@ -174,9 +174,62 @@ fn carry(
 
 Spheres approximate the links. `MeshModel::try_new(&robot)` loads each link's collision meshes, and `clearance(&worlds, &item_world, &q)` measures configurations' world and self clearance on them with exact distances, as MoveIt checks a scene with FCL. It runs on the CPU: check finished trajectories with it, not a search. Meshes are surfaces, so a link wholly inside a closed mesh does not touch it; against a distance grid, a link's clearance is the grid's distance at points within 5 mm of its surface, less 5 mm.
 
+A plan that touches an obstacle on the meshes can be planned again with more clearance. Check the
+start and the goal first: where one of them touches, no path between them clears the meshes.
+
 ```rust,no_run
 use batchplan::glam::Vec3;
-use batchplan::{Error, MeshModel, Obstacle, Robot, RobotOptions, World, WorldId};
+use batchplan::{
+    Device, Error, MeshModel, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, Timing,
+    Trajectory, World, WorldId, Worlds,
+};
+
+/// Whether every one of the configurations `q` is clear in `world` on the meshes.
+fn clear(
+    meshes: &MeshModel,
+    worlds: &Worlds,
+    world: WorldId,
+    q: &[f32],
+    dof: usize,
+) -> Result<bool, Error> {
+    let near = meshes.clearance(worlds, &vec![world; q.len() / dof], q)?;
+    Ok(near.iter().all(|c| c.world > 0.0 && c.self_collision > 0.0))
+}
+
+/// A motion from `start` to `goal` that is clear on the meshes; `None` where four plans find none.
+fn plan_on_meshes(
+    device: &Device,
+    meshes: &MeshModel,
+    worlds: &Worlds,
+    start: &[f32],
+    goal: &[f32],
+) -> Result<Option<Trajectory>, Error> {
+    let robot = device.robot();
+    let world = WorldId(0);
+    if !clear(meshes, worlds, world, &[start, goal].concat(), robot.dof())? {
+        return Ok(None);
+    }
+    let problem = PlanProblem::new(start.to_vec(), goal.to_vec());
+    for round in 1..=4u8 {
+        let mut options = PlanOptions {
+            rng_seed: round.into(),
+            ..Default::default()
+        };
+        options.clearance *= f32::from(round);
+        let plans = batchplan::plan(device, worlds, std::slice::from_ref(&problem), &options)?;
+        let Ok(plan) = plans.at(0) else { continue };
+        let motion = match plan.trajectory {
+            Some(motion) => motion.clone(),
+            None => Trajectory::time(robot, plan.path, &Timing::default())?,
+        };
+        // 32 samples a span: at 100 Hz a few grazes pass between the samples.
+        let q = motion.sample(32.0 / motion.knot_interval)?.positions;
+        if clear(meshes, worlds, world, &q, robot.dof())? {
+            return Ok(Some(motion));
+        }
+    }
+    Ok(None)
+}
 
 fn main() -> Result<(), Error> {
     let robot = Robot::load(
@@ -184,17 +237,31 @@ fn main() -> Result<(), Error> {
         &RobotOptions::default(),
     )?;
     let meshes = MeshModel::try_new(&robot)?;
+    let device = Device::cpu(&robot)?;
     let wall = Obstacle::cuboid(Vec3::new(1.0, 0.0, 0.4), Vec3::new(0.02, 0.5, 0.4));
-    let worlds = vec![World::new(vec![wall])];
-    let q = robot.default_q().to_vec(); // one configuration; pass a trajectory's samples to check it all
-    let clear = meshes.clearance(&worlds, &[WorldId(0)], &q)?[0];
+    let worlds = device.upload(&[World::new(vec![wall])])?;
+    let start = robot.default_q();
+    let mut goal = start.to_vec();
+    goal[0] += 1.0;
+
+    let near = meshes.clearance(&worlds, &[WorldId(0)], start)?[0];
     println!(
-        "{:.3} m from the wall, {:.3} m between links",
-        clear.world, clear.self_collision
+        "start: {:.3} m from the wall, {:.3} m between links",
+        near.world, near.self_collision
     );
+    match plan_on_meshes(&device, &meshes, &worlds, start, &goal)? {
+        Some(motion) => println!("clear on the meshes, {:.2} s", motion.duration()),
+        None => println!("no plan clears the meshes"),
+    }
     Ok(())
 }
 ```
+
+On the benchmark's Panda problems most of the plans that touch have a start or goal that does, and
+one more plan at twice the clearance clears most of the others
+([measured](benchmarks.md#spheres-and-meshes)). `PlanOptions::clearance` is kept from the world
+alone: where two of the robot's own links touch, only the new `rng_seed` can help. The check takes
+far longer than the plan, so make it on the motions you will run.
 
 ## Devices
 
