@@ -442,9 +442,11 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
 }
 
 /// A join's blends keep both hands on what they hold: eight carries that zigzag across the
-/// block's near side, turning the bar each way, joined 30 cm wide. Holding nothing, the blends
-/// pull the right hand a centimeter off the bar (11.9 mm on the M4 Pro); holding it, the joins
-/// still blend, and the right hand keeps its grasp. A blend is checked at the join's resolution,
+/// block's near side, turning the bar each way, joined 30 cm wide, planned at four seeds. Holding
+/// nothing, the blends pull the right hand off the bar, how far turning on which of IK's equally
+/// clear solutions each carry ends at: 2.1 to 13 mm over 32 seeds, 6 mm or more at three quarters
+/// of them, on the M4 Pro and the Ryzen (2026-12-22). Holding it, the joins still blend, and the
+/// right hand keeps its grasp at every seed. A blend is checked at the join's resolution,
 /// as a plan's spline is, and between checks it strays past a pin's floors (2 mm, 0.02 rad) by a
 /// hair: at 1 kHz to 2.44 mm and 0.0144 rad on the Ryzen and 1.93 mm on the M4 Pro (2026-11-27),
 /// so the bound here is one and a half floors.
@@ -464,33 +466,13 @@ fn joins_keep_both_hands_on_what_they_hold() {
         (Vec3::new(0.0, 0.15, 0.1), 0.5),
         (Vec3::ZERO, 0.0),
     ];
-    let mut from = holding_at(&device, &worlds, LOW, robot.default_q());
-    let mut paths = vec![];
-    for (at, yaw) in stops {
-        let carry = PlanProblem {
-            holding: vec![bar()],
-            ..PlanProblem::new(
-                from.clone(),
-                Goal::Poses(vec![Some(left_at(LOW + at, yaw)), None]),
-            )
-        };
-        let planned = batchplan::plan(&device, &worlds, &[carry], &PlanOptions::default());
-        let path = planned
-            .unwrap()
-            .at(0)
-            .expect("the carry plans")
-            .path
-            .to_vec();
-        from = path[path.len() - n..].to_vec();
-        paths.push(path);
-    }
     // The farthest the right hand strays from its grasp over the joined motion, in meters and
     // radians, and how many joins blend.
-    let joined = |holding: Vec<Held>| {
+    let joined = |paths: &[Vec<f32>], holding: Vec<Held>| {
         let sequence = Sequence {
             world: WorldId(0),
             blends: vec![0.3; paths.len() - 1],
-            paths: paths.clone(),
+            paths: paths.to_vec(),
             constraints: vec![],
             holding,
         };
@@ -502,19 +484,46 @@ fn joins_keep_both_hands_on_what_they_hold() {
         });
         (away, turned, joined.blends.iter().flatten().count())
     };
-    let (free, _, _) = joined(vec![]);
+    let mut farthest = 0.0f32;
+    for rng_seed in 0..4 {
+        let o = PlanOptions {
+            rng_seed,
+            ..PlanOptions::default()
+        };
+        let mut from = holding_at(&device, &worlds, LOW, robot.default_q());
+        let mut paths = vec![];
+        for (at, yaw) in stops {
+            let carry = PlanProblem {
+                holding: vec![bar()],
+                ..PlanProblem::new(
+                    from.clone(),
+                    Goal::Poses(vec![Some(left_at(LOW + at, yaw)), None]),
+                )
+            };
+            let planned = batchplan::plan(&device, &worlds, &[carry], &o).unwrap();
+            let path = planned.at(0).expect("the carry plans").path.to_vec();
+            from = path[path.len() - n..].to_vec();
+            paths.push(path);
+        }
+        let (free, _, _) = joined(&paths, vec![]);
+        farthest = farthest.max(free);
+        let (away, turned, blended) = joined(&paths, vec![bar()]);
+        assert!(
+            away <= 3e-3 && turned <= 0.03,
+            "seed {rng_seed}: holding the bar, the right hand strays {:.2} mm and {turned:.4} rad \
+             from its grasp",
+            away * 1e3
+        );
+        assert!(
+            blended > 0,
+            "seed {rng_seed}: holding the bar, no join blends"
+        );
+    }
     assert!(
-        free > 4e-3,
+        farthest > 4e-3,
         "holding nothing, the blends pull the right hand {:.2} mm off the bar: not past its pin",
-        free * 1e3
+        farthest * 1e3
     );
-    let (away, turned, blended) = joined(vec![bar()]);
-    assert!(
-        away <= 3e-3 && turned <= 0.03,
-        "holding the bar, the right hand strays {:.2} mm and {turned:.4} rad from its grasp",
-        away * 1e3
-    );
-    assert!(blended > 0, "holding the bar, no join blends");
 }
 
 /// A follower holding the bar with both hands keeps them on it as a constraint of its replans: a
