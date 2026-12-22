@@ -18,10 +18,9 @@ use crate::edges::{self, Deferred, EdgeQuery, Keep, Search};
 use crate::error::Result;
 use crate::interior::{self, Block, Motion, REACH, Slope};
 use crate::robot::Robot;
-use crate::spline;
 use crate::timing::{self, Timing, Trajectory};
 use crate::trajopt::{Goal, PlanProblem, PlanResult, PlanSettings, SPLINE_MARGIN};
-use crate::{held, together, topp};
+use crate::{held, spline, together, topp};
 
 /// How much longer the knot interval is than the shortest, which leaves the motion room to brake:
 /// of the stops asked for in the first 56% of 327 Panda plans of the benchmark's problems 4.5% were
@@ -284,7 +283,7 @@ fn place(robot: &Robot, path: &[f32], timed: &Trajectory) -> Option<Trajectory> 
             0.0,
             /* margin */ false,
         );
-    keeps.then(|| Trajectory {
+    keeps.then_some(Trajectory {
         remaining: None,
         dof: n,
         control_points: cp,
@@ -429,7 +428,10 @@ impl Motion for Placed<'_> {
         let n = self.line.n;
         let along = |k: usize| match k.checked_sub(3) {
             None => 0.0,
-            Some(i) => *unknowns.get(i).unwrap_or(&self.line.length()),
+            Some(i) => unknowns
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| self.line.length()),
         };
         let mut c = vec![0.0; self.points * n];
         let mut d = c.clone();

@@ -24,14 +24,13 @@ use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::ik::{self, HandResidual, IkProblem, IkResult, IkSettings, Missing, Seeds, Verdict};
-use crate::placing;
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, Priority, RrtOptions, RrtProblem, Sampling};
 use crate::shortcut::{self, ShortcutOptions, Simplify};
-use crate::spline;
 use crate::timing::{JointState, Trajectory};
 use crate::types::{Hand, JointPaths, Pose, StartMotion, WorldId};
+use crate::{placing, spline};
 
 /// How [`plan`] searches, shortens, fits and optimizes paths.
 #[derive(Clone, Copy, Debug)]
