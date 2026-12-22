@@ -518,6 +518,8 @@ cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 
 
 Without clearance, paths pull taut against the spheres: the shortest, but 4 in 10 problems end with a path that touches the meshes. Below 1 cm in shortcuts, paths get no shorter but graze the meshes more often. A clearance costs 16–20% of planning throughput, and its width little: the runs that keep one are within 5% of each other.
 
+Of the default options' 2,546 solved plans, 131 touch the meshes, and in 77 of those the start or the goal itself does. Of the other 54, planning again with twice the clearance and another `rng_seed` clears 39, and two more plans, with three and four times it, clear 45 in all. Checking the plans took several hundred times as long as planning them, so `plan` leaves the check to its caller ([how](robots.md#checking-against-meshes)). (b1fa21fa, one run, 2026-12-21, M4 Pro's CPU device at a load of 75 to 140; a probe that is not among the examples.)
+
 Spheres fitted to the meshes (`--spheres fitted`) cover them completely, but their 3 cm overhang puts most of these tight scenes' starts or goals in collision: 40% of the problems have free ends on them.
 
 ## Fitting collision spheres
