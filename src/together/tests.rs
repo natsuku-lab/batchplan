@@ -817,8 +817,17 @@ fn ongoing_chain_stays_flat_and_prunes_finished_tracks() {
     let mut current = Trajectory::time(&r, first.at(0).unwrap().path, &Default::default()).unwrap();
     let mut state = JointState::new(n);
     // Chain 18 alternating ongoing moves across three carts so older legs finish along the way.
+    // Every fourth starts as the motion before it is being stopped.
+    let mut slowed = 0;
     for step in 1..18 {
         let arm = step % 3;
+        if step % 4 == 0 {
+            let began = 0.3 * current.duration();
+            current.at(began, &mut state);
+            current = current.stop(&r, began).expect("the carts can stop");
+            current.check(&r, Some(&state)).unwrap();
+            slowed += 1;
+        }
         let elapsed = (current.duration() * 0.45).min(current.duration());
         current.at(elapsed, &mut state);
         start.clone_from(&state.position);
@@ -873,8 +882,29 @@ fn ongoing_chain_stays_flat_and_prunes_finished_tracks() {
             t.position_into(time, &mut pos_only);
             assert_eq!(pos_only, check_state.position);
         }
+        // The bounds a sweep takes hold over any stretch, a braked clock's included.
+        let (mut most, mut scratch) = (vec![0.0f64; n], vec![0.0f64; n]);
+        for k in 0..60 {
+            let from = t.duration() * k as f32 / 60.;
+            let to = from + t.duration() * (1 + k % 5) as f32 / 40.;
+            let middle = 0.5 * (from + to);
+            t.travel_from_mid(from, middle, to, &mut most, &mut scratch);
+            t.position_into(middle, &mut pos_only);
+            for i in 0..=32 {
+                t.at(from + (to - from) * i as f32 / 32., &mut check_state);
+                for j in 0..n {
+                    let moved = f64::from((check_state.position[j] - pos_only[j]).abs());
+                    assert!(
+                        moved <= most[j] + 1e-7,
+                        "{moved} m past a bound of {} m",
+                        most[j]
+                    );
+                }
+            }
+        }
         current = t;
     }
+    assert!(slowed >= 4, "only {slowed} motions were being stopped");
 }
 
 #[test]

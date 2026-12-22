@@ -82,6 +82,8 @@ set `PlanProblem.ongoing` to its previous trajectory and elapsed seconds. List i
 `hold` and copy their current positions into both endpoints. The returned trajectory preserves
 those joints on the original clock, including velocity and acceleration, then holds them at rest.
 Use that trajectory directly: the geometric `path` alone carries no retained clock.
+`Trajectory::stop` slows arms on clocks of their own as one, along the motion that was checked, and
+a stop can be `ongoing` as any motion can.
 
 ### Stops
 

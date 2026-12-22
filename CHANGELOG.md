@@ -34,6 +34,15 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   way along is found in 50 µs rather than 543 µs on an M4 Pro. Where no quicker stop is found, as
   where one would break a robot's torque limits, it brakes evenly as before. A `Follower` stops so
   too, and evenly where only that stays clear.
+- `Trajectory::stop` stops two arms planned together. Arms on clocks of their own, which it always
+  refused while they moved, slow as one, through the configurations they were checked at. Where
+  braking at once would break a limit, as while a motion gathers speed, a stop goes on for a moment
+  first. Of the stops asked for at even times over the first four fifths of two Pandas' plans, 3%
+  are refused rather than 19%, and none that it returns fails its own `check`, where 9% did. Such a
+  stop's motion is not in `control_points`: read it with `at` or `sample`.
+- `Trajectory::at` takes 31 ns rather than 52 ns for a Panda and 37 ns rather than 54 ns for two on
+  an M4 Pro. Its velocities and accelerations differ from the last release's by rounding: on paths
+  with a point every 10 ms the accelerations were up to about 1e-3 rad/s² off.
 - The CPU device solves IK and optimizes trajectories eight configurations at a time. On every
   thread of an M4 Pro and of a Ryzen AI Max+ 395, IK for 1,000 Panda targets with collision spheres
   takes 14.9 ms rather than 36.1 ms and 8.7 ms rather than 31.4 ms, and 256 plans past a ball with 4

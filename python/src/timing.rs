@@ -236,7 +236,10 @@ impl JointTrajectory {
 /// equal, and the time map that runs along it. A trajectory from a moving start (`start`) starts
 /// with the motion its first control points encode; a controlled stop
 /// (`Trajectory.stop`) starts partway along its path and comes to rest before its end.
-/// `Trajectory.check` verifies one before it runs.
+/// `Trajectory.check` verifies one before it runs. Joints can run on clocks of their own, in a plan
+/// of several arms, around an ongoing motion and in a stop that goes on for a moment before it
+/// brakes: `control_points` and `time_points` then hold the motion of the other joints alone, so
+/// read such a trajectory with `at` or `sample`.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct Trajectory(pub(crate) batchplan::Trajectory);
 
@@ -336,7 +339,9 @@ impl Trajectory {
 
     /// This trajectory from time `t` on, braking to rest along its path: a controlled stop, for
     /// when the motion must not go on. It starts in exactly the state at `t`; verify it with
-    /// `check` from that state. Raises `UnsafeError` if no such stop ends before the path does.
+    /// `check` from that state. Joints on clocks of their own, as arms planned together can be,
+    /// slow as one, so they pass through the configurations they were checked at. Raises
+    /// `UnsafeError` if it finds none that ends before this trajectory comes to rest anyway.
     fn stop(&self, py: Python<'_>, robot: &Robot, t: f32) -> PyResult<Self> {
         py.detach(|| self.0.stop(&robot.0, t)).or_raise().map(Self)
     }

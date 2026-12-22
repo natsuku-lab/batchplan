@@ -1,6 +1,6 @@
 //! Bounds on joint displacement over the composed trajectory.
 
-use super::Trajectory;
+use super::{TimeMap, Trajectory};
 
 /// On [l, r] the quadratic derivative of a cubic is inside the convex hull of its three
 /// restricted Bezier controls. Restricting matters near a rest where two differences vanish.
@@ -12,6 +12,48 @@ fn derivative_bound(p: [f64; 4], l: f64, r: f64) -> f64 {
     let first = d(l);
     let middle = first + (r - l) * ((1. - l) * (b - a) + l * (c - b));
     first.abs().max(middle.abs()).max(d(r).abs())
+}
+
+impl TimeMap<'_> {
+    /// Range of its value on a time interval, and `None` where it does not move there. On each of
+    /// its spans its derivative is a quadratic Bezier curve inside the hull of three first
+    /// differences. This encloses reversals too, including those within the tolerance of a
+    /// deserialized time map.
+    pub(super) fn range(&self, lo: f32, hi: f32) -> Option<(f64, f64)> {
+        if hi <= 0. || lo >= self.duration() || self.knot == 0. {
+            return None;
+        }
+        let maps = self.spans();
+        let x = |t: f32| {
+            if t >= self.duration() {
+                maps as f64
+            } else {
+                f64::from((t / self.knot).clamp(0., maps as f32))
+            }
+        };
+        let (a, b) = (x(lo), x(hi));
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for k in (a as usize).min(maps - 1)..=(b as usize).min(maps - 1) {
+            let l = (a - k as f64).max(0.);
+            let r = (b - k as f64).min(1.);
+            let p = |i: usize| f64::from(self.points[k + i]);
+            let u = 0.5 * (l + r);
+            let v = 1. - u;
+            let value = (v * v * v * p(0)
+                + (3. * u * u * u - 6. * u * u + 4.) * p(1)
+                + (-3. * u * u * u + 3. * u * u + 3. * u + 1.) * p(2)
+                + u * u * u * p(3))
+                / 6.;
+            let derivative = derivative_bound([p(0), p(1), p(2), p(3)], l, r);
+            // Basis evaluation and four f32 products and sums on a unit span.
+            let rounding =
+                32. * f64::from(f32::EPSILON) * (0..4).map(|i| p(i).abs()).fold(0., f64::max);
+            let radius = 0.5 * (r - l) * derivative + rounding;
+            low = low.min(value - radius);
+            high = high.max(value + radius);
+        }
+        Some((low, high))
+    }
 }
 
 impl Trajectory {
@@ -42,42 +84,9 @@ impl Trajectory {
         }
     }
 
-    /// Range of the path parameter on a time interval. On each time-map span its derivative
-    /// is a quadratic Bezier curve inside the hull of three first differences. This encloses
-    /// reversals too, including those within the tolerance of a deserialized time map.
+    /// Range of the path parameter on a time interval.
     fn parameter_range(&self, lo: f32, hi: f32) -> Option<(f64, f64)> {
-        if hi <= 0. || lo >= self.native_duration() || self.knot_interval == 0. {
-            return None;
-        }
-        let maps = self.time_points.len() - 3;
-        let x = |t: f32| {
-            if t >= self.native_duration() {
-                maps as f64
-            } else {
-                f64::from((t / self.knot_interval).clamp(0., maps as f32))
-            }
-        };
-        let (a, b) = (x(lo), x(hi));
-        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-        for k in (a as usize).min(maps - 1)..=(b as usize).min(maps - 1) {
-            let l = (a - k as f64).max(0.);
-            let r = (b - k as f64).min(1.);
-            let p = |i: usize| f64::from(self.time_points[k + i]);
-            let u = 0.5 * (l + r);
-            let v = 1. - u;
-            let value = (v * v * v * p(0)
-                + (3. * u * u * u - 6. * u * u + 4.) * p(1)
-                + (-3. * u * u * u + 3. * u * u + 3. * u + 1.) * p(2)
-                + u * u * u * p(3))
-                / 6.;
-            let derivative = derivative_bound([p(0), p(1), p(2), p(3)], l, r);
-            // Basis evaluation and four f32 products and sums on a unit span.
-            let rounding =
-                32. * f64::from(f32::EPSILON) * (0..4).map(|i| p(i).abs()).fold(0., f64::max);
-            let radius = 0.5 * (r - l) * derivative + rounding;
-            low = low.min(value - radius);
-            high = high.max(value + radius);
-        }
+        let (low, high) = self.time_map().range(lo, hi)?;
         Some((low.max(0.), high.min(self.spans() as f64)))
     }
 
@@ -151,14 +160,10 @@ impl Trajectory {
         self.native_travel_bounds_all(lo - delay, hi - delay, out);
         if let Some(r) = &self.remaining {
             for track in &r.tracks {
-                // Every clock step is monotonically non-decreasing in f32, so
-                // [track.time(lo), track.time(hi)] encloses track.time(t) for every t in [lo, hi].
-                track.source.native_travel_bounds_joints(
-                    track.time(lo),
-                    track.time(hi),
-                    &track.joints,
-                    out,
-                );
+                let [lo, hi] = track.range(lo, hi);
+                track
+                    .source
+                    .native_travel_bounds_joints(lo, hi, &track.joints, out);
             }
             for &(j, _) in &r.parked {
                 out[j] = 0.;

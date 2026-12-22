@@ -435,6 +435,19 @@ Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 sta
 cargo run --release --example timing
 ```
 
+### Two arms
+
+Arms planned together mostly share one clock, on paths with a control point every 10 ms; in one plan in twelve here each arm keeps a clock of its own. 200 problems for two Pandas between random free configurations, each planned motion stopped at 24 even times (a probe that is not among the examples), against `73cb99ef`. **Runs:** 2026-12-22, one unit, one thread, M4 Pro at a load of 5 to 10; the refusals are counts, which the load does not change.
+
+| | Refused in the first four fifths | Refused in the last | Mean, 99th percentile | Fail their own `check` |
+|---|---:|---:|---:|---:|
+| One clock (184 motions), `73cb99ef` | 427 of 3,680 | 497 of 736 | 476, 2,056 µs | 293 |
+| One clock, with it | 109 of 3,680 | 450 of 736 | 356, 1,904 µs | 0 |
+| A clock each (16 motions), `73cb99ef` | 320 of 320 | 64 of 64 | | |
+| A clock each, with it | 1 of 320 | 10 of 64 | 589, 3,528 µs | 0 |
+
+Of the 110 still refused in the first four fifths, 84 are asked for where the motion comes to rest by itself within 15% of the least time any stop takes. A Panda's stops take as long as before, 108 µs on average, and its 233 refusals of 4,800 are 224.
+
 ## Planning for time
 
 `PlanOptions::timed` has the planner time its paths itself, on control points placed where the motion passes them at even times ([planning](planning.md#quicker-motions-optional)). `examples/benchmark.rs` plans the 2,600 problems, whose motions it checks as it does without the option: 97.9% of the problems are solved either way (97.8% with an optimized seed). **Runs:** three alternating rounds on each CPU device, 2026-12-21, the best of each; load 3.6 to 20 on the Ryzen (balanced power profile) and 10 to 40 on the M4 Pro, the runs' own threads and a build beside them included. The rows with `seeds: 1` are from three rounds of the build that optimizes eight configurations at a time, the same day (load 19 to 22 on the M4 Pro, 64 to 72 on the Ryzen, of which 49 stood with nothing running). The first and third rows leave out `Trajectory::time`, which the caller still has to call for them and which takes 0.17 ms a path on one M4 Pro thread.
@@ -448,7 +461,7 @@ cargo run --release --example timing
 
 On 200 plans of two UR5es, which run on clocks of their own already, the mean motion goes from 1.551 to 1.477 s (4.8% sooner), and planning them all from 124 to 143 ms on the M4 Pro; 85% of the paths take a placed spline, and 91% of 327 Panda plans of the problems above. On 64 Panda moves between random configurations, which run at the velocity limits most of the way, motions are 2.5% sooner. Sampled at 400 Hz, no motion of either robot collides. (Probes that are not among the examples.)
 
-A quicker motion has less room to brake: of the stops asked for at 14 even times over the first 56% of each of the 327 Panda plans, 4.5% are refused, against 1.4% on their paths timed by `Trajectory::time`. On the two UR5es 25% are, against 42%, as a placed motion runs both arms on one clock.
+A quicker motion has less room to brake: of the stops asked for at 14 even times over the first 56% of each of the 327 Panda plans, 4.5% are refused, against 1.4% on their paths timed by `Trajectory::time`. Of 200 plans of two UR5es between random free configurations (2026-12-22, with [stops of two arms](#two-arms)), 28% are, against 13%.
 
 Short moves lose the most. Of 300 Panda moves from the ready pose in free space, to goals drawn up to so far from it at each joint but the last, which is held, and the same 14 stops of each planned one (M4 Pro, 2026-12-21, one run; the refusals are counts, which the load does not change):
 
