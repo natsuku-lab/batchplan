@@ -416,6 +416,34 @@ Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 sta
 cargo run --release --example timing
 ```
 
+## Planning for time
+
+`PlanOptions::timed` has the planner time its paths itself, on control points placed where the motion passes them at even times ([planning](planning.md#quicker-motions-optional)). `examples/benchmark.rs` plans the 2,600 problems, whose motions it checks as it does without the option: 97.9% of the problems are solved either way (97.8% with an optimized seed). **Runs:** three alternating rounds on each CPU device, 2026-12-21, the best of each; load 3.6 to 20 on the Ryzen (balanced power profile) and 10 to 40 on the M4 Pro, the runs' own threads and a build beside them included. The first and third rows leave out `Trajectory::time`, which the caller still has to call for them and which takes 0.17 ms a path on one M4 Pro thread.
+
+| | Median motion | M4 Pro, plans/s | M4 Pro, one plan (median / p98) | Ryzen, plans/s | Ryzen, one plan (median / p98) |
+|---|---:|---:|---:|---:|---:|
+| Default options | 2.01 s | 22,619 | 0.2 / 1.4 ms | 37,830 | 0.1 / 1.1 ms |
+| `timed` | 1.82 s | 12,163 | 0.5 / 2.0 ms | 15,893 | 0.5 / 2.3 ms |
+| `seeds: 1` | 1.77 s | 601 | 8.8 / 15.5 ms | 629 | 5.8 / 11.7 ms |
+| `seeds: 1`, `timed` | 1.70 s | 576 | 9.1 / 16.8 ms | 607 | 6.1 / 12.2 ms |
+
+On 200 plans of two UR5es, which run on clocks of their own already, the mean motion goes from 1.551 to 1.477 s (4.8% sooner), and planning them all from 124 to 143 ms on the M4 Pro; 85% of the paths take a placed spline, and 91% of 327 Panda plans of the problems above. On 64 Panda moves between random configurations, which run at the velocity limits most of the way, motions are 2.5% sooner. Sampled at 400 Hz, no motion of either robot collides. (Probes that are not among the examples.)
+
+A quicker motion has less room to brake: of the stops asked for at 14 even times over the first 56% of each of the 327 Panda plans, 4.5% are refused, against 1.4% on their paths timed by `Trajectory::time`. On the two UR5es 25% are, against 42%, as a placed motion runs both arms on one clock.
+
+Short moves lose the most. Of 300 Panda moves from the ready pose in free space, to goals drawn up to so far from it at each joint but the last, which is held, and the same 14 stops of each planned one (M4 Pro, 2026-12-21, one run; the refusals are counts, which the load does not change):
+
+| Farthest a joint goes | Mean motion | `timed` | Stops refused | `timed` |
+|---|---:|---:|---:|---:|
+| 0.25 rad | 0.646 s | 0.538 s | 7.4% | 60.9% |
+| 0.5 rad | 0.835 s | 0.710 s | 10.3% | 51.6% |
+| 1.5 rad | 1.238 s | 1.157 s | 0.4% | 20.8% |
+| 3 rad | 1.694 s | 1.642 s | 0.0% | 1.6% |
+
+```bash
+cargo run --release --example benchmark -- --device cpu --timed          # --optimize 1 for the seed
+```
+
 ## Timing with torque limits
 
 `RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind, on one thread) against `bc3639f`, the best of alternating rounds, per trajectory. **Runs:** three rounds each, one unit, load 1.0 on the Ryzen and 7.9 on the M4 Pro:
@@ -667,7 +695,7 @@ cargo run --release --example many_arm_weld -- --arms 8 --reach
 # The 2,600 problems on every device (downloads robometrics' YAML and VAMP's Panda spheres at pinned commits, with checksums)
 scripts/fetch_benchmark.sh
 cargo run --release --example benchmark                # the table's timings; with --meshes, its mesh column
-cargo run --release --example benchmark -- --meshes    # --clearance M, --optimize S, --rng-seed N, --spheres curobo|vamp|fitted, --device gpu|cpu
+cargo run --release --example benchmark -- --meshes    # --clearance M, --optimize S, --timed, --rng-seed N, --spheres curobo|vamp|fitted, --device gpu|cpu
 
 # The gripper kept upright past a pillar, and kept inside the zone too
 cargo run --release --example constraints -- 64 5

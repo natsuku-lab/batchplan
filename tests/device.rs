@@ -1848,6 +1848,7 @@ fn plans_do_not_depend_on_the_batch() {
     let (scene, problems) = common::blocked_reaches(&robot);
     let o = PlanOptions {
         seeds: 6,
+        timed: true,
         ..Default::default()
     };
     let reversed: Vec<PlanProblem> = problems.iter().rev().cloned().collect();
@@ -1876,6 +1877,7 @@ fn plans_do_not_depend_on_the_batch() {
             for (s, (x, y)) in seeds.enumerate() {
                 assert_eq!(x.path, y.path, "{}: problem {i}, seed {s}", d.name());
                 assert_eq!((x.valid, x.length), (y.valid, y.length));
+                assert_eq!(x.trajectory, y.trajectory, "{}: problem {i}", d.name());
             }
         }
     }

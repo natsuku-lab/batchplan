@@ -29,7 +29,7 @@ pub(crate) trait Motion {
 
     /// Every row's value and slope at `knot` and `unknowns`: each value is kept within [-1, 1].
     /// The slope along an unknown past the last is zero.
-    fn rows(&self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]);
+    fn rows(&mut self, knot: f64, unknowns: &[f64], values: &mut [f64], slopes: &mut [Slope]);
 }
 
 /// Where a step stops short of a bound, as a share of the way there.
@@ -44,16 +44,14 @@ const LONGEST_STEP: f64 = 0.4;
 /// of the rows an answer is good to.
 const GAP: f64 = 5e-3;
 const OVERSHOOT: f64 = 2e-3;
-/// Steps before it gives up. Of the stops it finds (`stop.rs`), half take 7 or fewer on a Panda, a
-/// UR5e and two Pandas, and 97% at most 14, 14 and 30.
-const STEPS: usize = 30;
 
 /// The shortest knot interval at which `motion` keeps its rows within [-1, 1], with the unknowns
-/// it does so at, from a first guess at both. `None` where it finds none.
+/// it does so at, from a first guess at both. `None` where it finds none in `steps` steps.
 pub(crate) fn solve(
-    motion: &impl Motion,
+    motion: &mut impl Motion,
     mut knot: f64,
     mut unknowns: Vec<f64>,
+    steps: usize,
 ) -> Option<(f64, Vec<f64>)> {
     let blocks = motion.blocks();
     let n = unknowns.len();
@@ -71,9 +69,9 @@ pub(crate) fn solve(
         .map(|s| s.map(|s| 1.0 / (bounds * s)))
         .collect();
     // How far a step takes each slack and multiplier.
-    let mut steps = vec![([0.0; 2], [0.0; 2]); count];
+    let mut moves = vec![([0.0; 2], [0.0; 2]); count];
     let mut system = Bordered::new(n);
-    for _ in 0..STEPS {
+    for _ in 0..steps {
         let gap: f64 = slack
             .iter()
             .zip(&dual)
@@ -138,11 +136,11 @@ pub(crate) fn solve(
                         other = other.min(-SHORT * l[i] / dl[i]);
                     }
                 }
-                steps[r] = (ds, dl);
+                moves[r] = (ds, dl);
             }
             row += block.rows;
         }
-        for ((s, l), (ds, dl)) in slack.iter_mut().zip(&mut dual).zip(&steps) {
+        for ((s, l), (ds, dl)) in slack.iter_mut().zip(&mut dual).zip(&moves) {
             for i in 0..2 {
                 s[i] += primal * ds[i];
                 l[i] += other * dl[i];

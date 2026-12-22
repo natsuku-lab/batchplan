@@ -43,6 +43,31 @@ receives the same correction. A moving start keeps its measured velocity and acc
 the shortest valid path, or the shortest duration for coordinated arms. Inspect
 `result.seeds(i)` to see which candidates passed. [Planning measurements](benchmarks.md)
 
+### Quicker motions (optional)
+
+Set `PlanOptions::timed` and every answer carries a `trajectory` at full speed. Where it is quicker,
+its control points lie where the motion passes them at even times, which takes less time than
+`Trajectory::time` of the same path: by how much, and what it costs, is
+[measured](benchmarks.md#planning-for-time). It gains little on a long straight move, which runs at
+the velocity limits most of the way. The motion cuts the path's corners a
+little; it is checked as the path was, at the margin the path was accepted at: `clearance`, or less
+where the path itself keeps less. A moving start, an `ongoing` motion and `Goal::Stops` keep the
+timing they have without it, and an answer has no `trajectory` where gravity alone breaks a torque
+limit along its path.
+
+A quicker motion has less room to brake. Leave `timed` off where the robot has to be able to stop
+along its path at any time: on short moves, of half a radian a joint or less, more than half of the
+stops asked for are refused ([measured](benchmarks.md#planning-for-time)). A [task](tasks.md) with
+the option in `TaskOptions::plan` times the placed path itself at full speed, which leaves less room
+still.
+
+With `timed`, a problem's answer is its quickest seed rather than its shortest, so
+`seeds: 1, timed: true` optimizes the searched path once and keeps whichever of the two is
+quicker. That gives the quickest motions, and optimization dominates the planning time.
+
+For a speed scale, a payload or a hand's speed cap, time `path` yourself
+([below](#executable-trajectories)).
+
 ### Time budgets and determinism
 
 `PlanOptions::time_budget` limits search and optimization. The first round of pose-goal IK
@@ -109,7 +134,7 @@ For a descent with a selected wrist orientation, see [vertical approaches](oracl
 
 ## Executable trajectories
 
-Use the answer’s `trajectory` when present. Otherwise time its B-spline control points with
+Use the answer’s `trajectory` when present, as with `PlanOptions::timed`. Otherwise time its B-spline control points with
 `Trajectory::time(robot, path, &timing)`. For a batch use `time(device, paths, timings)` with one
 `Timing` per path, or an empty slice for defaults. Sample the returned trajectory at a frequency
 in Hz with `sample`, or reuse a `JointState` and fill it at a time in seconds with `at`.

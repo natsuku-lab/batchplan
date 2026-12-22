@@ -53,6 +53,7 @@ src/
 ├── timing.rs        # Trajectory: a path timed within the limits; stops; moving starts
 ├── topp.rs          # time-optimal timing (TOPP-RA), smoothed for jerk
 ├── stop.rs          # the soonest stop along a path
+├── placing.rs       # planned paths on control points placed for time
 ├── interior.rs      # the interior-point solver under it
 ├── dynamics.rs      # masses and torque limits: inverse dynamics (RNEA) for torque-limited timing
 ├── live.rs          # Follower and servo: running a motion while the world changes
@@ -98,6 +99,7 @@ Each method follows a published or shipped one, adapted to batches; the module's
 3. **Fit** (`trajopt::Fitting`). A B-spline through the simplified path, its control points spread by arc length. Where it collides, the nearest waypoint is pinned, then eased into the widest blend that keeps the spline valid. Splines keep the shortcuts' clearance from the world, then `SPLINE_MARGIN` (2 mm), and that margin between links but in a last round. Links are kept apart out of the searches' loop (`edges::keeps_apart`, whose comment has its cost).
 4. **Repair.** A searched path left without a valid spline is optimized up to `REPAIR_ITERATIONS` (10) steps on its own thread. One found near the straight line is searched again over the joint ranges. The fit can double its control points (`Fitting::grow`, as FITPACK adds knots), up to as many as the path has waypoints. An ordered path that has grown sufficiently tries the joint ranges before its last repair. A seed's path can hold more control points than asked.
 5. **Optimize** (optional, `PlanOptions::seeds`). The spline and further seeds are optimized together on the device by L-BFGS and validated densely; the shortest valid path wins.
+6. **Time** (optional, `PlanOptions::timed`; `placing.rs`). Each valid path is timed as `Trajectory::time` does, then its control points are placed again, along it, where the motion passes them at even times: with uniform timing a spline's differences are its velocity, acceleration and jerk, and the interior-point method of the stops (`interior.rs`) finds the shortest knot interval that keeps them within the limits. The placed spline, 3% slower than it could be so that it can still be stopped, is taken where it is quicker and passes the first of the fit's clearance rounds that the path itself passes. Where samples cannot vouch for it, with no margin kept from the world or between links, or in place of a certified motion of arms on their own clocks, it has to be certified between them (`together::certified`). The quickest valid seed wins.
 
 **Failure reasons** come from where a problem stopped: a search that never started (`Connect::blocked`: the start, or every goal, collides), one that drew all its samples, a path whose splines all failed, or a deadline. Contacts are found only for the colliding ends, in one batch after the searches.
 

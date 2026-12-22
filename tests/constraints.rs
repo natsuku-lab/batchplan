@@ -333,7 +333,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
     let bound = 0.1;
     let mut rng = Rng::new(3);
     let mut planned = 0;
-    for _ in 0..8 {
+    for i in 0..8 {
         // A goal for the left arm by IK at an upright pose nearby.
         let target = robot.ee_pose(&start, Hand(0)).position
             + Vec3::new(
@@ -358,8 +358,12 @@ fn an_arm_carries_upright_while_the_other_waits() {
             }],
             ..PlanProblem::new(start.clone(), goal.to_vec())
         };
-        let result =
-            batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
+        // Half of them timed by the planner, which places the control points anew.
+        let o = PlanOptions {
+            timed: i % 2 == 1,
+            ..Default::default()
+        };
+        let result = batchplan::plan(&device, &worlds, &[problem], &o).unwrap();
         let Ok(path) = result.at(0).map(|planned| planned.path) else {
             continue;
         };

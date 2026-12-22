@@ -238,7 +238,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 
 | | |
 |---|---|
-| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `clearance`, `max_samples`, `rng_seed`, `time_budget`. |
+| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `clearance`, `max_samples`, `rng_seed`, `time_budget`, `timed`. |
 | `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `ongoing`, `constraints`, `holding`, `tool_offsets`. |
 | `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
@@ -248,7 +248,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `Goal::joints()` | The configuration of a joint goal, or `None` for pose goals and stops. |
 | `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `MotionConflict`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
 | `PlanResult` | What `plan` found: each problem's answer by its place in the batch (`PlanResult::at`, which panics past the last problem), and each seed's path (`PlanResult::seeds`). |
-| `PlanResult::at(problem)` | The best valid seed, ranked by duration for coordinated motions and by path length otherwise. |
+| `PlanResult::at(problem)` | The best valid seed, ranked by duration where the planner timed its paths (`Planned::trajectory`) and by path length otherwise. |
 | `PlanResult::iter()` | Each problem's answer, in order, as `PlanResult::at` gives it. |
 | `PlanResult::seeds(problem)` | Every seed of problem `problem`, in order: the searched path, then the optimized ones. |
 | `Planned` | A planned path: a problem's answer (`PlanResult::at`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `trajectory`, `valid`, `length`. |

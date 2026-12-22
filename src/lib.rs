@@ -94,6 +94,8 @@ mod meshes;
 mod mjcf;
 mod pairs;
 #[cfg(feature = "plan")]
+mod placing;
+#[cfg(feature = "plan")]
 mod reach;
 #[cfg(feature = "plan")]
 mod rest;

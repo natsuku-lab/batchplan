@@ -56,7 +56,8 @@ fn off_its_grasp(robot: &Robot, q: &[f32]) -> (f32, f32) {
     off_grasp(robot, &bar(), q)
 }
 
-/// How far `held`'s other hand is from its grasp of what its hand holds: meters, radians.
+/// How far `held`'s other hand is from its grasp of what its hand holds: along each of the grasp's
+/// axes at most, which is what a hold bounds, in meters, and in radians.
 fn off_grasp(robot: &Robot, held: &Held, q: &[f32]) -> (f32, f32) {
     let there = robot
         .ee_pose(q, held.hand)
@@ -64,7 +65,9 @@ fn off_grasp(robot: &Robot, held: &Held, q: &[f32]) -> (f32, f32) {
         .mul_pose(held.also[0].grasp);
     let other = robot.ee_pose(q, held.also[0].hand);
     (
-        other.position.distance(there.position),
+        (there.rotation.inverse() * (other.position - there.position))
+            .abs()
+            .max_element(),
         other.rotation.angle_between(there.rotation),
     )
 }
@@ -271,14 +274,25 @@ fn plans_carry_what_two_hands_hold_rigid_between_them() {
             result.iter().map(Result::err).collect::<Vec<_>>()
         );
         let held = bar();
-        let mut apart = 0;
+        let (mut apart, mut placed) = (0, 0);
+        // Timed by the planner too, whose control points lie elsewhere along the path.
+        let o_timed = PlanOptions {
+            timed: true,
+            ..PlanOptions::default()
+        };
+        let timed = batchplan::plan(&device, &worlds, &problems, &o_timed).unwrap();
         for &(i, planned) in &solved {
-            let (away, turned) = strays(&robot, planned.path);
-            assert!(
-                away <= 2e-3 + 1e-5 && turned <= 0.02 + 1e-4,
-                "{name}: carry {i} moves the right hand {:.2} mm and {turned:.4} rad off its grasp",
-                away * 1e3
-            );
+            let quicker = timed.at(i).expect("timing refuses no path").path;
+            placed += usize::from(quicker != planned.path);
+            for path in [planned.path, quicker] {
+                let (away, turned) = strays(&robot, path);
+                assert!(
+                    away <= 2e-3 + 1e-5 && turned <= 0.02 + 1e-4,
+                    "{name}: carry {i} moves the right hand {:.2} mm and {turned:.4} rad off its \
+                     grasp",
+                    away * 1e3
+                );
+            }
             let timed = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
             let timed = timed.sample(1000.0).unwrap();
             let samples = timed.positions.len() / timed.dof;
@@ -302,6 +316,10 @@ fn plans_carry_what_two_hands_hold_rigid_between_them() {
                 apart += 1;
             }
         }
+        assert!(
+            2 * placed > solved.len(),
+            "{name}: {placed} carries placed anew"
+        );
         assert!(
             2 * apart > solved.len(),
             "{name}: most carries planned holding nothing should pull the hands apart, not {apart}"
