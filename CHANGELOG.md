@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-22
+
 ### Added
 
 - `Handover::enough` (`Handover.enough` in Python) says how many plans will do, as `Pick::enough`
@@ -1772,7 +1774,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.20.3...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/natsuku-lab/batchplan/compare/v0.20.3...v0.21.0
 [0.20.3]: https://github.com/natsuku-lab/batchplan/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/natsuku-lab/batchplan/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/natsuku-lab/batchplan/compare/v0.20.0...v0.20.1
