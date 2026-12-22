@@ -24,6 +24,7 @@ use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::ik::{self, HandResidual, IkProblem, IkResult, IkSettings, Missing, Seeds, Verdict};
+use crate::placing;
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, Priority, RrtOptions, RrtProblem, Sampling};
@@ -74,6 +75,14 @@ pub struct PlanOptions {
     /// rounds do not start once it has passed. Results then depend on machine speed; without a
     /// budget they are the same on every run. A budget longer than the clock can count is none.
     pub time_budget: Option<Duration>,
+    /// Times each path too, so that every answer carries a trajectory ([`Planned::trajectory`]) at
+    /// full speed: where it is quicker, on control points placed along the path where the motion
+    /// passes them at even times (on the benchmark's Panda problems about 9% less time than
+    /// [`Trajectory::time`] of the path). That cuts the path's corners a little, so it is checked
+    /// as the path was, and kept only where it keeps the clearance the path keeps; elsewhere, and
+    /// from a moving start, the trajectory is `Trajectory::time`'s. A problem's answer is then its
+    /// quickest seed, not its shortest. False by default: timing adds to the planning time.
+    pub timed: bool,
 }
 
 impl Default for PlanOptions {
@@ -85,6 +94,7 @@ impl Default for PlanOptions {
             max_samples: 10_000,
             rng_seed: 0,
             time_budget: None,
+            timed: false,
         }
     }
 }
@@ -294,6 +304,11 @@ pub struct PlanProblem {
 }
 
 impl PlanProblem {
+    /// Per joint, whether [`Self::hold`] holds it; `None` where it holds none.
+    pub(crate) fn held_joints(&self, dof: usize) -> Option<Arc<[bool]>> {
+        (!self.hold.is_empty()).then(|| (0..dof).map(|j| self.hold.contains(&j)).collect())
+    }
+
     /// From `start` at rest to `goal` in the first world, every joint free to move, holding
     /// nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`).
     pub fn new(start: impl Into<Vec<f32>>, goal: impl Into<Goal>) -> Self {
@@ -587,7 +602,8 @@ pub struct Planned<'a> {
     /// here. Follow [`Self::trajectory`] when present. An ongoing motion or a seed without
     /// a path has no control points here.
     pub path: &'a [f32],
-    /// Executable timing when the planner coordinates several arms or follows an ongoing motion.
+    /// Executable timing, when the planner coordinates several arms, follows an ongoing motion or
+    /// was asked for one ([`PlanOptions::timed`]).
     pub trajectory: Option<&'a Trajectory>,
     /// Whether it passed validation, collision-free along it: always, for a problem's answer.
     pub valid: bool,
@@ -766,15 +782,21 @@ pub fn plan(
 ) -> Result<PlanResult> {
     o.check()?;
     let settings = o.settings();
-    if device.robot().hands() < 2
+    let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
+    let mut result = if device.robot().hands() < 2
         && problems
             .iter()
             .all(|p| p.ongoing.is_none() && !matches!(p.goal, Goal::Stops(_)))
     {
-        return plan_with(device, worlds, problems, &settings);
+        plan_with(device, worlds, problems, &settings)?
+    } else {
+        crate::together::plan_coordinated(device, worlds, problems, o, &settings, deadline)?
+    };
+    if o.timed {
+        placing::time_plans(device, worlds, problems, &mut result, &settings, deadline)?;
+        result.measure_fitted_paths(device.robot().dof(), &settings);
     }
-    let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
-    crate::together::plan_coordinated(device, worlds, problems, o, &settings, deadline)
+    Ok(result)
 }
 
 /// [`plan`] with the settings `o` fills in, the constants a caller cannot change among them.
@@ -1438,12 +1460,7 @@ impl<'call> Planning<'call> {
             ahead,
             region: (!problem.constraints.is_empty())
                 .then(|| Arc::new(Region::new(robot, &problem.constraints))),
-            held: (!problem.hold.is_empty()).then(|| {
-                let mask: Vec<bool> = (0..robot.dof())
-                    .map(|j| problem.hold.contains(&j))
-                    .collect();
-                Arc::from(mask.as_slice())
-            }),
+            held: problem.held_joints(robot.dof()),
             found: false,
             blocked: None,
         }

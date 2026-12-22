@@ -5,6 +5,7 @@
 //!     [--device gpu|cpu|all]
 //!     [--points N]                 (B-spline control points)
 //!     [--optimize S]               (also run trajectory optimization on S seeds per problem)
+//!     [--timed]                    (have the planner time each path, `PlanOptions::timed`)
 //!     [--clearance M]              (clearance paths keep; searches keep 1.5 times it)
 //!     [--rng-seed N]               (the plan's seed: where RRT-Connect's Halton samples start)
 //!     [--meshes]                   (also check successful plans against the Panda's meshes)
@@ -221,6 +222,7 @@ fn args() -> Result<Args> {
             "--device" => a.device = it.next().context("--device gpu|cpu|all")?,
             "--points" => a.plan.control_points = it.next().context("--points N")?.parse()?,
             "--optimize" => a.plan.seeds = it.next().context("--optimize S")?.parse()?,
+            "--timed" => a.plan.timed = true,
             "--clearance" => a.plan.clearance = it.next().context("--clearance M")?.parse()?,
             "--rng-seed" => a.plan.rng_seed = it.next().context("--rng-seed N")?.parse()?,
             "--meshes" => a.meshes = true,
@@ -262,7 +264,10 @@ fn score(
         let world = WorldId(i);
         // Check the timed trajectory a controller would run, sampled denser per span than the
         // planner validates by default.
-        let trajectory = Trajectory::time(robot, planned.path, &Timing::default())?;
+        let trajectory = match planned.trajectory {
+            Some(timed) => timed.clone(),
+            None => Trajectory::time(robot, planned.path, &Timing::default())?,
+        };
         let dense = trajectory
             .sample(per_span / trajectory.knot_interval)?
             .positions;
@@ -423,6 +428,7 @@ fn main() -> Result<()> {
         // Planning only, start to the set's first IK goal: what other planners are compared with.
         let (mut plan_latency, mut plan_seconds, mut plan_meshes, mut plan_lengths) =
             (vec![], 0.0, 0, vec![]);
+        let mut plan_times = vec![];
         let (mut total, mut total_free, mut total_plan, mut total_full, mut total_time) =
             (0, 0, 0, 0, 0.0);
         let mut all_latency = vec![];
@@ -499,6 +505,7 @@ fn main() -> Result<()> {
             plan_seconds += plan_only.seconds;
             plan_meshes += plan_only.on_meshes;
             plan_lengths.extend(plan_only.path_length.iter().copied());
+            plan_times.extend(plan_only.motion_time.iter().copied());
             all_latency.extend(&latency);
             let mean = latency.iter().sum::<f64>() / latency.len() as f64;
             let n = problems.len();
@@ -555,13 +562,14 @@ fn main() -> Result<()> {
             String::new()
         };
         println!(
-            "plan only: {:.1}% solved{on_meshes}, {:.1} problems/s batched, batch-1 {:.1} / {:.1} / {:.1} ms (median / p75 / p98), median length {:.2} rad\n",
+            "plan only: {:.1}% solved{on_meshes}, {:.1} problems/s batched, batch-1 {:.1} / {:.1} / {:.1} ms (median / p75 / p98), median length {:.2} rad, median motion {:.2} s\n",
             100.0 * total_plan as f64 / total as f64,
             total as f64 / plan_seconds,
             percentile(&mut plan_latency, 0.5),
             percentile(&mut plan_latency, 0.75),
             percentile(&mut plan_latency, 0.98),
             median(&plan_lengths),
+            median(&plan_times),
         );
         if meshes.is_some() {
             println!(

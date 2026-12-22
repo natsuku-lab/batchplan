@@ -238,7 +238,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 
 | | |
 |---|---|
-| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `clearance`, `max_samples`, `rng_seed`, `time_budget`. |
+| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `clearance`, `max_samples`, `rng_seed`, `time_budget`, `timed`. |
 | `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `ongoing`, `constraints`, `holding`, `tool_offsets`. |
 | `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |

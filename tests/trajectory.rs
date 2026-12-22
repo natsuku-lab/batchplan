@@ -11,9 +11,9 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Error, Hand, HandSpeed, Held, IkProblem, Inertial, JointLimits, JointState, Near,
-    Obstacle, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, StartMotion,
-    Timing, TorqueOptions, Trajectory, World, WorldId,
+    CollisionWeights, Device, Error, Hand, HandSpeed, Held, IkProblem, Inertial, JointLimits,
+    JointState, Near, Obstacle, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions,
+    StartMotion, Timing, TorqueOptions, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -2060,4 +2060,107 @@ fn a_payload_gravity_alone_breaks_is_refused() {
         Trajectory::time(&robot, &path, &Timing::default()).is_ok(),
         "the arm alone holds itself there"
     );
+}
+
+/// Timed plans are quicker than the same paths timed as they are, and what makes them quicker,
+/// cutting corners, costs nothing else: they keep the limits, start and end where asked, touch
+/// nothing the path does not and keep the clearance it keeps.
+#[test]
+fn timed_plans_are_quicker_and_keep_the_clearance_their_paths_keep() {
+    let (panda, arms) = (common::panda().unwrap(), common::two_pandas().unwrap());
+    let mut rng = Rng::new(31);
+    for (robot, least) in [(&panda, 0.02), (&arms, 0.02)] {
+        let n = robot.dof();
+        let device = Device::cpu(robot).unwrap();
+        let scene: Vec<World> = (0..64).map(|_| common::tabletop(&mut rng)).collect();
+        let worlds = device.upload(&scene).unwrap();
+        let mut free = |world: usize| loop {
+            let q = common::random_q(robot, &mut rng);
+            let near = device
+                .clearance(&worlds, &[WorldId(world)], &q, &[])
+                .unwrap()[0];
+            if near.world > 0.0 && near.self_collision > 0.0 {
+                break q;
+            }
+        };
+        let problems: Vec<PlanProblem> = (0..scene.len())
+            .map(|i| PlanProblem {
+                world: WorldId(i),
+                ..PlanProblem::new(free(i), free(i))
+            })
+            .collect();
+        let plan = |timed| {
+            let o = PlanOptions {
+                timed,
+                ..Default::default()
+            };
+            batchplan::plan(&device, &worlds, &problems, &o).unwrap()
+        };
+        let (plain, timed) = (plan(false), plan(true));
+        // How near a motion comes to the world where the planner asks for its whole clearance,
+        // up to that clearance, and whether it touches anything.
+        let ramp = 0.5;
+        let nearest = |t: &Trajectory, world: WorldId| {
+            let q = t.sample(500.0).unwrap().positions;
+            let at = vec![world; q.len() / n];
+            let margins = CollisionWeights {
+                margin: 0.01,
+                ..CollisionWeights::default()
+            };
+            let near = device.evaluate(&worlds, &at, &q, &margins).unwrap();
+            let own = near
+                .self_clearance
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let gap = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            };
+            let (start, end) = (t.start(), t.end());
+            let kept = q.chunks(n).zip(&near.world_clearance).map(|(q, &near)| {
+                let share = gap(q, &start).min(gap(q, &end)) / ramp;
+                (near, near - 0.01 * share.min(1.0))
+            });
+            let least = |(a, b): (f32, f32), (x, y): (f32, f32)| (a.min(x), b.min(y));
+            let (touching, short) = kept.fold((f32::INFINITY, f32::INFINITY), least);
+            (touching.min(own), short)
+        };
+        let (mut was, mut now, mut quicker, mut keeping) = (0.0, 0.0, 0, 0);
+        for (i, problem) in problems.iter().enumerate() {
+            let (Ok(path), Ok(answer)) = (plain.at(i), timed.at(i)) else {
+                assert!(plain.at(i).is_err() && timed.at(i).is_err(), "problem {i}");
+                continue;
+            };
+            let own = Trajectory::time(robot, path.path, &Timing::default()).unwrap();
+            let own = path.trajectory.unwrap_or(&own);
+            let placed = answer.trajectory.expect("every answer is timed");
+            placed.check(robot, None).unwrap();
+            assert_eq!((placed.start(), placed.end()), (own.start(), own.end()));
+            assert_eq!(placed.start(), problem.start);
+            assert!(placed.duration() <= own.duration(), "problem {i}");
+            let (before, after) = (nearest(own, problem.world), nearest(placed, problem.world));
+            // Where links keep no distance apart, a path itself may graze between samples.
+            assert!(
+                after.0 >= before.0.min(0.0),
+                "problem {i} touches: {before:?} to {after:?}"
+            );
+            // Between the planner's samples a path may dip a little below what they keep.
+            if before.1 >= 0.0 {
+                keeping += 1;
+                assert!(after.1 > -2e-4, "problem {i}: {before:?} to {after:?}");
+            }
+            was += own.duration();
+            now += placed.duration();
+            quicker += usize::from(placed.duration() < own.duration());
+        }
+        assert!(now < (1.0 - least) * was, "{was} s to {now} s");
+        assert!(
+            quicker >= 16 && keeping >= 32,
+            "{quicker} quicker, {keeping} keep it"
+        );
+    }
 }

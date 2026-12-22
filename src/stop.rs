@@ -21,6 +21,9 @@ const SAMPLES: usize = 3;
 const ORDERS: usize = 4;
 /// Goes at a map whose limits hold between the samples too, of every joint.
 const ROUNDS: usize = 6;
+/// The solver's steps before it gives up. Half the stops it finds take 7 or fewer on a Panda, a UR5e
+/// and two Pandas, and 97% at most 14, 14 and 30.
+const STEPS: usize = 30;
 /// The shares of the limits a map is aimed at first and then brought to: the first leaves what the
 /// samples usually miss, the second what the solver's own tolerance leaves.
 const AIM: [f64; 3] = [0.9985, 0.9965, 0.99];
@@ -71,7 +74,7 @@ impl Brake<'_> {
                 aim,
                 joints: &joints,
             };
-            (knot, free) = interior::solve(&aimed, knot, free)?;
+            (knot, free) = interior::solve(&aimed, knot, free, STEPS)?;
             let points = self.points(knot, &free);
             let map: Vec<f32> = points
                 .iter()

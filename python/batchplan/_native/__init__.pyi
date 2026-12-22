@@ -3215,6 +3215,7 @@ class PlanOptions:
         max_samples: SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
         time_budget: SupportsFloat | SupportsIndex | None = ...,
+        timed: bool = ...,
     ) -> Self: ...
     @property
     def seeds(self) -> int:
@@ -3257,6 +3258,13 @@ class PlanOptions:
         it and always runs; their later rounds do not start once it has passed. Results then
         depend on machine speed; without a budget they are the same on every run.
         """
+    @property
+    def timed(self) -> bool:
+        """Times each path too, so that every answer carries a `trajectory` at full speed: where it
+        is quicker, on control points placed along the path where the motion passes them at even
+        times. It is checked as the path was and kept only where it keeps the clearance the path
+        keeps. An answer is then its problem's quickest seed, not its shortest.
+        """
     @override
     def __repr__(self) -> str: ...
     def check(self) -> None:
@@ -3272,6 +3280,7 @@ class PlanOptions:
         max_samples: SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
         time_budget: SupportsFloat | SupportsIndex | None = ...,
+        timed: bool = ...,
     ) -> PlanOptions:
         """A copy with the fields given changed."""
 

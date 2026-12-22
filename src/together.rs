@@ -13,8 +13,21 @@ use std::time::Instant;
 pub(crate) use ongoing::check_ongoing;
 pub(crate) use sweep::SweepModel;
 
+use crate::constraint::Region;
 use crate::error::Result;
-use crate::{Device, PlanOptions, PlanProblem, PlanResult, Worlds, trajopt};
+use crate::{Device, PlanOptions, PlanProblem, PlanResult, Trajectory, WorldId, Worlds, trajopt};
+
+/// Whether `curve` is clear all along, between any samples too, and stays in `region`: what a motion
+/// on the arms' own clocks is held to.
+pub(crate) fn certified(
+    device: &Device,
+    worlds: &Worlds,
+    world: WorldId,
+    curve: &Trajectory,
+    region: Option<&Region>,
+) -> bool {
+    sweep::certify_region(device, worlds, world, curve, region).is_ok()
+}
 
 /// Plans multi-arm or ongoing-motion problems, timing independent arms separately and retaining
 /// ongoing trajectories on held joints.
