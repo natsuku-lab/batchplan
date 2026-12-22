@@ -136,8 +136,8 @@ pub enum FollowStatus {
         /// a hair outside, the nearest contact, less than 0.1 mm away.
         contacts: Vec<Contact>,
     },
-    /// The motion it is on collides at `at` (seconds, on the caller's clock) and no stop within
-    /// the limits ends short of it: stop the robot some other way.
+    /// The motion it is on collides at `at` (seconds, on the caller's clock) and it found no stop
+    /// within the limits that ends short of it: stop the robot some other way.
     Collides {
         /// When the robot collides.
         at: f32,
@@ -512,26 +512,41 @@ impl Follower {
         }
         // No way around in time, or none wanted: stop on the path. A path that ends sooner than any
         // stop would runs to its end, the quickest way to rest.
-        let Ok(stop) = self
-            .trajectory
-            .stop_carrying(&self.robot, t, self.carried.as_ref())
-        else {
+        let braking = |evenly| {
+            let carried = self.carried.as_ref();
+            let stop = self
+                .trajectory
+                .stop_carrying(&self.robot, t, carried, evenly);
+            stop.ok()
+        };
+        let Some(mut stop) = braking(/* evenly */ false) else {
             return Ok(Tick {
                 state,
                 status: hit.collides(),
             });
         };
+        let collision = |stop: &Trajectory| {
+            let rest = Stretch {
+                trajectory: stop,
+                began: now,
+                from: 0.0,
+                to: stop.duration(),
+            };
+            self.first_collision(checked, worlds, &[rest])
+        };
+        let mut collides = collision(&stop)?;
+        // The soonest stop can travel a little farther than one that brakes evenly.
+        if collides.is_some()
+            && let Some(even) = braking(/* evenly */ true)
+            && collision(&even)?.is_none()
+        {
+            (stop, collides) = (even, None);
+        }
+        stop.at(0.0, &mut state);
         self.trajectory = stop;
         self.began = now;
         self.mode = Mode::Stopping(hit.contacts);
-        self.trajectory.at(0.0, &mut state);
-        let rest = [Stretch {
-            trajectory: &self.trajectory,
-            began: now,
-            from: 0.0,
-            to: self.trajectory.duration(),
-        }];
-        let status = match self.first_collision(checked, worlds, &rest)? {
+        let status = match collides {
             Some(hit) => hit.collides(),
             None => self.mode.clear(),
         };

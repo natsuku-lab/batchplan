@@ -17,13 +17,15 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
-- `Trajectory::stop` finds the soonest stop along the path, within 2% of the least time the limits
-  allow on straight paths, rather than one that brakes evenly, and finds one from more states. Asked
-  every 10 ms of 327 Panda plans of the benchmark's problems, it refuses 2.5% of the states before
-  a motion's last stretch rather than 14.8%, and the robot comes to rest in 0.40 s on average rather
-  than 0.51 s (going on to the path's end where it refuses). A stop a quarter of the way along is
-  found in 146 µs rather than 541 µs on an M4 Pro. A `Follower` stops so too. Robots that keep torque
-  limits stop as before where the soonest stop would break them.
+- `Trajectory::stop` looks for the soonest stop along the path rather than one that brakes evenly,
+  and finds one from more states, about ten times as fast. From a fifth of the way along a straight
+  path it takes 1.4% over the least time the limits allow on average. Asked every 10 ms of 327 Panda
+  plans of the benchmark's problems, it refuses 1.6% of the states, rather than 14.8%, beside those
+  at the end of a motion from which none is found any more, and the robot comes to rest in 0.39 s on
+  average rather than 0.51 s (going on to the path's end where it refuses). A stop a quarter of the
+  way along is found in 50 µs rather than 543 µs on an M4 Pro. Where no quicker stop is found, as
+  where one would break a robot's torque limits, it brakes evenly as before. A `Follower` stops so
+  too, and evenly where only that stays clear.
 
 ## [0.20.3] - 2026-12-14
 

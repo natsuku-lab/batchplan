@@ -392,17 +392,25 @@ cargo run --release --config 'profile.release.package.batchplan.codegen-units=16
 
 ## Stopping along the path
 
-`Trajectory::stop` looks for the soonest stop with an interior-point method (`stop.rs`) and falls back on the evenly braking maps it tried before. `examples/timing.rs` stops its 438 planned motions a quarter of the way along (the fastest of five passes, on one thread) against `2e3a53a`. **Runs:** four alternating rounds, 2026-12-21, one unit, load 2.3 on the Ryzen (balanced power profile) and 5.9 to 7.3 on the M4 Pro; the best of the rounds, per stop, and the stops' mean duration:
+`Trajectory::stop` looks for the soonest stop with an interior-point method (`stop.rs`) and falls back on the evenly braking maps it tried before. `examples/timing.rs` stops its 438 planned motions a quarter of the way along (the fastest of five passes, on one thread) against `2e3a53a`. **Runs:** four alternating rounds, 2026-12-21, one unit, load 3.6 on the Ryzen (balanced power profile) and 3.1 on the M4 Pro; the best of the rounds, per stop, and the stops' mean duration:
 
 | | Ryzen, `2e3a53a` | Ryzen, with it | M4 Pro, `2e3a53a` | M4 Pro, with it | Duration |
 |---|---:|---:|---:|---:|---:|
-| No torque limits | 732 µs | 189 µs | 541 µs | 146 µs | 0.632 to 0.576 s |
-| `--torque` | 916 µs | 288 µs | 699 µs | 227 µs | 0.632 to 0.576 s |
-| `--payload 3` | 1,132 µs | 368 µs | 887 µs | 290 µs | 0.631 to 0.579 s |
+| No torque limits | 726 µs | 76 µs | 543 µs | 50 µs | 0.632 to 0.576 s |
+| `--torque` | 916 µs | 174 µs | 697 µs | 131 µs | 0.632 to 0.576 s |
+| `--payload 3` | 1,135 µs | 249 µs | 882 µs | 190 µs | 0.631 to 0.579 s |
 
-The other rows of the example, which time paths, take the same time within 2% and give the same durations.
+With sixteen units the stops take the same within 2%. The rows that time paths give the same durations in the same time, within 1% where both versions are compiled afresh.
 
-Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 states; probes that are not among the examples), it refuses 2.5% of the states before a motion's last stretch, against 14.8%, and a robot that goes on to its path's end where a stop is refused comes to rest in 0.40 s on average, against 0.51 s. Spread evenly over whole motions, where a state near the end has no stop but the end and every map is tried in vain, a stop takes 470 µs on the M4 Pro, against 466 µs, and 604 µs on the Ryzen, against 638 µs.
+Near a motion's end no stop is left but the end, and every map is tried in vain. 49 stops spread evenly over each of 64 motions between random configurations (a probe that is not among the examples; one thread, the fastest of three passes, two alternating rounds) take:
+
+| | M4 Pro, `2e3a53a`: mean, 99th percentile | M4 Pro, with it | Ryzen, `2e3a53a` | Ryzen, with it | Refused |
+|---|---:|---:|---:|---:|---:|
+| Panda | 439, 843 µs | 90, 559 µs | 591, 1,114 µs | 131, 753 µs | 518 to 84 of 2,548 |
+| UR5e | 393, 920 µs | 92, 569 µs | 542, 1,262 µs | 133, 787 µs | 433 to 41 of 1,568 |
+| Two Pandas | 506, 1,688 µs | 346, 1,873 µs | 625, 1,886 µs | 457, 2,197 µs | 918 to 591 of 1,666 |
+
+Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 states; another probe), it refuses 1.6% of the states, against 14.8%, beside the run of refusals each motion ends with, and a robot that goes on to its path's end where a stop is refused comes to rest in 0.39 s on average, against 0.51 s.
 
 ```bash
 cargo run --release --example timing

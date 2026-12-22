@@ -44,9 +44,9 @@ const LONGEST_STEP: f64 = 0.4;
 /// of the rows an answer is good to.
 const GAP: f64 = 5e-3;
 const OVERSHOOT: f64 = 2e-3;
-/// Steps before it gives up. Of the stops it finds (`stop.rs`), half take 9 or fewer and 97% at
-/// most 25.
-const STEPS: usize = 40;
+/// Steps before it gives up. Of the stops it finds (`stop.rs`), half take 7 or fewer on a Panda, a
+/// UR5e and two Pandas, and 97% at most 14, 14 and 30.
+const STEPS: usize = 30;
 
 /// The shortest knot interval at which `motion` keeps its rows within [-1, 1], with the unknowns
 /// it does so at, from a first guess at both. `None` where it finds none.

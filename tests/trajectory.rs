@@ -1802,6 +1802,18 @@ fn motions_can_be_stopped_before_they_brake_for_their_end() {
     let (mut asked, mut refused, mut fast, mut fast_refused) = (0, 0, 0, 0);
     let mut state = JointState::new(n);
     for path in planned(&robot, 48) {
+        // A slow motion stops within a few short map spans, which still have to start in its state.
+        let slow = Timing {
+            speed_scale: 0.1,
+            ..Default::default()
+        };
+        let trajectory = Trajectory::time(&robot, &path, &slow).unwrap();
+        for k in 1..50 {
+            let t = 0.02 * k as f32 * trajectory.duration();
+            trajectory.at(t, &mut state);
+            let stop = trajectory.stop(&robot, t).unwrap();
+            stop.check(&robot, Some(&state)).unwrap();
+        }
         let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
         // Every fiftieth of the first 60%: later, more and more are braking already.
         for k in 1..=30 {
