@@ -307,6 +307,7 @@ fn run_at<S: Simd>(
             }
             o.optimizer.run(
                 robot,
+                lanes,
                 &worlds[o.world],
                 o.path,
                 o.through,

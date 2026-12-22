@@ -687,11 +687,11 @@ def checking_tick(robot, device, _worlds, _problems):
 LONG_CALLS = {
     "place": (1024, places),
     "follow": (8000, tool_paths),
-    "pick": (16, picks),
+    "pick": (32, picks),
     "solve_ik": (2400, lambda r, d, w, p: lambda: bp.solve_ik(d, w, targets(r, p))),
     "plan": (4000, lambda r, d, w, p: lambda: bp.plan(d, w, p)),
     "time": (32, timings),
-    "ik_failures": (1000, failures_of),
+    "ik_failures": (8000, failures_of),
     "Robot.load": (1, lambda *_: lambda: [ur5e() for _ in range(3)]),
     "Robot.assemble": (1, lambda *_: lambda: bp.Robot.assemble(two_ur5e())),
     "Follower.tick": (1, checking_tick),

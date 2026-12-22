@@ -787,8 +787,8 @@ fn free_near_default(
 }
 
 /// One IK step of hands that share joints, which IK solves as one stacked system, matches the
-/// CPU's element-wise: the Panda's hand and a second hand at its fourth link, on tabletops whose
-/// collision push moves the arm too.
+/// CPU's element-wise, where it steps one seed and where it steps three in lanes: the Panda's hand
+/// and a second hand at its fourth link, on tabletops whose collision push moves the arm too.
 #[test]
 fn ik_steps_of_hands_sharing_joints_match_cpu() {
     if setup().is_none() {
@@ -819,32 +819,37 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
             }
         })
         .collect();
-    // The GPU's rounding grows with the step (about 1.7e-4 of it): a 0.3 rad step keeps the bound.
-    let o = IkOptions {
-        seeds: 1,
-        iterations: 1,
-        max_step: 0.3,
-        ..IkOptions::default()
-    };
     let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
-    let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
-    let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
-    let (a, b) = (
-        configurations(&every_seed(&a)),
-        configurations(&every_seed(&b)),
-    );
-    let seeds = problems.iter().flat_map(|p| p.seed.clone().expect("given"));
-    let moved = a
-        .iter()
-        .zip(seeds)
-        .fold(0.0f32, |m, (x, s)| m.max((x - s).abs()));
-    let apart = a
-        .iter()
-        .zip(&b)
-        .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
-    eprintln!("one step moves joints up to {moved:.3} rad; |cpu-gpu| at most {apart:.2e}");
-    assert!(moved > 0.05, "the step moves the arm ({moved})");
-    assert!(apart < 1e-4, "one IK step differs by {apart} rad");
+    // The GPU's rounding grows with the step (about 1.7e-4 of it): a 0.3 rad step keeps the bound
+    // for the seeds given. Among three, two are drawn at random, some where the hands' rows are
+    // worse conditioned. There the scalar step, which this test holds to 1e-4 on the seeds given,
+    // is itself 1.7e-4 rad from the GPU's, and the lanes' 1.9e-4 (M4 Pro): the bound is twice that.
+    for (seeds, bound) in [(1, 1e-4), (3, 4e-4)] {
+        let o = IkOptions {
+            seeds,
+            iterations: 1,
+            max_step: 0.3,
+            ..IkOptions::default()
+        };
+        let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
+        let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
+        let first = (0..problems.len()).flat_map(|p| a.seeds(p).next().expect("a seed").q);
+        let given = problems.iter().flat_map(|p| p.seed.clone().expect("given"));
+        let moved = first
+            .zip(given)
+            .fold(0.0f32, |m, (x, s)| m.max((x - s).abs()));
+        let (a, b) = (
+            configurations(&every_seed(&a)),
+            configurations(&every_seed(&b)),
+        );
+        let apart = a
+            .iter()
+            .zip(&b)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        eprintln!("one step moves joints up to {moved:.3} rad; |cpu-gpu| at most {apart:.2e}");
+        assert!(moved > 0.05, "the step moves the arm ({moved})");
+        assert!(apart < bound, "one IK step differs by {apart} rad");
+    }
 }
 
 /// With tool offsets, IK on the GPU reads each seed's position error at the tools, as the CPU does,

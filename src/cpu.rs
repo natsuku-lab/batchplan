@@ -30,7 +30,7 @@ use crate::error::{Error, Result, input};
 #[cfg(feature = "plan")]
 use crate::ik::{IkBatch, IkSettings, IkTarget};
 #[cfg(feature = "plan")]
-use crate::lanes::{LANES, LaneScratch, Lanes};
+use crate::lanes::{CostLanes, IkLanes, IkLanesProblem, LANES, LaneScratch, Lanes};
 use crate::robot::{CLUSTER_SIZE, Fk, JointKind, Robot};
 #[cfg(feature = "plan")]
 use crate::rrt::HELPERS;
@@ -567,8 +567,6 @@ struct CollisionBuffers {
 /// thread and reuse it, so they neither allocate nor clear more than the robot needs.
 struct Scratch {
     fk: Fk,
-    #[cfg(feature = "plan")]
-    q: Vec<f32>,
     collision: CollisionBuffers,
     /// IK: a hand's Jacobian (6 x dof, row-major), the step, the collision gradient, its part in
     /// the targeted hands' row spaces, and which joints the targeted hands move.
@@ -588,9 +586,6 @@ struct Scratch {
     /// IK: whether the item holds joints, which `moving` then leaves out.
     #[cfg(feature = "plan")]
     holding: bool,
-    /// Trajectory optimization: the working memory of a constraint's cost.
-    #[cfg(feature = "plan")]
-    constraint: CostScratch,
 }
 
 impl Scratch {
@@ -606,8 +601,6 @@ impl Scratch {
         };
         Self {
             fk: Fk::new(links),
-            #[cfg(feature = "plan")]
-            q: vec![0.0; n],
             collision: CollisionBuffers {
                 centers: vec![Vec3::ZERO; robot.spheres.len()],
                 bound_centers: vec![Vec3::ZERO; links],
@@ -637,8 +630,6 @@ impl Scratch {
             },
             #[cfg(feature = "plan")]
             holding: false,
-            #[cfg(feature = "plan")]
-            constraint: CostScratch::new(robot),
         }
     }
 }
@@ -796,9 +787,6 @@ macro_rules! world_sphere {
 /// Without `GRADIENT` only the cost and clearances are computed, as the WGSL `gradient` flag does.
 /// Without `CLEARANCE` callers must not read the self clearance it returns: sphere pairs that
 /// cannot add to the cost are skipped, and on a robot with a split link none of them lowers it.
-// Inlined into every caller: once the cost-only form had two callers, LLVM stopped inlining it into
-// the line search, which cost 5% of CPU planning.
-#[inline(always)]
 fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     robot: &Robot,
     world: &CpuWorld,
@@ -1041,15 +1029,21 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 /// a branch per link pair, the plain loop gone, took 1% to 6% of two Pandas' CPU IK at 100 and
 /// 1,000 targets on a Ryzen AI Max+ 395, on one thread and on all, at one codegen unit and at
 /// sixteen, and none on an M3 Max; `clustered_self_collision_matches_all_pairs_reference` holds the
-/// plain loop and this to one reference. Sphere pairs lower `smin` only with
-/// `CLEARANCE`: the callers without it (the IK step, trajopt's gradient and cost) never read the
-/// self clearance, and out of line the compiler cannot drop that update for them as it does where
-/// `collision` is inlined. Without `CLEARANCE`, a pair of unsplit links is walked as its two links'
-/// sphere ranges, with no lookup or bounds check per pair, not through its entries of
-/// `Robot::self_pairs`. The two are the same pairs in the same order because
-/// `Robot::set_collision_model` lists a checked link pair's sphere pairs as every sphere of its
-/// first link with every sphere of its second, one sphere of the first at a time, none left out;
-/// `a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time` fails if it stops.
+/// plain loop and this to one reference. Sphere pairs lower `smin` only with `CLEARANCE`: the
+/// caller without it, the IK step, never reads the self clearance, and out of line the compiler
+/// cannot drop that update for it as it does where `collision` is inlined. Without `CLEARANCE`, a
+/// pair of unsplit links is walked as its two links' sphere ranges, with no lookup or bounds check
+/// per pair, not through its entries of `Robot::self_pairs`. The two are the same pairs in the same
+/// order because `Robot::set_collision_model` lists a checked link pair's sphere pairs as every
+/// sphere of its first link with every sphere of its second, one sphere of the first at a time,
+/// none left out; `a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time` fails if
+/// it stops.
+// Never inlined: the IK step, the one caller left without `CLEARANCE`, took it in otherwise, and IK
+// from one or two seeds 1% to 2% longer where little collides, on robots without split links too;
+// `evaluate` of 8 and 1,024 Panda configurations, its other caller, takes 4% to 5% less without it.
+// On one thread of a Ryzen AI Max+ 395, averaged over eight link orders, at one codegen unit and at
+// sixteen.
+#[inline(never)]
 fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
     robot: &Robot,
     w: &CollisionWeights,
@@ -1580,7 +1574,7 @@ pub(crate) fn rot_log(r: Mat3) -> (Vec3, f32) {
 #[cfg(feature = "plan")]
 /// The least a pivot of [`chol6`] and [`chol_rows`] is taken to be, so a singular system still
 /// solves.
-const PIVOT_FLOOR: f32 = 1e-12;
+pub(crate) const PIVOT_FLOOR: f32 = 1e-12;
 
 #[cfg(feature = "plan")]
 /// In-place Cholesky factorization of a 6x6 SPD matrix (row-major, lower triangle used).
@@ -1940,6 +1934,67 @@ fn ik_step(
         q.copy_from_slice(dq);
     }
     moved > IK_REST
+}
+
+#[cfg(feature = "plan")]
+/// Up to eight seeds of one problem of IK: its index, the seeds and their errors.
+type IkRun<'a> = (usize, &'a mut [f32], &'a mut [[f32; 2]]);
+
+#[cfg(feature = "plan")]
+/// A thread's working memory for IK: a problem's targets and the joints that move toward them, and
+/// what each way of stepping needs, made by the first run that takes it.
+struct IkScratch {
+    goals: Vec<Option<(Vec3, Mat3)>>,
+    moving: Vec<bool>,
+    lanes: Option<IkLanes>,
+    one: Option<Scratch>,
+}
+
+#[cfg(feature = "plan")]
+/// The fewest seeds a run of IK in lanes is taken for ([`Lanes::ik_at`]); fewer step one at a time
+/// (`ik_alone`). On one thread of an M4 Pro, against a seed at a time, lanes took 1.1 to 1.7 times
+/// as long for one seed, 0.7 to 1.1 times for two and 0.5 to 0.9 times for three.
+const IK_LANES_FROM: usize = 3;
+
+#[cfg(feature = "plan")]
+/// Up to `steps` IK steps on one seed, and its largest position and rotation errors over the
+/// targeted hands where it ends, the position error at the tool where a target gives a tool offset.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a problem of IK, one seed of it and what solves it"
+)]
+fn ik_alone(
+    robot: &Robot,
+    world: &CpuWorld,
+    goals: &[Option<(Vec3, Mat3)>],
+    targets: &[Option<IkTarget>],
+    q: &mut [f32],
+    steps: u32,
+    o: &IkSettings,
+    s: &mut Scratch,
+) -> [f32; 2] {
+    // A seed at rest stays there, so its remaining steps are skipped.
+    for _ in 0..steps {
+        if !ik_step(robot, world, goals, q, o, s) {
+            break;
+        }
+    }
+    robot.fk_into(q, &mut s.fk);
+    let mut worst = [0.0f32; 2];
+    let both = goals.iter().zip(targets).enumerate();
+    for (h, (goal, target)) in both {
+        if let (Some(goal), Some(target)) = (goal, target) {
+            let ee = robot.ee_links[h];
+            let (_, mut pos_err, rot_err) = pose_error(&s.fk, ee, goal, o.rotation_weight);
+            if target.tool_position != Vec3::ZERO {
+                let off = target.tool_position;
+                let arm = goal.1 * off - s.fk.rot[ee] * off;
+                pos_err = (goal.0 - s.fk.pos[ee] + arm).length();
+            }
+            worst = [worst[0].max(pos_err), worst[1].max(rot_err)];
+        }
+    }
+    worst
 }
 
 #[cfg(feature = "plan")]
@@ -2545,45 +2600,95 @@ impl Reach {
     }
 }
 
-/// Collision gradient of the trajectory cost at sample `s` of span `span`, with respect to the
-/// configuration there, and with `REGION` the gradient of `region`'s cost if any. Must match
-/// `traj_samples` in kernels.wgsl.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the scalar twin of a kernel, which takes the same inputs"
-)]
 #[cfg(feature = "plan")]
-fn traj_sample_grad<const REGION: bool>(
-    robot: &Robot,
-    world: &CpuWorld,
-    region: Option<&Region>,
-    cp: &[f32],
-    span: usize,
-    s: usize,
-    o: &PlanSettings,
-    out: &mut [f32],
-    scratch: &mut Scratch,
-) {
-    let n = robot.dof();
-    spline::blend(
-        cp,
-        n,
-        span,
-        spline::basis(spline::sample_u(s, o.samples_per_span)),
-        &mut scratch.q,
-    );
-    robot.fk_into(&scratch.q, &mut scratch.fk);
-    out.fill(0.0);
-    collision::<true, false>(
-        robot,
-        world,
-        &scratch.fk,
-        &o.collision,
-        out,
-        &mut scratch.collision,
-    );
-    if REGION && let Some(region) = region {
-        region.cost(robot, &scratch.fk, Some(out), &mut scratch.constraint);
+/// Prices the samples of one path, up to eight at a time: consecutive ones of the path itself
+/// (`gradients`) or of the line search's candidates (`costs`).
+struct SamplePricing<'a> {
+    robot: &'a Robot,
+    lanes: &'a Lanes,
+    world: &'a CpuWorld,
+    region: Option<&'a Region>,
+    /// The joints the path holds fixed, and where.
+    held: &'a [(usize, f32)],
+    o: &'a PlanSettings,
+}
+
+#[cfg(feature = "plan")]
+/// Working memory for [`SamplePricing`]: the samples' configurations, and what prices them.
+struct SampleScratch {
+    q: Vec<f32>,
+    lanes: CostLanes,
+    /// The forward kinematics a constraint's cost reads, one sample at a time.
+    fk: Fk,
+    constraint: CostScratch,
+}
+
+#[cfg(feature = "plan")]
+impl SamplePricing<'_> {
+    fn scratch(&self) -> SampleScratch {
+        SampleScratch {
+            q: vec![0.0; LANES * self.robot.dof()],
+            lanes: self.lanes.cost_scratch(self.robot, self.held),
+            fk: Fk::new(self.robot.links.len()),
+            constraint: CostScratch::new(self.robot),
+        }
+    }
+
+    /// Collision and constraint gradients at up to eight samples of the path from sample `first`
+    /// on, each with respect to the configuration there, into `out` (`[samples, dof]`). Must match
+    /// `traj_samples` in kernels.wgsl.
+    fn gradients(&self, cp: &[f32], first: usize, out: &mut [f32], s: &mut SampleScratch) {
+        let (n, k) = (self.robot.dof(), self.o.samples_per_span);
+        let q = &mut s.q[..out.len()];
+        for (i, q) in (first..).zip(q.chunks_exact_mut(n)) {
+            spline::blend(cp, n, i / k, spline::basis(spline::sample_u(i % k, k)), q);
+            self.hold(q);
+        }
+        let mut costs = [0.0; LANES];
+        let costs = &mut costs[..out.len() / n];
+        let w = &self.o.collision;
+        self.lanes
+            .cost_at::<true>(self.world, w, q, costs, out, &mut s.lanes);
+        if let Some(region) = self.region {
+            for (q, out) in q.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+                self.robot.fk_into(q, &mut s.fk);
+                region.cost(self.robot, &s.fk, Some(out), &mut s.constraint);
+            }
+        }
+    }
+
+    /// Collision and constraint costs of up to eight of the line search's samples from `first` on
+    /// (each step's samples in turn) of the candidate paths `x + alpha d`, into `out`. Must match
+    /// `traj_costs` in kernels.wgsl.
+    fn costs(&self, x: &[f32], d: &[f32], first: usize, out: &mut [f32], s: &mut SampleScratch) {
+        let (n, k) = (self.robot.dof(), self.o.samples_per_span);
+        let samples = (x.len() / n - 3) * k;
+        let q = &mut s.q[..out.len() * n];
+        for (item, q) in (first..).zip(q.chunks_exact_mut(n)) {
+            let (alpha, i) = (LINE_SEARCH[item / samples], item % samples);
+            let w = spline::basis(spline::sample_u(i % k, k));
+            for (j, q) in q.iter_mut().enumerate() {
+                let c = |t: usize| candidate(self.robot, x, d, alpha, i / k + t, j);
+                *q = w[0] * c(0) + w[1] * c(1) + w[2] * c(2) + w[3] * c(3);
+            }
+            self.hold(q);
+        }
+        let w = &self.o.collision;
+        self.lanes
+            .cost_at::<false>(self.world, w, q, out, &mut [], &mut s.lanes);
+        if let Some(region) = self.region {
+            for (q, out) in q.chunks_exact(n).zip(out) {
+                self.robot.fk_into(q, &mut s.fk);
+                *out += region.cost(self.robot, &s.fk, None, &mut s.constraint);
+            }
+        }
+    }
+
+    /// Puts the held joints of `q` where they are held: a blend of equal values rounds.
+    fn hold(&self, q: &mut [f32]) {
+        for &(j, at) in self.held {
+            q[j] = at;
+        }
     }
 }
 
@@ -2635,47 +2740,6 @@ fn candidate(robot: &Robot, x: &[f32], d: &[f32], alpha: f32, t: usize, j: usize
     }
     let [lo, hi] = robot.bounds(j);
     (x[i] + alpha * d[i]).clamp(lo, hi)
-}
-
-/// Collision cost at sample `s` of span `span` of the candidate path `x + alpha d`, and with
-/// `REGION` `region`'s if any. Must match `traj_costs` in kernels.wgsl.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the scalar twin of a kernel, which takes the same inputs"
-)]
-#[cfg(feature = "plan")]
-fn traj_cost<const REGION: bool>(
-    robot: &Robot,
-    world: &CpuWorld,
-    region: Option<&Region>,
-    x: &[f32],
-    d: &[f32],
-    alpha: f32,
-    span: usize,
-    s: usize,
-    o: &PlanSettings,
-    scratch: &mut Scratch,
-) -> f32 {
-    let n = robot.dof();
-    let w = spline::basis(spline::sample_u(s, o.samples_per_span));
-    for j in 0..n {
-        let c = |i: usize| candidate(robot, x, d, alpha, span + i, j);
-        scratch.q[j] = w[0] * c(0) + w[1] * c(1) + w[2] * c(2) + w[3] * c(3);
-    }
-    robot.fk_into(&scratch.q, &mut scratch.fk);
-    let cost = collision::<false, false>(
-        robot,
-        world,
-        &scratch.fk,
-        &o.collision,
-        &mut [],
-        &mut scratch.collision,
-    )
-    .cost;
-    match region {
-        Some(r) if REGION => cost + r.cost(robot, &scratch.fk, None, &mut scratch.constraint),
-        _ => cost,
-    }
 }
 
 #[cfg(feature = "plan")]
@@ -2850,23 +2914,24 @@ fn lbfgs_direction(st: &mut Lbfgs, n: usize, o: &PlanSettings) {
 }
 
 #[cfg(feature = "plan")]
-/// `f(scratch, index, chunk)` over `size`-long chunks of `data`: on the pool's threads, each with
-/// its own scratch, when `parallel`; otherwise in order with `scratch`.
-fn each_chunk<T: Send>(
+/// `f(scratch, first, chunk)` over chunks of `data` of eight samples each, `size` values to a
+/// sample, `first` the chunk's first sample: on the pool's threads, each with its own scratch, when
+/// `parallel`; otherwise in order with `scratch`.
+fn each_eight(
     parallel: bool,
-    robot: &Robot,
-    scratch: &mut Scratch,
-    data: &mut [T],
+    fresh: impl Fn() -> SampleScratch + Send + Sync,
+    scratch: &mut SampleScratch,
+    data: &mut [f32],
     size: usize,
-    f: impl Fn(&mut Scratch, usize, &mut [T]) + Sync,
+    f: impl Fn(&mut SampleScratch, usize, &mut [f32]) + Send + Sync,
 ) {
     if parallel {
-        data.par_chunks_mut(size)
+        data.par_chunks_mut(LANES * size)
             .enumerate()
-            .for_each_init(|| Scratch::new(robot), |s, (i, chunk)| f(s, i, chunk));
+            .for_each_init(fresh, |s, (i, chunk)| f(s, i * LANES, chunk));
     } else {
-        for (i, chunk) in data.chunks_mut(size).enumerate() {
-            f(scratch, i, chunk);
+        for (i, chunk) in data.chunks_mut(LANES * size).enumerate() {
+            f(scratch, i * LANES, chunk);
         }
     }
 }
@@ -2875,8 +2940,13 @@ fn each_chunk<T: Send>(
 /// Optimizes one path's control points in place in `world`, holding the three at each end fixed,
 /// keeping `region`'s constraints if any, and stops between rounds once `deadline` passes. With
 /// `parallel`, its samples are spread over the current pool's threads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a path's optimizer and one run of it, in one call"
+)]
 pub(crate) fn optimize_path(
     robot: &Robot,
+    lanes: &Lanes,
     world: &CpuWorld,
     region: Option<Arc<Region>>,
     tr: &mut [f32],
@@ -2884,499 +2954,8 @@ pub(crate) fn optimize_path(
     deadline: Option<Instant>,
     parallel: bool,
 ) {
-    let mut optimizer = PathOptimizer::new(robot, tr.len() / robot.dof(), o, region);
-    optimizer.run(robot, world, tr, o.iterations, deadline, parallel);
-}
-
-#[cfg(feature = "plan")]
-/// Precomputed stationary geometry and link-pair schedule for [`PathOptimizer`] when joints are
-/// held fixed, so only the moving joints' links, spheres, and incident pairs run per sample.
-struct HeldOpt {
-    held_joints: Vec<usize>,
-    free_joints: Vec<usize>,
-    held_mask: Vec<bool>,
-    start: Vec<f32>,
-    link_moving: Vec<bool>,
-    moving_links: Vec<usize>,
-    moving_sphere_links: Vec<usize>,
-    moving_world_links: Vec<usize>,
-    intra_moving_pairs: Vec<(usize, usize)>,
-    stationary_groups: Vec<StationaryGroup>,
-    stationary_fk: Fk,
-    stationary_centers: Vec<Vec3>,
-    stationary_bounds: Vec<Vec3>,
-    stationary_clusters: Vec<Vec3>,
-}
-
-#[cfg(feature = "plan")]
-struct StationaryGroup {
-    aabb: (Vec3, Vec3),
-    /// `(moving_link, stationary_link)` pairs checked when `moving_aabb` overlaps `aabb`.
-    pairs: Vec<(usize, usize)>,
-}
-
-#[cfg(feature = "plan")]
-impl HeldOpt {
-    fn new(robot: &Robot, hold: &[usize], start: &[f32]) -> Self {
-        let n = robot.dof();
-        let nl = robot.links.len();
-        let mut held_mask = vec![false; n];
-        for &j in hold {
-            held_mask[j] = true;
-        }
-        let held_joints: Vec<usize> = (0..n).filter(|&j| held_mask[j]).collect();
-        let free_joints: Vec<usize> = (0..n).filter(|&j| !held_mask[j]).collect();
-        let mut link_moving = vec![false; nl];
-        for (i, link) in robot.links.iter().enumerate() {
-            let parent_moves = link.parent.is_some_and(|p| link_moving[p]);
-            let self_moves = link.joint.actuation().is_some_and(|(j, _)| !held_mask[j]);
-            link_moving[i] = parent_moves || self_moves;
-        }
-        let moving_links: Vec<usize> = (0..nl).filter(|&i| link_moving[i]).collect();
-        let moving_sphere_links: Vec<usize> = (0..nl)
-            .filter(|&i| link_moving[i] && robot.sphere_ranges[i][1] > 0)
-            .collect();
-        let moving_world_links: Vec<usize> = (0..nl)
-            .filter(|&i| {
-                link_moving[i] && robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty()
-            })
-            .collect();
-        let stationary_fk = robot.fk(start);
-        let stationary_centers: Vec<Vec3> = robot
-            .spheres
-            .iter()
-            .map(|sp| stationary_fk.rot[sp.link] * sp.center + stationary_fk.pos[sp.link])
-            .collect();
-        let stationary_bounds: Vec<Vec3> = robot
-            .link_bounds
-            .iter()
-            .enumerate()
-            .map(|(l, b)| {
-                if robot.sphere_ranges[l][1] > 0 {
-                    stationary_fk.rot[l] * Vec3::new(b[0], b[1], b[2]) + stationary_fk.pos[l]
-                } else {
-                    Vec3::ZERO
-                }
-            })
-            .collect();
-        let mut stationary_clusters = if robot.has_clusters {
-            vec![Vec3::ZERO; robot.link_clusters.len()]
-        } else {
-            Vec::new()
-        };
-        if robot.has_clusters {
-            for (link, &[base, count]) in robot.cluster_ranges.iter().enumerate() {
-                if count > 1 {
-                    let (base, count) = (base as usize, count as usize);
-                    let (r, p) = (stationary_fk.rot[link], stationary_fk.pos[link]);
-                    for (dst, &cl) in stationary_clusters[base..base + count]
-                        .iter_mut()
-                        .zip(&robot.link_clusters[base..base + count])
-                    {
-                        *dst = r * Vec3::new(cl[0], cl[1], cl[2]) + p;
-                    }
-                }
-            }
-        }
-        // Group stationary links by their top-most non-root ancestor (typically one group per
-        // stationary arm) so separated stationary arms skip all their link pairs in one AABB test.
-        let mut root_group = vec![0usize; nl];
-        for (i, link) in robot.links.iter().enumerate() {
-            root_group[i] = match link.parent {
-                None => i,
-                Some(p) if robot.links[p].parent.is_none() => i,
-                Some(p) => root_group[p],
-            };
-        }
-        let mut intra_moving_pairs = Vec::new();
-        let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
-            std::collections::BTreeMap::new();
-        for lp in &robot.self_link_pairs {
-            let (a, b) = (lp.a as usize, lp.b as usize);
-            match (link_moving[a], link_moving[b]) {
-                (false, false) => {}
-                (true, true) => intra_moving_pairs.push((a, b)),
-                (true, false) => by_group.entry(root_group[b]).or_default().push((a, b)),
-                (false, true) => by_group.entry(root_group[a]).or_default().push((b, a)),
-            }
-        }
-        let stationary_groups = by_group
-            .into_values()
-            .map(|pairs| {
-                let mut lo = Vec3::splat(f32::INFINITY);
-                let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                for &(_, s_link) in &pairs {
-                    let c = stationary_bounds[s_link];
-                    let (l_lo, l_hi) = outward_aabb(c, robot.link_bounds[s_link][3]);
-                    lo = lo.min(l_lo);
-                    hi = hi.max(l_hi);
-                }
-                StationaryGroup {
-                    aabb: (lo, hi),
-                    pairs,
-                }
-            })
-            .collect();
-        Self {
-            held_joints,
-            free_joints,
-            held_mask,
-            start: start.to_vec(),
-            link_moving,
-            moving_links,
-            moving_sphere_links,
-            moving_world_links,
-            intra_moving_pairs,
-            stationary_groups,
-            stationary_fk,
-            stationary_centers,
-            stationary_bounds,
-            stationary_clusters,
-        }
-    }
-
-    fn init_scratch(&self, robot: &Robot) -> Scratch {
-        let mut s = Scratch::new(robot);
-        self.seed_scratch(&mut s);
-        s
-    }
-
-    fn seed_scratch(&self, s: &mut Scratch) {
-        s.q.copy_from_slice(&self.start);
-        s.fk.clone_from(&self.stationary_fk);
-        s.collision
-            .centers
-            .copy_from_slice(&self.stationary_centers);
-        s.collision
-            .bound_centers
-            .copy_from_slice(&self.stationary_bounds);
-        s.collision
-            .cluster_centers
-            .copy_from_slice(&self.stationary_clusters);
-    }
-}
-
-#[cfg(feature = "plan")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hot held-joint self-collision pair helper"
-)]
-#[inline]
-fn self_pair_held<const GRADIENT: bool>(
-    robot: &Robot,
-    w: &CollisionWeights,
-    (bc_all, cc_all): (&[Vec3], &[Vec3]),
-    sc: &[Vec3],
-    (la, lb): (usize, usize),
-    (move_a, move_b): (bool, bool),
-    cost: &mut f32,
-    touched: &mut bool,
-    (force, moment): (&mut [Vec3], &mut [Vec3]),
-) {
-    let gate = w.self_margin.max(0.0);
-    let slack_gate = gate * RADIUS_PAD_SCALE + 1e-5;
-    let (ba, bb) = (robot.link_bounds[la], robot.link_bounds[lb]);
-    let (ca_bound0, cb_bound0) = (bc_all[la], bc_all[lb]);
-    let (ra_bound, rb_bound) = (
-        outward_radius(ca_bound0, ba[3]),
-        outward_radius(cb_bound0, bb[3]),
-    );
-    let reach = slack_gate + ra_bound + rb_bound;
-    if (ca_bound0 - cb_bound0).length_squared() > reach * reach {
-        return;
-    }
-    let [ca_base0, nca0] = robot.cluster_ranges[la].map(|v| v as usize);
-    let [cb_base0, ncb0] = robot.cluster_ranges[lb].map(|v| v as usize);
-    if !robot.has_clusters || (nca0 <= 1 && ncb0 <= 1) {
-        let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
-        let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
-        let a_side = &robot.spheres[first_a..first_a + count_a];
-        let b_side = &robot.spheres[first_b..first_b + count_b];
-        let b_centers = &sc[first_b..first_b + count_b];
-        for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
-            let ra_s = sa.radius + sa.self_buffer;
-            let r = slack_gate + rb_bound + ra_s;
-            if r > 0.0 && (pa - cb_bound0).length_squared() > r * r {
-                continue;
-            }
-            for (sb, &pb) in b_side.iter().zip(b_centers) {
-                let rb_s = sb.radius + sb.self_buffer;
-                let diff = pa - pb;
-                let d2 = diff.length_squared();
-                let thresh = w.self_margin + ra_s + rb_s + 1e-5;
-                if thresh <= 0.0 || d2 >= thresh * thresh {
-                    continue;
-                }
-                let dist = d2.sqrt();
-                let pen = w.self_margin - (dist - ra_s - rb_s);
-                if pen > 0.0 {
-                    *cost += w.self_collision * pen * pen;
-                    if GRADIENT {
-                        let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
-                        let g = 2.0 * w.self_collision * pen * u;
-                        if move_a {
-                            force[la] -= g;
-                            moment[la] -= pa.cross(g);
-                            *touched = true;
-                        }
-                        if move_b {
-                            force[lb] += g;
-                            moment[lb] += pb.cross(g);
-                            *touched = true;
-                        }
-                    }
-                }
-            }
-        }
-        return;
-    }
-    let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
-    let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
-    for ca_i in 0..nca0 {
-        let (ca_c, ca_r) = if nca0 > 1 {
-            let cl_a = robot.link_clusters[ca_base0 + ca_i];
-            let cc = cc_all[ca_base0 + ca_i];
-            let cr = outward_radius(cc, cl_a[3]);
-            let r = slack_gate + cr + rb_bound;
-            if r > 0.0 && (cc - cb_bound0).length_squared() > r * r {
-                continue;
-            }
-            (cc, cr)
-        } else {
-            (ca_bound0, ra_bound)
-        };
-        let a_start = first_a + ca_i * CLUSTER_SIZE;
-        let a_end = if nca0 > 1 {
-            (a_start + CLUSTER_SIZE).min(first_a + count_a)
-        } else {
-            first_a + count_a
-        };
-        for cb_i in 0..ncb0 {
-            let (cb_c, cb_r) = if ncb0 > 1 {
-                let cl_b = robot.link_clusters[cb_base0 + cb_i];
-                let cc = cc_all[cb_base0 + cb_i];
-                let cr = outward_radius(cc, cl_b[3]);
-                let r = slack_gate + ca_r + cr;
-                if r > 0.0 && (ca_c - cc).length_squared() > r * r {
-                    continue;
-                }
-                (cc, cr)
-            } else {
-                (cb_bound0, rb_bound)
-            };
-            let b_start = first_b + cb_i * CLUSTER_SIZE;
-            let b_end = if ncb0 > 1 {
-                (b_start + CLUSTER_SIZE).min(first_b + count_b)
-            } else {
-                first_b + count_b
-            };
-            for sa_idx in a_start..a_end {
-                let sa = &robot.spheres[sa_idx];
-                let pa = sc[sa_idx];
-                let ra_s = sa.radius + sa.self_buffer;
-                let r = slack_gate + ra_s + cb_r;
-                if r > 0.0 && (pa - cb_c).length_squared() > r * r {
-                    continue;
-                }
-                for sb_idx in b_start..b_end {
-                    let sb = &robot.spheres[sb_idx];
-                    let pb = sc[sb_idx];
-                    let rb_s = sb.radius + sb.self_buffer;
-                    let diff = pa - pb;
-                    let d2 = diff.length_squared();
-                    let thresh = w.self_margin + ra_s + rb_s + 1e-5;
-                    if thresh <= 0.0 || d2 >= thresh * thresh {
-                        continue;
-                    }
-                    let dist = d2.sqrt();
-                    let pen = w.self_margin - (dist - ra_s - rb_s);
-                    if pen > 0.0 {
-                        *cost += w.self_collision * pen * pen;
-                        if GRADIENT {
-                            let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
-                            let g = 2.0 * w.self_collision * pen * u;
-                            if move_a {
-                                force[la] -= g;
-                                moment[la] -= pa.cross(g);
-                                *touched = true;
-                            }
-                            if move_b {
-                                force[lb] += g;
-                                moment[lb] += pb.cross(g);
-                                *touched = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(feature = "plan")]
-/// Collision cost (and optional free-joint gradient) updating only the moving links of `held`.
-fn collision_held<const GRADIENT: bool>(
-    robot: &Robot,
-    world: &CpuWorld,
-    held: &HeldOpt,
-    fk: &Fk,
-    w: &CollisionWeights,
-    grad: &mut [f32],
-    buffers: &mut CollisionBuffers,
-) -> f32 {
-    let (rot, pos) = (&fk.rot[..], &fk.pos[..]);
-    let CollisionBuffers {
-        centers: sc,
-        bound_centers: bc_all,
-        cluster_centers: cc_all,
-        force,
-        moment,
-    } = buffers;
-    let gate = w.self_margin.max(0.0);
-    let mut mov_lo = Vec3::splat(f32::INFINITY);
-    let mut mov_hi = Vec3::splat(f32::NEG_INFINITY);
-    for &link in &held.moving_sphere_links {
-        let (r, p) = (rot[link], pos[link]);
-        let [first, count] = robot.sphere_ranges[link].map(|v| v as usize);
-        for s in first..first + count {
-            sc[s] = r * robot.spheres[s].center + p;
-        }
-        let b = robot.link_bounds[link];
-        let bc = r * Vec3::new(b[0], b[1], b[2]) + p;
-        bc_all[link] = bc;
-        let (l_lo, l_hi) = outward_aabb(bc, b[3] + gate + 1e-4);
-        mov_lo = mov_lo.min(l_lo);
-        mov_hi = mov_hi.max(l_hi);
-        if robot.has_clusters {
-            let [base, ccount] = robot.cluster_ranges[link].map(|v| v as usize);
-            if ccount > 1 {
-                for (dst, &cl) in cc_all[base..base + ccount]
-                    .iter_mut()
-                    .zip(&robot.link_clusters[base..base + ccount])
-                {
-                    *dst = r * Vec3::new(cl[0], cl[1], cl[2]) + p;
-                }
-            }
-        }
-    }
-    let sc = &sc[..];
-    let bc_all = &bc_all[..];
-    let cc_all = &cc_all[..];
-    let mut touched = false;
-    let (mut cost, mut wmin) = (0.0f32, FAR);
-    let world_gate = w.margin.max(0.0);
-    let guarded = world.primitive_touch.has_guards();
-    for &link in &held.moving_world_links {
-        let [first, count] = robot.sphere_ranges[link];
-        let b = robot.link_bounds[link];
-        let bc = bc_all[link];
-        for run in &world.runs {
-            if run.grids {
-                (cost, wmin, touched) = grid_run::<GRADIENT>(
-                    robot,
-                    world,
-                    run,
-                    (link, bc, b[3]),
-                    sc,
-                    w,
-                    (cost, wmin, touched),
-                    (force.as_mut_slice(), moment.as_mut_slice()),
-                );
-                continue;
-            }
-            if guarded {
-                (cost, wmin, touched) = primitive_run_guarded::<GRADIENT>(
-                    robot,
-                    world,
-                    run,
-                    (link, bc, b[3]),
-                    sc,
-                    w,
-                    (cost, wmin, touched),
-                    (force.as_mut_slice(), moment.as_mut_slice()),
-                );
-                continue;
-            }
-            for j in run.first..run.end {
-                if world.primitive_touch.contains(j, link) {
-                    continue;
-                }
-                let o = &world.primitives[j];
-                let gap = obstacle_distance(o, &bc).0 - b[3];
-                if gap > world_gate {
-                    continue;
-                }
-                for s in first as usize..(first + count) as usize {
-                    let (dist, g) = obstacle_distance(o, &sc[s]);
-                    world_sphere!(
-                        robot, w, sc, s, link, dist, g, cost, wmin, touched, force, moment
-                    );
-                }
-            }
-        }
-    }
-    let _ = wmin;
-    for &(la, lb) in &held.intra_moving_pairs {
-        self_pair_held::<GRADIENT>(
-            robot,
-            w,
-            (bc_all, cc_all),
-            sc,
-            (la, lb),
-            (/* move_a */ true, /* move_b */ true),
-            &mut cost,
-            &mut touched,
-            (force, moment),
-        );
-    }
-    for group in &held.stationary_groups {
-        let (glo, ghi) = group.aabb;
-        if mov_hi.x < glo.x
-            || ghi.x < mov_lo.x
-            || mov_hi.y < glo.y
-            || ghi.y < mov_lo.y
-            || mov_hi.z < glo.z
-            || ghi.z < mov_lo.z
-        {
-            continue;
-        }
-        for &(m_link, s_link) in &group.pairs {
-            self_pair_held::<GRADIENT>(
-                robot,
-                w,
-                (bc_all, cc_all),
-                sc,
-                (m_link, s_link),
-                (/* move_a */ true, /* move_b */ false),
-                &mut cost,
-                &mut touched,
-                (force, moment),
-            );
-        }
-    }
-    if GRADIENT && touched {
-        for &i in held.moving_links.iter().rev() {
-            let link = &robot.links[i];
-            let (f, m) = (force[i], moment[i]);
-            (force[i], moment[i]) = (Vec3::ZERO, Vec3::ZERO);
-            match link.joint {
-                JointKind::Revolute { dof, curve, .. } if !held.held_mask[dof] => {
-                    grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(m - pos[i].cross(f));
-                }
-                JointKind::Prismatic { dof, curve, .. } if !held.held_mask[dof] => {
-                    grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(f);
-                }
-                JointKind::Fixed | JointKind::Revolute { .. } | JointKind::Prismatic { .. } => {}
-            }
-            if let Some(p) = link.parent
-                && held.link_moving[p]
-            {
-                force[p] += f;
-                moment[p] += m;
-            }
-        }
-    }
-    cost
+    let mut optimizer = PathOptimizer::new(robot, tr.len() / robot.dof(), o, region, vec![]);
+    optimizer.run(robot, lanes, world, tr, o.iterations, deadline, parallel);
 }
 
 #[cfg(feature = "plan")]
@@ -3386,11 +2965,12 @@ pub(crate) struct PathOptimizer {
     o: PlanSettings,
     /// The constraints its samples keep, as costs (`Region::inset`).
     region: Option<Arc<Region>>,
-    /// When joints are held fixed (`Repair`), caches stationary FK, spheres, and bounds.
-    held: Option<Box<HeldOpt>>,
+    /// The joints it holds fixed, and where.
+    held: Vec<(usize, f32)>,
+    /// Made by the first run.
+    scratch: Option<SampleScratch>,
     st: Lbfgs,
     sample_grad: Vec<f32>,
-    scratch: Scratch,
     /// The next round; the first only prices the seed, whose direction is still zero.
     round: u32,
     /// Whether the last round moved the path and its next direction is still to find.
@@ -3405,43 +2985,17 @@ impl PathOptimizer {
         points: usize,
         o: &PlanSettings,
         region: Option<Arc<Region>>,
+        held: Vec<(usize, f32)>,
     ) -> Self {
         let n = robot.dof();
         let samples = (points - 3) * o.samples_per_span;
         Self {
             o: *o,
             region,
-            held: None,
+            held,
+            scratch: None,
             st: Lbfgs::new(points, n, samples, o),
             sample_grad: vec![0.0; samples * n],
-            scratch: Scratch::new(robot),
-            round: 0,
-            direction_due: false,
-            over: false,
-        }
-    }
-
-    /// [`Self::new`] for a path with `hold` joints fixed at `start`: caches stationary links,
-    /// spheres, and bounds across all rounds and keeps held joints fixed during optimization.
-    pub(crate) fn new_held(
-        robot: &Robot,
-        points: usize,
-        o: &PlanSettings,
-        region: Option<Arc<Region>>,
-        hold: &[usize],
-        start: &[f32],
-    ) -> Self {
-        let held = Box::new(HeldOpt::new(robot, hold, start));
-        let scratch = held.init_scratch(robot);
-        let n = robot.dof();
-        let samples = (points - 3) * o.samples_per_span;
-        Self {
-            o: *o,
-            region,
-            held: Some(held),
-            st: Lbfgs::new(points, n, samples, o),
-            sample_grad: vec![0.0; samples * n],
-            scratch,
             round: 0,
             direction_due: false,
             over: false,
@@ -3456,34 +3010,14 @@ impl PathOptimizer {
     /// Runs the rounds up to and including `through` (at most the options' iterations) on `tr`,
     /// the path the earlier rounds left, or until `deadline` passes. With `parallel`, samples are
     /// spread over the current pool's threads.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the search's thread lends the optimizer what it runs on"
+    )]
     pub(crate) fn run(
         &mut self,
         robot: &Robot,
-        world: &CpuWorld,
-        tr: &mut [f32],
-        through: u32,
-        deadline: Option<Instant>,
-        parallel: bool,
-    ) {
-        if self.held.is_some() {
-            if self.region.is_some() {
-                self.rounds_held::<true>(robot, world, tr, through, deadline, parallel);
-            } else {
-                self.rounds_held::<false>(robot, world, tr, through, deadline, parallel);
-            }
-            return;
-        }
-        if self.region.is_some() {
-            self.rounds::<true>(robot, world, tr, through, deadline, parallel);
-        } else {
-            self.rounds::<false>(robot, world, tr, through, deadline, parallel);
-        }
-    }
-
-    #[inline(never)]
-    fn rounds_held<const REGION: bool>(
-        &mut self,
-        robot: &Robot,
+        lanes: &Lanes,
         world: &CpuWorld,
         tr: &mut [f32],
         through: u32,
@@ -3494,155 +3028,38 @@ impl PathOptimizer {
             o,
             region,
             held,
+            scratch,
             st,
             sample_grad,
-            scratch,
             ..
         } = self;
-        let held = held.as_deref().expect("held cache present");
-        let region = region.as_deref();
-        let (n, k) = (robot.dof(), o.samples_per_span);
-        let (t_count, samples) = (tr.len() / n, (tr.len() / n - 3) * k);
-        // Pin held joints on entry so every sample uses the cached stationary kinematics.
-        for row in tr.chunks_exact_mut(n) {
-            for &j in &held.held_joints {
-                row[j] = held.start[j];
-            }
-        }
-        while !self.over && self.round <= through.min(o.iterations) {
-            if self.direction_due {
-                let tr_ref = &*tr;
-                let eval_grad = |s: &mut Scratch, i: usize, g: &mut [f32]| {
-                    let (span, sub) = (i / k, i % k);
-                    let w = spline::basis(spline::sample_u(sub, k));
-                    for &j in &held.free_joints {
-                        s.q[j] = w[0] * tr_ref[span * n + j]
-                            + w[1] * tr_ref[(span + 1) * n + j]
-                            + w[2] * tr_ref[(span + 2) * n + j]
-                            + w[3] * tr_ref[(span + 3) * n + j];
-                    }
-                    robot.fk_subset(&s.q, &held.moving_links, &mut s.fk);
-                    g.fill(0.0);
-                    collision_held::<true>(
-                        robot,
-                        world,
-                        held,
-                        &s.fk,
-                        &o.collision,
-                        g,
-                        &mut s.collision,
-                    );
-                    if REGION && let Some(region) = region {
-                        region.cost(robot, &s.fk, Some(g), &mut s.constraint);
-                        for &j in &held.held_joints {
-                            g[j] = 0.0;
-                        }
-                    }
-                };
-                if parallel {
-                    sample_grad
-                        .par_chunks_mut(n)
-                        .enumerate()
-                        .for_each_init(|| held.init_scratch(robot), |s, (i, g)| eval_grad(s, i, g));
-                } else {
-                    for (i, g) in sample_grad.chunks_mut(n).enumerate() {
-                        eval_grad(scratch, i, g);
-                    }
-                }
-                for t in 3..t_count - 3 {
-                    let grad_row = &mut st.grad[t * n..(t + 1) * n];
-                    traj_grad(tr, sample_grad, n, t, o, grad_row);
-                    for &j in &held.held_joints {
-                        grad_row[j] = 0.0;
-                    }
-                }
-                lbfgs_direction(st, n, o);
-                self.direction_due = false;
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                self.over = true;
-                break;
-            }
-            let tr_ref = &*tr;
-            let dir = &st.dir;
-            let eval_cost = |s: &mut Scratch, idx: usize, cost: &mut [f32]| {
-                let (c, i) = (idx / samples, idx % samples);
-                let (span, sub) = (i / k, i % k);
-                let alpha = LINE_SEARCH[c];
-                let w = spline::basis(spline::sample_u(sub, k));
-                for &j in &held.free_joints {
-                    let c_at = |m: usize| candidate(robot, tr_ref, dir, alpha, span + m, j);
-                    s.q[j] = w[0] * c_at(0) + w[1] * c_at(1) + w[2] * c_at(2) + w[3] * c_at(3);
-                }
-                robot.fk_subset(&s.q, &held.moving_links, &mut s.fk);
-                let val = collision_held::<false>(
-                    robot,
-                    world,
-                    held,
-                    &s.fk,
-                    &o.collision,
-                    &mut [],
-                    &mut s.collision,
-                );
-                cost[0] = match region {
-                    Some(r) if REGION => val + r.cost(robot, &s.fk, None, &mut s.constraint),
-                    _ => val,
-                };
-            };
-            if parallel {
-                st.costs
-                    .par_chunks_mut(1)
-                    .enumerate()
-                    .for_each_init(|| held.init_scratch(robot), |s, (i, c)| eval_cost(s, i, c));
-            } else {
-                for (i, c) in st.costs.chunks_mut(1).enumerate() {
-                    eval_cost(scratch, i, c);
-                }
-            }
-            let steepest = st.count == 0;
-            traj_search(robot, tr, st, o);
-            if self.round == o.iterations || (steepest && st.started && !st.pending) {
-                self.over = true;
-            } else {
-                self.direction_due = true;
-            }
-            self.round += 1;
-        }
-    }
-
-    /// `run`, with the constraints' costs compiled in only with `REGION`: inlined beside the
-    /// collision checks, they grow the sample loops of plans that keep none.
-    // With `REGION` for every plan, the `latency` example's plans of 16 problems of 4 optimized
-    // seeds took 3% to 5% longer on the CPU of a Ryzen AI Max+ 395, and those of 256 from 1% less
-    // to 1.5% longer, at one codegen unit and at sixteen; unmeasured on Apple silicon.
-    fn rounds<const REGION: bool>(
-        &mut self,
-        robot: &Robot,
-        world: &CpuWorld,
-        tr: &mut [f32],
-        through: u32,
-        deadline: Option<Instant>,
-        parallel: bool,
-    ) {
-        let Self {
+        let pricing = SamplePricing {
+            robot,
+            lanes,
+            world,
+            region: region.as_deref(),
+            held,
             o,
-            region,
-            st,
-            sample_grad,
-            scratch,
-            ..
-        } = self;
-        let region = region.as_deref();
-        let (n, k) = (robot.dof(), o.samples_per_span);
-        let (t_count, samples) = (tr.len() / n, (tr.len() / n - 3) * k);
+        };
+        let fresh = || pricing.scratch();
+        let scratch = scratch.get_or_insert_with(fresh);
+        let n = robot.dof();
+        for row in tr.chunks_exact_mut(n) {
+            pricing.hold(row);
+        }
+        let t_count = tr.len() / n;
         while !self.over && self.round <= through.min(o.iterations) {
             if self.direction_due {
                 let tr_ref = &*tr;
-                each_chunk(parallel, robot, scratch, sample_grad, n, |s, i, g| {
-                    traj_sample_grad::<REGION>(robot, world, region, tr_ref, i / k, i % k, o, g, s);
+                each_eight(parallel, fresh, scratch, sample_grad, n, |s, first, g| {
+                    pricing.gradients(tr_ref, first, g, s);
                 });
                 for t in 3..t_count - 3 {
-                    traj_grad(tr, sample_grad, n, t, o, &mut st.grad[t * n..(t + 1) * n]);
+                    let grad = &mut st.grad[t * n..(t + 1) * n];
+                    traj_grad(tr, sample_grad, n, t, o, grad);
+                    for &(j, _) in &*held {
+                        grad[j] = 0.0;
+                    }
                 }
                 lbfgs_direction(st, n, o);
                 self.direction_due = false;
@@ -3653,21 +3070,16 @@ impl PathOptimizer {
             }
             let tr_ref = &*tr;
             let dir = &st.dir;
-            each_chunk(parallel, robot, scratch, &mut st.costs, 1, |s, i, cost| {
-                let (c, i) = (i / samples, i % samples);
-                cost[0] = traj_cost::<REGION>(
-                    robot,
-                    world,
-                    region,
-                    tr_ref,
-                    dir,
-                    LINE_SEARCH[c],
-                    i / k,
-                    i % k,
-                    o,
-                    s,
-                );
-            });
+            each_eight(
+                parallel,
+                fresh,
+                scratch,
+                &mut st.costs,
+                1,
+                |s, first, costs| {
+                    pricing.costs(tr_ref, dir, first, costs, s);
+                },
+            );
             let steepest = st.count == 0;
             traj_search(robot, tr, st, o);
             // A failed steepest-descent search leaves nothing to change in later rounds.
@@ -3840,64 +3252,84 @@ impl CpuBackend {
         let hand_joints: Vec<Vec<usize>> = (0..hands)
             .map(|h| self.robot.hand_joints(Hand(h)))
             .collect();
-        let errors: Vec<[f32; 2]> = self.pool.install(|| {
-            q.par_chunks_mut(n)
-                .enumerate()
-                .zip(batch.item_world.par_iter())
-                .map_init(
-                    || (Scratch::new(&self.robot), vec![None; hands]),
-                    |(scratch, goals), ((item, qi), &s)| {
-                        let problem = item / seeds;
-                        let item_targets = &batch.targets[problem * hands..][..hands];
-                        let world = &prepared[s.0];
-                        // A frozen problem's seeds take no steps.
-                        let frozen = batch.frozen.get(problem).copied().unwrap_or(false);
-                        let steps = if frozen { 0 } else { iterations };
-                        scratch.moving.fill(false);
-                        for (h, (goal, target)) in goals.iter_mut().zip(item_targets).enumerate() {
-                            *goal = target.map(|t| {
-                                let p = t.pose;
-                                (p.position, Mat3::from_quat(p.rotation))
-                            });
-                            if goal.is_some() {
-                                for &j in &hand_joints[h] {
-                                    scratch.moving[j] = true;
-                                }
-                            }
-                        }
-                        let item_held =
-                            batch.held.get(item * n..(item + 1) * n).unwrap_or_default();
-                        scratch.holding = item_held.contains(&true);
-                        for (m, &h) in scratch.moving.iter_mut().zip(item_held) {
-                            *m &= !h;
-                        }
-                        // A seed at rest stays there, so its remaining steps are skipped.
-                        for _ in 0..steps {
-                            if !ik_step(&self.robot, world, goals, qi, o, scratch) {
-                                break;
-                            }
-                        }
-                        self.robot.fk_into(qi, &mut scratch.fk);
-                        let mut worst = [0.0f32; 2];
-                        let both = goals.iter().zip(item_targets).enumerate();
-                        for (h, (goal, target)) in both {
-                            if let (Some(goal), Some(target)) = (goal, target) {
-                                let ee = self.robot.ee_links[h];
-                                let (_, mut pos_err, rot_err) =
-                                    pose_error(&scratch.fk, ee, goal, o.rotation_weight);
-                                if target.tool_position != Vec3::ZERO {
-                                    let off = target.tool_position;
-                                    let arm = goal.1 * off - scratch.fk.rot[ee] * off;
-                                    pos_err = (goal.0 - scratch.fk.pos[ee] + arm).length();
-                                }
-                                worst = [worst[0].max(pos_err), worst[1].max(rot_err)];
-                            }
-                        }
-                        worst
-                    },
-                )
-                .collect()
-        });
+        let mut errors = vec![[0.0f32; 2]; batch.item_world.len()];
+        let runs: Vec<IkRun<'_>> = q
+            .chunks_mut(seeds * n)
+            .zip(errors.chunks_mut(seeds))
+            .enumerate()
+            .flat_map(|(problem, (q, errors))| {
+                let runs = q.chunks_mut(LANES * n).zip(errors.chunks_mut(LANES));
+                runs.map(move |(q, errors)| (problem, q, errors))
+            })
+            .collect();
+        let scratch = || IkScratch {
+            goals: vec![None; hands],
+            moving: vec![false; n],
+            lanes: None,
+            one: None,
+        };
+        let solve = |s: &mut IkScratch, (problem, q, errors): IkRun<'_>| {
+            let IkScratch {
+                goals,
+                moving,
+                lanes,
+                one,
+            } = s;
+            let first = problem * seeds;
+            let targets = &batch.targets[problem * hands..][..hands];
+            moving.fill(false);
+            for (h, (goal, target)) in goals.iter_mut().zip(targets).enumerate() {
+                *goal = target.map(|t| {
+                    let p = t.pose;
+                    (p.position, Mat3::from_quat(p.rotation))
+                });
+                if goal.is_some() {
+                    for &j in &hand_joints[h] {
+                        moving[j] = true;
+                    }
+                }
+            }
+            let held = batch
+                .held
+                .get(first * n..(first + 1) * n)
+                .unwrap_or_default();
+            for (m, &h) in moving.iter_mut().zip(held) {
+                *m &= !h;
+            }
+            // A frozen problem's seeds take no steps.
+            let frozen = batch.frozen.get(problem).copied().unwrap_or(false);
+            let steps = if frozen { 0 } else { iterations };
+            let world = &prepared[batch.item_world[first].0];
+            if errors.len() < IK_LANES_FROM {
+                let one = one.get_or_insert_with(|| Scratch::new(&self.robot));
+                one.moving.copy_from_slice(moving);
+                one.holding = held.contains(&true);
+                for (q, errors) in q.chunks_exact_mut(n).zip(errors) {
+                    *errors = ik_alone(&self.robot, world, goals, targets, q, steps, o, one);
+                }
+            } else {
+                let lanes = lanes.get_or_insert_with(|| self.lanes.ik_scratch(&self.robot));
+                let problem = IkLanesProblem {
+                    world,
+                    goals,
+                    targets,
+                    moving,
+                    steps,
+                };
+                self.lanes.ik_at(&self.robot, problem, o, q, errors, lanes);
+            }
+        };
+        if runs.len() <= 1 {
+            // One run has nothing to share, so it wakes no thread of the pool: the few seeds a call
+            // for one target keeps past the screening are stepped here.
+            let mut s = scratch();
+            for run in runs {
+                solve(&mut s, run);
+            }
+        } else {
+            self.pool
+                .install(|| runs.into_par_iter().for_each_init(scratch, solve));
+        }
         Ok(errors)
     }
 }
@@ -4170,6 +3602,7 @@ impl Backend for CpuBackend {
                 .for_each(|((tr, &s), region)| {
                     optimize_path(
                         &self.robot,
+                        &self.lanes,
                         &prepared[s.0],
                         region.clone(),
                         tr,
@@ -4925,13 +4358,23 @@ mod tests {
             })
             .collect();
         let mut whole = path.clone();
-        optimize_path(&robot, &prepared[0], None, &mut whole, &o, None, false);
+        let lanes = Lanes::new(&robot);
+        optimize_path(
+            &robot,
+            &lanes,
+            &prepared[0],
+            None,
+            &mut whole,
+            &o,
+            None,
+            false,
+        );
         assert_ne!(
             whole, path,
             "the path must cross the box, or nothing moves it"
         );
         let mut split = path;
-        let mut optimizer = PathOptimizer::new(&robot, o.control_points, &o, None);
+        let mut optimizer = PathOptimizer::new(&robot, o.control_points, &o, None, vec![]);
         // The optimization may stop early (a failed steepest-descent step), but not before a few
         // rounds have resumed where the last call stopped.
         let mut calls = 0;
@@ -4939,7 +4382,15 @@ mod tests {
             if optimizer.finished() {
                 break;
             }
-            optimizer.run(&robot, &prepared[0], &mut split, through, None, false);
+            optimizer.run(
+                &robot,
+                &lanes,
+                &prepared[0],
+                &mut split,
+                through,
+                None,
+                false,
+            );
             calls += 1;
         }
         assert!(
@@ -5597,134 +5048,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[cfg(feature = "plan")]
-    #[test]
-    fn held_optimizer_matches_full_collision_gradient_on_free_joints() {
-        use crate::{Hand, Obstacle, Part, Pose, RobotOptions, World};
-
-        let panda_urdf = std::path::PathBuf::from("assets/franka/franka_panda.urdf");
-        let mut opts = RobotOptions::default();
-        for side in ["l", "r"] {
-            opts.ee_links.push(format!("{side}_ee_link"));
-            for j in [1, 2] {
-                opts.lock_joints
-                    .insert(format!("{side}_panda_finger_joint{j}"), 0.04);
-            }
-        }
-        opts.spheres.budget = Some(128);
-        let robot = Robot::assemble(
-            &[
-                Part {
-                    path: panda_urdf.clone(),
-                    prefix: "l_".into(),
-                    base: Pose::new(Vec3::Y * 0.25, glam::Quat::IDENTITY),
-                },
-                Part {
-                    path: panda_urdf,
-                    prefix: "r_".into(),
-                    base: Pose::new(Vec3::Y * -0.25, glam::Quat::IDENTITY),
-                },
-            ],
-            &opts,
-        )
-        .unwrap();
-        let mut world = World::default();
-        world.add(Obstacle::cuboid(
-            Vec3::new(0.35, 0.20, 0.50),
-            Vec3::splat(0.12),
-        ));
-        let worlds = prepare(&robot, &[world]).unwrap();
-        let cpu_world = &worlds[0];
-        let start = robot.default_q().to_vec();
-        let hold = robot.hand_joints(Hand(1));
-        let free = robot.hand_joints(Hand(0));
-        let held = HeldOpt::new(&robot, &hold, &start);
-        let mut q = start.clone();
-        // Move the free arm toward both the obstacle and the stationary arm so world + self
-        // penalties and gradients are active.
-        q[free[0]] -= 0.45;
-        q[free[1]] += 0.55;
-        q[free[3]] += 0.4;
-        let w = CollisionWeights {
-            world: 10.0,
-            self_collision: 10.0,
-            margin: 0.25,
-            self_margin: 0.25,
-        };
-        let mut full_scratch = Scratch::new(&robot);
-        robot.fk_into(&q, &mut full_scratch.fk);
-        let mut full_grad = vec![0.0f32; robot.dof()];
-        let full_out = collision::<true, false>(
-            &robot,
-            cpu_world,
-            &full_scratch.fk,
-            &w,
-            &mut full_grad,
-            &mut full_scratch.collision,
-        );
-        // Reference stationary-only cost (constant across all free-arm poses).
-        let mut base_scratch = Scratch::new(&robot);
-        robot.fk_into(&start, &mut base_scratch.fk);
-        let mut held_scratch = held.init_scratch(&robot);
-        held_scratch.q.copy_from_slice(&q);
-        robot.fk_subset(&held_scratch.q, &held.moving_links, &mut held_scratch.fk);
-        let mut held_grad = vec![0.0f32; robot.dof()];
-        let held_cost = collision_held::<true>(
-            &robot,
-            cpu_world,
-            &held,
-            &held_scratch.fk,
-            &w,
-            &mut held_grad,
-            &mut held_scratch.collision,
-        );
-        assert!(held_cost > 0.0, "test pose must activate collision cost");
-        assert!(
-            free.iter().any(|&j| held_grad[j].abs() > 1e-3),
-            "test pose must activate free-joint gradient"
-        );
-        for &j in &free {
-            assert!(
-                (held_grad[j] - full_grad[j]).abs() <= 1e-4 * (1.0 + full_grad[j].abs()),
-                "free joint {j} gradient mismatch: held={} full={}",
-                held_grad[j],
-                full_grad[j]
-            );
-        }
-        for &j in &hold {
-            assert_eq!(held_grad[j], 0.0, "held joint {j} must have zero gradient");
-        }
-        // Stationary-only cost difference must stay identical across another free-arm pose.
-        let diff1 = full_out.cost - held_cost;
-        let mut q2 = q.clone();
-        q2[free[0]] += 0.15;
-        robot.fk_into(&q2, &mut full_scratch.fk);
-        let full2 = collision::<false, false>(
-            &robot,
-            cpu_world,
-            &full_scratch.fk,
-            &w,
-            &mut [],
-            &mut full_scratch.collision,
-        )
-        .cost;
-        held_scratch.q.copy_from_slice(&q2);
-        robot.fk_subset(&held_scratch.q, &held.moving_links, &mut held_scratch.fk);
-        let held2 = collision_held::<false>(
-            &robot,
-            cpu_world,
-            &held,
-            &held_scratch.fk,
-            &w,
-            &mut [],
-            &mut held_scratch.collision,
-        );
-        let diff2 = full2 - held2;
-        assert!(
-            (diff1 - diff2).abs() <= 1e-4 * (1.0 + diff1.abs()),
-            "stationary offset must be constant: diff1={diff1} diff2={diff2}"
-        );
     }
 }

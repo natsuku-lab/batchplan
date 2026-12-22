@@ -109,13 +109,13 @@ On the exact scenes, 16 cores, from start and goal to a trajectory within the Pa
 
 `examples/benchmark.rs` runs every set in two modes: **plan**, to the set's first IK solution; and **IK + plan**, to the goal pose, `plan` solving IK and ending at the nearest collision-free solution ([pose goals](planning.md#planning-a-path)). A problem succeeds where the final `panda_hand` position is within 1 cm of the goal, its timed trajectory passes `Trajectory::check`, and independent CPU collision checks pass at 4× the planner's validation density, on cuRobo's spheres, which ship with batchplan. *Free ends* counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem, the first 20 problems of each set one at a time.
 
-**Runs:** best of three, 2026-11-29, 01d4f77; load 3.9 to 5.2 on the M4 Pro (its GPU also drives its display), 5.2 to 8.9 on the Ryzen and the Radeon; trimming off within 2%. All without `--meshes` but the mesh column: with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. The plan throughput of the Radeon and of the M4 Pro's GPU, and that GPU's plan p98, are from 9d49051 and bf2f5b9 (medians of three runs, each started at a load under 6), which 01d4f77 did not pass on unchanged searches.
+**Runs:** best of three, 2026-11-29, 01d4f77; load 3.9 to 5.2 on the M4 Pro (its GPU also drives its display), 5.2 to 8.9 on the Ryzen and the Radeon; trimming off within 2%. All without `--meshes` but the mesh column: with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. The plan throughput of the Radeon and of the M4 Pro's GPU, and that GPU's plan p98, are from 9d49051 and bf2f5b9 (medians of three runs, each started at a load under 6), which 01d4f77 did not pass on unchanged searches. The CPUs' IK + plan problems/s and times are from [the runs of 2026-12-21](#the-runs-of-2026-12-21).
 
 | Device | Free ends | Plan | IK + plan | IK + plan, clear on meshes | Plan, problems/s | Plan, time per problem (median / p98) | IK + plan, problems/s | IK + plan, time per problem (mean / p98) |
 |---|---|---|---|---|---|---|---|---|
-| M4 Pro CPU, 14 threads | 98.1% | 97.9% | 98.3% | 92.5% | 23,523 | 0.2 / 1.5 ms | 7,031 | 1 / 2 ms |
+| M4 Pro CPU, 14 threads | 98.1% | 97.9% | 98.3% | 92.5% | 23,523 | 0.2 / 1.5 ms | 12,105 | under 1 / 2 ms |
 | M4 Pro GPU | 98.1% | 97.9% | 98.3% | 92.5% | 22,734 | 0.2 / 1.4 ms | 6,546 | 3 / 7 ms |
-| Ryzen AI Max+ 395, 32 threads | 98.1% | 97.9% | 98.3% | 92.4% | 39,544 | 0.1 / 1.1 ms | 10,211 | under 1 / 2 ms |
+| Ryzen AI Max+ 395, 32 threads | 98.1% | 97.9% | 98.3% | 92.4% | 39,544 | 0.1 / 1.1 ms | 17,957 | under 1 / 1 ms |
 | Radeon 8060S | 98.1% | 97.9% | 98.3% | 92.3% | 34,121 | 0.1 / 1.1 ms | 11,592 | 2 / 4 ms |
 
 Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The motions take 1.3–3.4 s at the median across sets. Pose goals clear the meshes less often because IK chooses them on the spheres too.
@@ -126,22 +126,41 @@ Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The m
 
 | Machine | IK seeds/s, GPU / CPU (64 per target, 4 of them past the first 8 steps) | Planning, problems/s | End to end, GPU | End to end, CPU |
 |---|---|---|---|---|
-| Ryzen AI Max+ 395 and Radeon 8060S | 5,554,000 / 1,629,000 | 379,000 | **66,921 problems/s** | 22,463 problems/s (32 threads) |
-| M4 Pro | 1,706,000 / 1,177,000 | 231,000 | **22,586 problems/s** | 16,160 problems/s (14 threads) |
+| Ryzen AI Max+ 395 and Radeon 8060S | 5,554,000 / 4,881,000 | 379,000 | **66,921 problems/s** | 61,243 problems/s (32 threads) |
+| M4 Pro | 1,706,000 / 2,652,000 | 231,000 | 22,586 problems/s | **33,953 problems/s** (14 threads) |
 
-**Runs:** best of three back to back, 2026-11-29, the default build at 01d4f77; load 7.4 on the Ryzen, 6.0 to 6.5 on the M4 Pro. Warm-up and display activity move the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, at one problem a call 144 to 485. Trimming off, the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, every other figure within 5%: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations. The Ryzen's planning figure is from five runs on 2026-11-26 (load 17 to 25), which these did not pass on the same searches.
+**Runs:** best of three back to back, 2026-11-29, the default build at 01d4f77; load 7.4 on the Ryzen, 6.0 to 6.5 on the M4 Pro. Warm-up and display activity move the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, at one problem a call 144 to 485. Trimming off, the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, every other figure within 5%: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations. The Ryzen's planning figure is from five runs on 2026-11-26 (load 17 to 25), which these did not pass on the same searches. The CPUs' IK and end-to-end figures, here and by batch size, and the M4 Pro's GPU at 1 and 4,096 a call are from [the runs of 2026-12-21](#the-runs-of-2026-12-21), which did not pass the Ryzen's earlier figure at one a call.
 
 Uploading the 512 worlds takes 0.1 ms on the M4 Pro's CPU and 0.2 ms on its GPU: each obstacle prepared for the CPU's checks, and on the GPU one buffer write. A distance grid adds its values, uploaded once however many worlds share it.
 
-By batch size, end to end, in solved problems per second (the same runs):
+By batch size, end to end, in solved problems per second:
 
 | Problems per call | M4 Pro GPU | M4 Pro CPU | Radeon 8060S | Ryzen CPU |
 |---|---|---|---|---|
-| 1 | 485 | **2,819** | 764 | **3,946** |
-| 8 | 3,002 | **6,998** | 5,344 | **9,400** |
-| 64 | 10,777 | **11,837** | **20,476** | 18,978 |
-| 512 | **22,586** | 16,160 | **66,921** | 22,463 |
-| 4,096 | **33,727** | 16,821 | **98,772** | 22,451 |
+| 1 | 532 | **4,320** | 764 | **3,946** |
+| 8 | 3,002 | **11,706** | 5,344 | **12,639** |
+| 64 | 10,777 | **23,603** | 20,476 | **37,891** |
+| 512 | 22,586 | **33,953** | **66,921** | 61,243 |
+| 4,096 | 39,786 | **41,259** | **98,772** | 73,143 |
+
+### The runs of 2026-12-21
+
+The CPU device has solved IK and optimized trajectories eight configurations at a time since then. Its times for IK, for plans to poses, for optimized plans and for picking on these two machines, on this page and in the README, are from these runs of that build, in turn with the build before it:
+
+| Examples on every thread, before → after | M4 Pro, 14 threads | Ryzen AI Max+ 395, 32 threads |
+|---|---|---|
+| `bench 512`, IK | 1,285,000 → 2,652,000 seeds/s | 1,496,000 → 4,881,000 seeds/s |
+| `bench 512`, end to end | 17,670 → 33,953 problems/s | 20,848 → 61,243 problems/s |
+| `benchmark --device cpu`, IK + plan | 6,197 → 12,105 problems/s | 8,668 → 17,957 problems/s |
+| The same with `--optimize 4` | 163 → 694 problems/s | 166 → 1,075 problems/s |
+| `latency --cpu`, IK for 1,000 targets with spheres and the push | 36.1 → 14.9 ms | 31.4 → 8.7 ms |
+| The same, 399 spheres among clutter | 180 → 117 ms | 163 → 51 ms |
+| The same, 256 plans past a ball with 4 optimized seeds | 308 → 96 ms | 287 → 74 ms |
+| `tasks 64`, 64 picks | 110 → 66.5 ms | 102 → 52.6 ms |
+
+Every row solves as many problems before and after. Planning without optimized seeds, `evaluate` and clearances take as long as before.
+
+**Runs:** the best of five rounds on the M4 Pro, load 16 to 35, and of six on the Ryzen under `nice -n 19`, in the *balanced* power profile, load 39 to 72, most of it other work; the examples' own threads are in both. One unit. The Ryzen ran the change before its last edits; three rounds of the finished one there, at a load of 75 to 106, solved as many problems and took these rows 1.9 to 4.8 times as fast as the build before, their own figures too loaded to quote.
 
 ### On a Raspberry Pi 5
 
@@ -182,21 +201,21 @@ The same 512 problems on a Raspberry Pi 5 (16 GB, four Cortex-A76 cores, Raspber
 | none | 53 of 53 | 0.05 ms | 0.6 ms | 48.52° | 2.129 rad | |
 
 - **The constraint costs**, at 5°, 0.02 ms more per problem alone and 3% more length. A constrained batch's searches take no help from idle threads, so its longest search sets its time.
-- **Optimization** with 4 seeds takes 86–106 ms for the batch and keeps every bound; the optimized lengths are of the shortest valid seed.
+- **Optimization** with 4 seeds takes 48 ms for the batch at 5° ([the runs of 2026-12-21](#the-runs-of-2026-12-21); 83 ms one configuration at a time) and keeps every bound; the optimized lengths are of the shortest valid seed.
 - **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.20 ms per problem alone, 1.6 ms in one batch (best of six runs, three at 64d3208, whose default sphere budget the two Pandas' spheres do not take). Optimization shortens the paths by 4% (2.460 to 2.369 rad on average).
 
 ## Picking and placing
 
-`examples/tasks.rs` picks a box out of clutter on 64 random tabletops and sets it down at a free spot: a table, a box 3–7 cm wide and 4–10 cm tall, 2–5 more boxes up to 30 cm tall, and a spot 12 cm clear of them. Each `pick` tries every grasp `grasps` proposes for the box (16 or 24), each `place` both of its turns at the spot (`place_poses`). **Runs:** the best of five calls of each size after one that compiles the GPU's kernels; the best of three runs of the one-unit build, 2026-11-29, 01d4f77; load 19 to 29 on the Ryzen and its Radeon (trimming off within the runs' spread), 17 to 26 on the M4 Pro.
+`examples/tasks.rs` picks a box out of clutter on 64 random tabletops and sets it down at a free spot: a table, a box 3–7 cm wide and 4–10 cm tall, 2–5 more boxes up to 30 cm tall, and a spot 12 cm clear of them. Each `pick` tries every grasp `grasps` proposes for the box (16 or 24), each `place` both of its turns at the spot (`place_poses`). **Runs:** the best of five calls of each size after one that compiles the GPU's kernels; the best of three runs of the one-unit build, 2026-11-29, 01d4f77; load 19 to 29 on the Ryzen and its Radeon (trimming off within the runs' spread), 17 to 26 on the M4 Pro. The CPUs' picks, and the M4 Pro's 16 places, are from [the runs of 2026-12-21](#the-runs-of-2026-12-21).
 
 | Device | Pick, 1 task | 16 | 64 | Place, 1 task | 16 | Through |
 |---|---|---|---|---|---|---|
-| Ryzen AI Max+ 395, 32 threads | 3.8 ms | 26.9 ms | 104 ms | 2.1 ms | 8.0 ms | 63 of 64 picks, every place |
+| Ryzen AI Max+ 395, 32 threads | 3.4 ms | 15.1 ms | 52.6 ms | 2.1 ms | 8.0 ms | 63 of 64 picks, every place |
 | Radeon 8060S | 4.7 ms | 13.3 ms | 45.4 ms | 3.7 ms | 9.7 ms | the same |
-| M4 Pro, 14 threads | 4.2 ms | 34.7 ms | 131 ms | 1.6 ms | 8.2 ms | the same |
+| M4 Pro, 14 threads | 2.8 ms | 18.9 ms | 66.5 ms | 1.6 ms | 7.0 ms | the same |
 | M4 Pro's GPU | 5.4 ms | 20.9 ms | 76.9 ms | 3.6 ms | 9.9 ms | the same |
 
-The failed pick has every grasp blocked or out of reach. Grasp IK dominates picking, so the GPU gains from batching tasks.
+The failed pick has every grasp blocked or out of reach. Grasp IK dominates picking: the Radeon passes its CPU from 16 tasks a call, and the M4 Pro's GPU does not pass its own by 64.
 
 ## Turning things about a line
 
@@ -418,14 +437,14 @@ cargo run --release --example timing
 
 ## Planning for time
 
-`PlanOptions::timed` has the planner time its paths itself, on control points placed where the motion passes them at even times ([planning](planning.md#quicker-motions-optional)). `examples/benchmark.rs` plans the 2,600 problems, whose motions it checks as it does without the option: 97.9% of the problems are solved either way (97.8% with an optimized seed). **Runs:** three alternating rounds on each CPU device, 2026-12-21, the best of each; load 3.6 to 20 on the Ryzen (balanced power profile) and 10 to 40 on the M4 Pro, the runs' own threads and a build beside them included. The first and third rows leave out `Trajectory::time`, which the caller still has to call for them and which takes 0.17 ms a path on one M4 Pro thread.
+`PlanOptions::timed` has the planner time its paths itself, on control points placed where the motion passes them at even times ([planning](planning.md#quicker-motions-optional)). `examples/benchmark.rs` plans the 2,600 problems, whose motions it checks as it does without the option: 97.9% of the problems are solved either way (97.8% with an optimized seed). **Runs:** three alternating rounds on each CPU device, 2026-12-21, the best of each; load 3.6 to 20 on the Ryzen (balanced power profile) and 10 to 40 on the M4 Pro, the runs' own threads and a build beside them included. The rows with `seeds: 1` are from three rounds of the build that optimizes eight configurations at a time, the same day (load 19 to 22 on the M4 Pro, 64 to 72 on the Ryzen, of which 49 stood with nothing running). The first and third rows leave out `Trajectory::time`, which the caller still has to call for them and which takes 0.17 ms a path on one M4 Pro thread.
 
 | | Median motion | M4 Pro, plans/s | M4 Pro, one plan (median / p98) | Ryzen, plans/s | Ryzen, one plan (median / p98) |
 |---|---:|---:|---:|---:|---:|
 | Default options | 2.01 s | 22,619 | 0.2 / 1.4 ms | 37,830 | 0.1 / 1.1 ms |
 | `timed` | 1.82 s | 12,163 | 0.5 / 2.0 ms | 15,893 | 0.5 / 2.3 ms |
-| `seeds: 1` | 1.77 s | 601 | 8.8 / 15.5 ms | 629 | 5.8 / 11.7 ms |
-| `seeds: 1`, `timed` | 1.70 s | 576 | 9.1 / 16.8 ms | 607 | 6.1 / 12.2 ms |
+| `seeds: 1` | 1.77 s | 2,647 | 4.3 / 8.1 ms | 3,816 | 2.8 / 5.0 ms |
+| `seeds: 1`, `timed` | 1.70 s | 2,296 | 4.8 / 8.8 ms | 3,234 | 3.3 / 6.5 ms |
 
 On 200 plans of two UR5es, which run on clocks of their own already, the mean motion goes from 1.551 to 1.477 s (4.8% sooner), and planning them all from 124 to 143 ms on the M4 Pro; 85% of the paths take a placed spline, and 91% of 327 Panda plans of the problems above. On 64 Panda moves between random configurations, which run at the velocity limits most of the way, motions are 2.5% sooner. Sampled at 400 Hz, no motion of either robot collides. (Probes that are not among the examples.)
 
@@ -576,27 +595,27 @@ The default budget is derived from the robot ([collision spheres](robots.md#coll
 
 Overhang and the pairs ignored for overlapping at rest (and how many of those meet, with `pair_meshes`) come from `qualify`; *free* is the share of 100,000 configurations drawn uniformly within the joint limits whose spheres are free of self-collision. Every call runs in an empty world: `evaluate` of those 100,000; IK at the default options, the push away from collisions among them, for 100 targets of every hand, each its pose at a configuration free at both budgets; plans of 16 between such configurations, the same at both budgets (solved counts in brackets).
 
-**Runs:** the best of five runs after one, and the best of three rounds that alternate the two budgets; overhang, pairs and free shares are the same every run. The Ryzen AI Max+ 395 and its Radeon 8060S, at a load of 9 to 14 from other work:
+**Runs:** the best of five runs after one, and the best of three rounds that alternate the two budgets; overhang, pairs and free shares are the same every run. CPU IK is from [the runs of 2026-12-21](#the-runs-of-2026-12-21). The Ryzen AI Max+ 395 and its Radeon 8060S, at a load of 9 to 14 from other work:
 
 | Robot, budget | Overhang, most / median | Overlapping at rest (meeting) | Free | CPU `evaluate` | CPU IK | CPU plans | GPU `evaluate` | GPU IK | GPU plans | Loading |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Two UR5e, 64 | 41.9 / 37.5 mm | 2 (2) | 32.4% | 7.5 ms | 6.5 ms (94) | 8.7 ms (8) | 3.9 ms | 1.7 ms | 8.6 ms | 0.30 s |
-| Two UR5e, 128 | 31.1 / 27.2 mm | 1 (1) | 27.7% | 16.0 ms | 10.9 ms (97) | 2.8 ms (16) | 5.1 ms | 4.5 ms | 2.8 ms | 0.30 s |
-| Two Pandas, 64 | 47.2 / 39.2 mm | 4 (0) | 4.0% | 10.6 ms | 8.3 ms (80) | 0.8 ms (16) | 6.1 ms | 5.1 ms | 0.7 ms | 0.27 s |
-| Two Pandas, 128 | 30.4 / 26.2 mm | 1 (0) | 12.3% | 14.0 ms | 9.5 ms (87) | 26.9 ms (10) | 6.8 ms | 6.5 ms | 25.4 ms | 0.25 s |
-| UR5e with the 2F-85, 64 | 33.1 / 29.7 mm | 16 (8) | 11.9% | 12.1 ms | 7.2 ms (100) | 9.6 ms (9) | 2.0 ms | 2.0 ms | 9.9 ms | 0.43 s |
-| UR5e with the 2F-85, 90 | 30.7 / 25.2 mm | 9 (8) | 33.2% | 17.4 ms | 9.2 ms (100) | 19.9 ms (12) | 2.8 ms | 3.2 ms | 19.9 ms | 0.42 s |
+| Two UR5e, 64 | 41.9 / 37.5 mm | 2 (2) | 32.4% | 7.5 ms | 1.8 ms (94) | 8.7 ms (8) | 3.9 ms | 1.7 ms | 8.6 ms | 0.30 s |
+| Two UR5e, 128 | 31.1 / 27.2 mm | 1 (1) | 27.7% | 16.0 ms | 2.9 ms (97) | 2.8 ms (16) | 5.1 ms | 4.5 ms | 2.8 ms | 0.30 s |
+| Two Pandas, 64 | 47.2 / 39.2 mm | 4 (0) | 4.0% | 10.6 ms | 2.2 ms (80) | 0.8 ms (16) | 6.1 ms | 5.1 ms | 0.7 ms | 0.27 s |
+| Two Pandas, 128 | 30.4 / 26.2 mm | 1 (0) | 12.3% | 14.0 ms | 2.6 ms (87) | 26.9 ms (10) | 6.8 ms | 6.5 ms | 25.4 ms | 0.25 s |
+| UR5e with the 2F-85, 64 | 33.1 / 29.7 mm | 16 (8) | 11.9% | 12.1 ms | 2.2 ms (100) | 9.6 ms (9) | 2.0 ms | 2.0 ms | 9.9 ms | 0.43 s |
+| UR5e with the 2F-85, 90 | 30.7 / 25.2 mm | 9 (8) | 33.2% | 17.4 ms | 2.8 ms (100) | 19.9 ms (12) | 2.8 ms | 3.2 ms | 19.9 ms | 0.42 s |
 
 The M4 Pro, the same way, at a load of 16 to 23 from other work:
 
 | Robot, budget | CPU `evaluate` | CPU IK | CPU plans | GPU `evaluate` | GPU IK | GPU plans |
 |---|---|---|---|---|---|---|
-| Two UR5e, 64 | 9.0 ms | 8.5 ms (95) | 11.8 ms (8) | 5.3 ms | 4.9 ms | 11.7 ms |
-| Two UR5e, 128 | 18.2 ms | 15.7 ms (97) | 3.9 ms (16) | 10.0 ms | 12.6 ms | 3.9 ms |
-| Two Pandas, 64 | 12.5 ms | 10.7 ms (79) | 1.0 ms (16) | 11.2 ms | 8.4 ms | 1.0 ms |
-| Two Pandas, 128 | 16.5 ms | 13.0 ms (88) | 35.0 ms (10) | 12.7 ms | 11.1 ms | 34.6 ms |
-| UR5e with the 2F-85, 64 | 14.2 ms | 10.1 ms (100) | 13.4 ms (9) | 7.0 ms | 6.5 ms | 13.3 ms |
-| UR5e with the 2F-85, 90 | 21.1 ms | 13.2 ms (100) | 29.2 ms (12) | 10.1 ms | 10.2 ms | 28.4 ms |
+| Two UR5e, 64 | 9.0 ms | 3.5 ms (95) | 11.8 ms (8) | 5.3 ms | 4.9 ms | 11.7 ms |
+| Two UR5e, 128 | 18.2 ms | 5.4 ms (97) | 3.9 ms (16) | 10.0 ms | 12.6 ms | 3.9 ms |
+| Two Pandas, 64 | 12.5 ms | 3.9 ms (79) | 1.0 ms (16) | 11.2 ms | 8.4 ms | 1.0 ms |
+| Two Pandas, 128 | 16.5 ms | 4.9 ms (88) | 35.0 ms (10) | 12.7 ms | 11.1 ms | 34.6 ms |
+| UR5e with the 2F-85, 64 | 14.2 ms | 4.6 ms (100) | 13.4 ms (9) | 7.0 ms | 6.5 ms | 13.3 ms |
+| UR5e with the 2F-85, 90 | 21.1 ms | 5.6 ms (100) | 29.2 ms (12) | 10.1 ms | 10.2 ms | 28.4 ms |
 
 `evaluate` and IK take 1.1 to 2.7 times as long at the derived budget, the most for the two UR5e arms' IK on a GPU. Plans move both ways: the two UR5e arms solve all 16 problems where 64 spheres solved 8, in a third of the time; the two Pandas solve 10 where 64 spheres solved 16, with three pairs checked that 64 spheres dropped for overlapping at rest, none of which `pair_meshes` finds meeting.
 
