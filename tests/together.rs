@@ -4,8 +4,9 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Error, Goal, Hand, JointState, Obstacle, PlanFailure, PlanOptions, PlanProblem, Robot,
-    Stop, Timing, Trajectory, World, WorldId, Worlds,
+    Device, Error, FollowStatus, Follower, FollowerOptions, Goal, Hand, JointState, Keeps,
+    Obstacle, PlanFailure, PlanOptions, PlanProblem, Robot, Stop, Timing, Trajectory, World,
+    WorldId, Worlds,
 };
 
 /// Joint-space arc length measured independently from positions along the trajectory.
@@ -766,14 +767,42 @@ fn two_arms_stop_together_along_their_checked_motion() {
     let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
     // On one clock, and on a clock each.
     let (mut motions, mut asked, mut refused) = ([0; 2], [0; 2], [0; 2]);
-    let mut hasty = 0;
+    let (mut hasty, mut reanchored) = (0, 0);
     let (mut state, mut at) = (JointState::new(n), JointState::new(n));
     for plan in (0..problems.len()).filter_map(|i| plans.at(i).ok()) {
         let timed = || Trajectory::time(&robot, plan.path, &Timing::default()).unwrap();
         let motion = plan.trajectory.cloned().unwrap_or_else(timed);
-        let json = serde_json::to_value(&motion).unwrap();
+        let mut json = serde_json::to_value(&motion).unwrap();
         let clocks = usize::from(json.get("remaining").is_some());
         motions[clocks] += 1;
+        if clocks == 1 {
+            // Brought from rest to rest 0.4 s on within nanoseconds, before a sample can see it.
+            let brake =
+                serde_json::json!({"after": 0, "knot": 1e-9, "points": [0, 0, 0, 0.4, 0.4, 0.4]});
+            for track in json["remaining"]["tracks"].as_array_mut().unwrap() {
+                let steps = track["steps"].as_array_mut().unwrap();
+                steps.insert(0, serde_json::json!({ "Brake": brake }));
+            }
+            let leap: Trajectory = serde_json::from_value(json).unwrap();
+            assert!(leap.check(&robot, None).is_err());
+            // A follower whose robot was held back replans to where such a motion ends, which its
+            // control points do not say.
+            let options = FollowerOptions {
+                keeps: Keeps::Goal,
+                ..FollowerOptions::default()
+            };
+            let mut follower =
+                Follower::try_new(&robot, WorldId(0), motion.clone(), 0.0, options).unwrap();
+            motion.at(0.0, &mut state);
+            let late = 0.5 * motion.duration();
+            let tick = follower.tick(&device, &worlds, late, Some(&state)).unwrap();
+            if matches!(tick.status, FollowStatus::Reanchored { .. }) {
+                reanchored += 1;
+                let ends = follower.trajectory().end();
+                let off = ends.iter().zip(motion.end()).map(|(a, b)| (a - b).abs());
+                assert!(off.fold(0.0, f32::max) < 1e-4, "replanned to {ends:?}");
+            }
+        }
         for k in 1..=12 {
             let t = 0.05 * k as f32 * motion.duration();
             motion.at(t, &mut state);
@@ -783,7 +812,8 @@ fn two_arms_stop_together_along_their_checked_motion() {
                 continue;
             };
             stop.check(&robot, Some(&state)).unwrap();
-            assert!(stop.duration() < motion.duration() - t);
+            // An even brake, which only one clock has, may rest later, having travelled less.
+            assert!(clocks == 0 || stop.duration() < motion.duration() - t);
             let mut apart = |stop: &Trajectory, time: f32, on: f32| {
                 stop.at(time, &mut state);
                 motion.at(on, &mut at);
@@ -862,6 +892,7 @@ fn two_arms_stop_together_along_their_checked_motion() {
     }
     assert!(motions.iter().all(|&m| m >= 5), "motions {motions:?}");
     assert!(hasty >= 10, "only {hasty} clocks braked at once");
+    assert!(reanchored >= 5, "only {reanchored} motions replanned");
     assert!(
         (0..2).all(|clocks| 25 * refused[clocks] <= asked[clocks]),
         "{refused:?} of {asked:?} stops refused"

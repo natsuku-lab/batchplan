@@ -38,8 +38,15 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   refused while they moved, slow as one, through the configurations they were checked at. Where
   braking at once would break a limit, as while a motion gathers speed, a stop goes on for a moment
   first. Of the stops asked for at even times over the first four fifths of two Pandas' plans, 3%
-  are refused rather than 19%, and none that it returns fails its own `check`, where 9% did. Such a
-  stop's motion is not in `control_points`: read it with `at` or `sample`.
+  are refused rather than 19%, and none that it returns fails its own `check`, where 9% did.
+  **Breaking:** the motion of a stop that goes on first is not in `control_points`, on one clock
+  either: read stops with `at` or `sample`.
+- **Breaking:** a trajectory with joints on clocks of their own that the last release serialized
+  does not load: plan it again.
+- A `Follower` given a trajectory with joints on clocks of their own replans to where it ends, where
+  it could head for another configuration.
+- `Trajectory::stop` takes a time before the trajectory's start or past its end as that end of it,
+  and refuses NaN.
 - `Trajectory::at` takes 31 ns rather than 52 ns for a Panda and 37 ns rather than 54 ns for two on
   an M4 Pro. Its velocities and accelerations differ from the last release's by rounding: on paths
   with a point every 10 ms the accelerations were up to about 1e-3 rad/s² off.

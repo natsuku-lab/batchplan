@@ -5453,7 +5453,8 @@ class Trajectory:
         when the motion must not go on. It starts in exactly the state at `t`; verify it with
         `check` from that state. Joints on clocks of their own, as arms planned together can be,
         slow as one, so they pass through the configurations they were checked at. Raises
-        `UnsafeError` if it finds none that ends before this trajectory comes to rest anyway.
+        `UnsafeError` if it finds none that ends before the path does, where this trajectory comes
+        to rest anyway.
         """
     def sample(self, hz: SupportsFloat | SupportsIndex) -> JointTrajectory:
         """The trajectory sampled `hz` times per second, from its start to its exact end."""

@@ -6,6 +6,10 @@ use super::{JointState, RANGE_SLACK, TimeMap, Trajectory, runs_forward};
 use crate::error::{Result, ensure_input};
 use crate::{Robot, spline};
 
+/// The least time (s) between a brake's knots: ten times what [`super::clocks::Clocks`] takes for
+/// one knot, so the check samples every span of every brake.
+pub(super) const SHORTEST_KNOT: f32 = 1e-6;
+
 /// One step of the way from a trajectory's clock back into a source's.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Step {
@@ -468,7 +472,7 @@ impl Remaining {
                     Step::Brake(brake) => {
                         let (points, last) = (&brake.points, brake.points.len().saturating_sub(3));
                         brake.after >= 0.
-                            && brake.knot > 0.
+                            && brake.knot >= SHORTEST_KNOT
                             && points.len() >= 4
                             && points.iter().all(|p| p.is_finite())
                             && points[last..].iter().all(|&p| p == points[last])

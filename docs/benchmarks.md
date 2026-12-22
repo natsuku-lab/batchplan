@@ -429,6 +429,8 @@ Near a motion's end no stop is left but the end, and every map is tried in vain.
 | UR5e | 393, 920 µs | 92, 569 µs | 542, 1,262 µs | 133, 787 µs | 433 to 41 of 1,568 |
 | Two Pandas | 506, 1,688 µs | 346, 1,873 µs | 625, 1,886 µs | 457, 2,197 µs | 918 to 591 of 1,666 |
 
+The two Pandas are refused fewer since, and in other times: [two arms](#two-arms).
+
 Asked for every 10 ms of 327 Panda plans of the benchmark's problems (67,308 states; another probe), it refuses 1.6% of the states, against 14.8%, beside the run of refusals each motion ends with, and a robot that goes on to its path's end where a stop is refused comes to rest in 0.39 s on average, against 0.51 s.
 
 ```bash
@@ -437,16 +439,22 @@ cargo run --release --example timing
 
 ### Two arms
 
-Arms planned together mostly share one clock, on paths with a control point every 10 ms; in one plan in twelve here each arm keeps a clock of its own. 200 problems for two Pandas between random free configurations, each planned motion stopped at 24 even times (a probe that is not among the examples), against `73cb99ef`. **Runs:** 2026-12-22, one unit, one thread, M4 Pro at a load of 5 to 10; the refusals are counts, which the load does not change.
+Arms planned together mostly share one clock, on paths with a control point every 10 ms; in one plan in twelve here each arm keeps a clock of its own. 200 problems for two Pandas between random free configurations, each planned motion stopped at 24 even times (a probe that is not among the examples), against `73cb99ef`. **Runs:** 2026-12-22, one unit, one thread, M4 Pro at a load of 3 to 4, the best of two alternating rounds; the refusals are counts, which the load does not change.
 
 | | Refused in the first four fifths | Refused in the last | Mean, 99th percentile | Fail their own `check` |
 |---|---:|---:|---:|---:|
-| One clock (184 motions), `73cb99ef` | 427 of 3,680 | 497 of 736 | 476, 2,056 µs | 293 |
-| One clock, with it | 109 of 3,680 | 450 of 736 | 356, 1,904 µs | 0 |
+| One clock (184 motions), `73cb99ef` | 427 of 3,680 | 497 of 736 | 469, 2,019 µs | 293 |
+| One clock, with it | 109 of 3,680 | 450 of 736 | 395, 2,530 µs | 0 |
 | A clock each (16 motions), `73cb99ef` | 320 of 320 | 64 of 64 | | |
-| A clock each, with it | 1 of 320 | 10 of 64 | 589, 3,528 µs | 0 |
+| A clock each, with it | 1 of 320 | 10 of 64 | 590, 3,581 µs | 0 |
 
-Of the 110 still refused in the first four fifths, 84 are asked for where the motion comes to rest by itself within 15% of the least time any stop takes. A Panda's stops take as long as before, 108 µs on average, and its 233 refusals of 4,800 are 224.
+Of the 110 still refused in the first four fifths, 84 are asked for where the motion comes to rest by itself within 15% of the least time any stop takes. A stop that goes on for a moment first is looked for last, so only what was refused before, or rested later than the motion itself does, takes longer. One Panda, asked the same way, with its joints' torque limits kept where it carries a block (at 5 kg, 37 of the 200 problems get a motion that does):
+
+| | Refused, `73cb99ef` | Refused, with it | Mean, 99th percentile, `73cb99ef` | With it |
+|---|---:|---:|---:|---:|
+| Nothing carried | 233 of 4,800 | 224 of 4,800 | 108, 571 µs | 108, 585 µs |
+| 3 kg | 239 of 4,800 | 219 of 4,800 | 175, 1,006 µs | 185, 1,323 µs |
+| 5 kg | 101 of 888 | 77 of 888 | 273, 1,712 µs | 432, 3,600 µs |
 
 ## Planning for time
 
