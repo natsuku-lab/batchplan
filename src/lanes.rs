@@ -1,9 +1,10 @@
 //! Collision checking for eight configurations at a time on the CPU, in SIMD lanes
 //! (`fearless_simd::f32x8`, on the widest instructions the CPU has, chosen when the program runs):
-//! forward kinematics, link-bound gating, and world and self clearance. The math is
-//! `cpu::collision`'s without cost or gradient. The CPU device's clearances and edge checks run
-//! here. `cpu::collision` stays the line-by-line twin of the GPU kernels, and tests hold the two
-//! together.
+//! forward kinematics, link-bound gating, and world and self clearance (`clearance`, `keeps`), or
+//! the collision cost and its gradient (`cost`), and IK steps on both (`ik`). The CPU device's
+//! clearances, edge checks and trajectory optimization run here, and its IK from three seeds of a
+//! problem up. The math is that of `cpu::collision` and `cpu::ik_step`, which stay the line-by-line
+//! twins of the GPU kernels, and tests hold them together.
 
 // What runs inside a dispatched SIMD level is `#[inline(always)]`: each function here generic over
 // the level that does not enter it again (`vectorize`), each closure `vectorize` takes, and those
@@ -21,10 +22,12 @@ use fearless_simd::{Level, Simd, f32x8};
 use glam::{Mat3, Vec3};
 
 use crate::constraint::Region;
-use crate::cpu::{CpuWorld, GridBox, PlacedGrid, Prepared};
+use crate::cpu::{CpuWorld, GridBox, IK_REST, PIVOT_FLOOR, PlacedGrid, Prepared, rot_log};
+use crate::device::CollisionWeights;
+use crate::ik::{IkSettings, IkTarget};
 use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf;
-use crate::world::FAR;
+use crate::world::{self, FAR};
 
 /// Configurations per call.
 pub(crate) const LANES: usize = 8;
@@ -166,6 +169,15 @@ impl<S: Simd> V3<S> {
     #[inline(always)]
     fn dot_lanes(self, o: Self) -> F<S> {
         self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    #[inline(always)]
+    fn cross(self, o: Self) -> Self {
+        Self {
+            x: self.y * o.z - self.z * o.y,
+            y: self.z * o.x - self.x * o.z,
+            z: self.x * o.y - self.y * o.x,
+        }
     }
 }
 
@@ -1646,6 +1658,7 @@ impl Lanes {
                 fixed,
                 cos,
                 sin,
+                ..
             } => {
                 let (sn, cs) = sin_cos(horner(&curve, load(simd, &s.q[dof])));
                 let m = M3([
@@ -1706,9 +1719,16 @@ impl Lanes {
 
     /// Loads up to eight configurations (`[k, dof]`) into lanes, repeating the last into unused
     /// lanes, and runs forward kinematics on dynamic links (`with_region` also poses non-collision
-    /// links such as tool sites); sphere centres follow per link (`place`).
+    /// links such as tool sites); sphere centres follow per link (`place`). Without `LOAD`, poses
+    /// the configurations already in the lanes, and `q` is unread.
     #[inline(always)]
-    fn pose<S: Simd>(&self, simd: S, q: &[f32], with_region: bool, s: &mut LaneScratch) {
+    fn pose<S: Simd, const LOAD: bool>(
+        &self,
+        simd: S,
+        q: &[f32],
+        with_region: bool,
+        s: &mut LaneScratch,
+    ) {
         if let Some(cache) = &mut s.held {
             cache.active = false;
         }
@@ -1718,29 +1738,31 @@ impl Lanes {
             state.clusters_placed.copy_from_slice(&self.static_mask);
             state.cluster_spheres_placed.fill(false);
         }
-        let n = self.dof;
-        let k = q.len() / n;
-        debug_assert!(
-            (1..=LANES).contains(&k) && q.len() == k * n,
-            "lanes load 1 to {LANES} whole configurations, not {} values for {n} joints",
-            q.len()
-        );
-        if k == LANES {
-            for j in 0..n {
-                state.q[j] = Stored([
-                    q[j],
-                    q[n + j],
-                    q[2 * n + j],
-                    q[3 * n + j],
-                    q[4 * n + j],
-                    q[5 * n + j],
-                    q[6 * n + j],
-                    q[7 * n + j],
-                ]);
-            }
-        } else {
-            for j in 0..n {
-                state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+        if LOAD {
+            let n = self.dof;
+            let k = q.len() / n;
+            debug_assert!(
+                (1..=LANES).contains(&k) && q.len() == k * n,
+                "lanes load 1 to {LANES} whole configurations, not {} values for {n} joints",
+                q.len()
+            );
+            if k == LANES {
+                for j in 0..n {
+                    state.q[j] = Stored([
+                        q[j],
+                        q[n + j],
+                        q[2 * n + j],
+                        q[3 * n + j],
+                        q[4 * n + j],
+                        q[5 * n + j],
+                        q[6 * n + j],
+                        q[7 * n + j],
+                    ]);
+                }
+            } else {
+                for j in 0..n {
+                    state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+                }
             }
         }
         if self.hierarchy.is_some() {
@@ -1918,7 +1940,7 @@ impl Lanes {
         out: &mut [[f32; 2]],
         s: &mut LaneScratch,
     ) {
-        self.pose(simd, q, /* with_region */ false, s);
+        self.pose::<_, true>(simd, q, /* with_region */ false, s);
         let s = &mut s.state;
         let zero = F::splat(simd, 0.0);
         let far = F::splat(simd, FAR);
@@ -2127,7 +2149,7 @@ impl Lanes {
         region: Option<&Region>,
         s: &mut LaneScratch,
     ) -> bool {
-        self.pose(simd, q, region.is_some(), s);
+        self.pose::<_, true>(simd, q, region.is_some(), s);
         if let Some(region) = region
             && !inside(simd, region, &s.state)
         {
@@ -3961,6 +3983,1131 @@ fn grid_values<S: Simd>(g: &PlacedGrid, p: V3<S>) -> F<S> {
     )
 }
 
+/// Working memory for [`Lanes::cost_at`]: its lanes, each link's collision wrench (force, and
+/// moment about the world's origin), zero between calls because the pass down the tree zeroes each
+/// as it reads it, and the gradient by joint.
+pub(crate) struct CostLanes {
+    lanes: LaneScratch,
+    /// The axis of each link that turns, in its own frame. Here rather than in `Lanes`, whose
+    /// searches never read it.
+    axes: Vec<Vec3>,
+    force: Vec<[Stored; 3]>,
+    moment: Vec<[Stored; 3]>,
+    gradient: Vec<Stored>,
+    /// Room for the indices of the link pairs near each other in some lane.
+    near: Vec<usize>,
+}
+
+/// The collision cost and its gradient, eight configurations at a time: `cpu::collision`'s without
+/// clearances. Every sphere adds to a lane only where that lane's own bounds reach it, so a lane's
+/// cost and gradient are the same to the bit whichever configurations fill the others.
+impl Lanes {
+    /// With `held` joints, whose values every configuration priced with this memory must share, the
+    /// links that move with no other joint are posed here, once, and what they alone cost is left
+    /// out.
+    pub(crate) fn cost_scratch(&self, robot: &Robot, held: &[(usize, f32)]) -> CostLanes {
+        let mut lanes = self.scratch();
+        if !held.is_empty() {
+            let (mut mask, mut q) = (vec![false; self.dof], vec![0.0; self.dof]);
+            for &(j, at) in held {
+                (mask[j], q[j]) = (true, at);
+            }
+            fearless_simd::dispatch!(self.level, simd => {
+                self.prepare_held(simd, /* world_key */ None, &mask, &q, &mut lanes)
+            });
+        }
+        let zero = [STORED_ZERO; 3];
+        CostLanes {
+            lanes,
+            axes: robot
+                .links
+                .iter()
+                .map(|l| match l.joint {
+                    JointKind::Revolute { axis, .. } => axis,
+                    JointKind::Fixed | JointKind::Prismatic { .. } => Vec3::ZERO,
+                })
+                .collect(),
+            force: vec![zero; self.links.len()],
+            moment: vec![zero; self.links.len()],
+            gradient: vec![STORED_ZERO; self.dof],
+            near: vec![0; self.pairs.len()],
+        }
+    }
+
+    /// The collision cost at `w`'s weights and margins (neither margin negative) of up to eight
+    /// configurations (`[k, dof]`, `k = cost.len()`), as `cpu::collision` sums it, and with
+    /// `GRADIENT` its gradient into `gradient` (`[k, dof]`, unread without). Dispatched once.
+    pub(crate) fn cost_at<const GRADIENT: bool>(
+        &self,
+        world: &CpuWorld,
+        w: &CollisionWeights,
+        q: &[f32],
+        cost: &mut [f32],
+        gradient: &mut [f32],
+        s: &mut CostLanes,
+    ) {
+        fearless_simd::dispatch!(self.level, simd => {
+            self.cost::<_, GRADIENT>(simd, world, w, q, cost, gradient, s)
+        });
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`cost_at`'s inputs and the SIMD level it dispatched to"
+    )]
+    fn cost<S: Simd, const GRADIENT: bool>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        w: &CollisionWeights,
+        q: &[f32],
+        cost: &mut [f32],
+        gradient: &mut [f32],
+        s: &mut CostLanes,
+    ) {
+        let held = s.lanes.held.take();
+        let parts = match &held {
+            None => {
+                self.pose::<_, true>(simd, q, /* with_region */ false, &mut s.lanes);
+                self.parts()
+            }
+            Some(held) => {
+                let state = &mut s.lanes.state;
+                self.pose_moving(simd, q, /* with_region */ false, state, held);
+                Parts {
+                    world_links: &held.moving_world_links,
+                    pair_links: &held.moving_pair_links,
+                    pairs: &held.active_pairs,
+                }
+            }
+        };
+        let sum = self.cost_posed::<S, GRADIENT>(simd, parts, world, w, s);
+        s.lanes.held = held;
+        let lanes: [f32; LANES] = sum.cost.into();
+        cost.copy_from_slice(&lanes[..cost.len()]);
+        if !GRADIENT {
+            return;
+        }
+        if !sum.touched {
+            gradient.fill(0.0);
+            return;
+        }
+        for (l, row) in gradient.chunks_exact_mut(self.dof).enumerate() {
+            for (g, lanes) in row.iter_mut().zip(&s.gradient) {
+                *g = lanes.0[l];
+            }
+        }
+    }
+
+    fn parts(&self) -> Parts<'_> {
+        Parts {
+            world_links: &self.world_links,
+            pair_links: &self.pair_links,
+            pairs: &self.pairs,
+        }
+    }
+
+    /// `cost` of `parts` in the configurations posed; with `GRADIENT`, where any lane is `touched`,
+    /// the gradient in `s.gradient`.
+    #[inline(always)]
+    fn cost_posed<S: Simd, const GRADIENT: bool>(
+        &self,
+        simd: S,
+        parts: Parts<'_>,
+        world: &CpuWorld,
+        w: &CollisionWeights,
+        s: &mut CostLanes,
+    ) -> Sum<S> {
+        debug_assert!(
+            w.margin >= 0.0 && w.self_margin >= 0.0,
+            "the lanes compare squared distances, which a negative margin has no part in"
+        );
+        let mut sum = Sum {
+            cost: F::splat(simd, 0.0),
+            touched: false,
+        };
+        if world.primitive_touch.has_guards() {
+            self.primitives_cost::<S, GRADIENT, true>(simd, parts, world, w, &mut sum, s);
+        } else {
+            self.primitives_cost::<S, GRADIENT, false>(simd, parts, world, w, &mut sum, s);
+        }
+        if !world.grids.is_empty() {
+            self.grids_cost::<S, GRADIENT>(simd, parts, world, w, &mut sum, s);
+        }
+        for &link in parts.pair_links {
+            self.bound_center(simd, link, &mut s.lanes.state);
+        }
+        // The near pairs first, then their cost: in one loop, the centres its test reads were
+        // spilled for the cost's sake at every pair, near or not.
+        let bound = &s.lanes.state.bound[..self.links.len()];
+        let indices = &mut s.near[..parts.pairs.len()];
+        let mut near = 0;
+        for (i, &(a, b, rsum, _)) in parts.pairs.iter().enumerate() {
+            let apart = V3::load(simd, &bound[a]).sub(V3::load(simd, &bound[b]));
+            let reach = w.self_margin + rsum;
+            if apart.length_squared().simd_lt(reach * reach).any_true() {
+                indices[near] = i;
+                near += 1;
+            }
+        }
+        for i in 0..near {
+            let pair = parts.pairs[s.near[i]];
+            self.link_pair_cost::<S, GRADIENT>(simd, pair, w, &mut sum, s);
+        }
+        if GRADIENT && sum.touched {
+            self.wrenches_to_joints(simd, s);
+        }
+        sum
+    }
+
+    /// The world's primitives' part of `cost`, with `GUARDED` for worlds whose touches hold some
+    /// links to a clearance of their own (`cpu::primitive_run_guarded`).
+    #[inline(always)]
+    fn primitives_cost<S: Simd, const GRADIENT: bool, const GUARDED: bool>(
+        &self,
+        simd: S,
+        parts: Parts<'_>,
+        world: &CpuWorld,
+        w: &CollisionWeights,
+        sum: &mut Sum<S>,
+        s: &mut CostLanes,
+    ) {
+        let state = &mut s.lanes.state;
+        for &(link, first, end, b) in parts.world_links {
+            let bc = self.bound_center(simd, link, state);
+            let mut wrench = Wrench::zero(simd);
+            let mut hit = false;
+            for (j, (o, bound)) in world.primitives.iter().zip(&world.bounds).enumerate() {
+                if world.primitive_touch.contains(j, link) {
+                    continue;
+                }
+                let (shift, margin) = if GUARDED {
+                    guarded_margin(world.primitive_touch.guard(j, link), w.margin)
+                } else {
+                    (0.0, w.margin)
+                };
+                let reach = margin + b[3] + shift;
+                let r = (reach + bound.radius).max(0.0);
+                let around = bc
+                    .sub(V3::splat(simd, bound.center))
+                    .length_squared()
+                    .simd_lt(r * r);
+                if !around.any_true() {
+                    continue;
+                }
+                let near = around & nearer::<S, GUARDED>(o, bc, reach);
+                if !near.any_true() {
+                    continue;
+                }
+                self.place(simd, link, state);
+                for i in first..end {
+                    let c = V3::load(simd, &state.centers[i]);
+                    let reach = margin + self.radius[i] + shift;
+                    let close = near & nearer::<S, GUARDED>(o, c, reach);
+                    if !close.any_true() {
+                        continue;
+                    }
+                    hit = true;
+                    let (d, g) = distance_and_gradient(o, c);
+                    let pen = close.select(F::splat(simd, reach) - d, F::splat(simd, 0.0));
+                    sum.add::<GRADIENT>(pen, w.world, c, g, &mut wrench);
+                }
+            }
+            if GRADIENT && hit {
+                sum.touched = true;
+                wrench.add_to(
+                    simd,
+                    link,
+                    /* negated */ false,
+                    &mut s.force,
+                    &mut s.moment,
+                );
+            }
+        }
+    }
+
+    /// The world's distance grids' part of `cost`: a lane's spheres are looked up one at a time,
+    /// where the grid's box is within their margin.
+    fn grids_cost<S: Simd, const GRADIENT: bool>(
+        &self,
+        simd: S,
+        parts: Parts<'_>,
+        world: &CpuWorld,
+        w: &CollisionWeights,
+        sum: &mut Sum<S>,
+        s: &mut CostLanes,
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let state = &mut s.lanes.state;
+                let guards = world.grid_touch.has_guards();
+                for &(link, first, end, b) in parts.world_links {
+                    let bc = self.bound_center(simd, link, state);
+                    let mut wrench = Wrench::zero(simd);
+                    let mut hit = false;
+                    for (j, g) in world.grids.iter().enumerate() {
+                        if world.grid_touch.contains(j, link) {
+                            continue;
+                        }
+                        let (shift, margin) = if guards {
+                            guarded_margin(world.grid_touch.guard(j, link), w.margin)
+                        } else {
+                            (0.0, w.margin)
+                        };
+                        // The gap to the grid's box is no less than zero inside it, where only the
+                        // values tell how deep a point is: a negative guard cannot be read off it.
+                        let gate = (margin + shift).max(0.0);
+                        let near = grid_gap(&g.bounds, bc, b[3]).simd_le(gate);
+                        if !near.any_true() {
+                            continue;
+                        }
+                        self.place(simd, link, state);
+                        for i in first..end {
+                            let c = V3::load(simd, &state.centers[i]);
+                            let close = near & grid_gap(&g.bounds, c, self.radius[i]).simd_le(gate);
+                            if !close.any_true() {
+                                continue;
+                            }
+                            let (d, gradient) = grid_values_and_gradients(g, c, close);
+                            let pen = F::splat(simd, margin + self.radius[i] + shift) - d;
+                            let close = close & pen.simd_gt(0.0);
+                            if !close.any_true() {
+                                continue;
+                            }
+                            hit = true;
+                            let pen = close.select(pen, F::splat(simd, 0.0));
+                            sum.add::<GRADIENT>(pen, w.world, c, gradient, &mut wrench);
+                        }
+                    }
+                    if GRADIENT && hit {
+                        sum.touched = true;
+                        wrench.add_to(
+                            simd,
+                            link,
+                            /* negated */ false,
+                            &mut s.force,
+                            &mut s.moment,
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// A link pair's part of `cost`. A sphere pair's two forces are equal and opposite along the
+    /// line through both centres, so about one origin their moments are too, and the pair of links
+    /// adds one wrench up: `b` takes it, and `a` its negative.
+    #[inline(always)]
+    fn link_pair_cost<S: Simd, const GRADIENT: bool>(
+        &self,
+        simd: S,
+        (a, b, rsum, _): (usize, usize, f32, f32),
+        w: &CollisionWeights,
+        sum: &mut Sum<S>,
+        s: &mut CostLanes,
+    ) {
+        let state = &mut s.lanes.state;
+        let (ca, cb) = (
+            V3::load(simd, &state.bound[a]),
+            V3::load(simd, &state.bound[b]),
+        );
+        let reach = w.self_margin + rsum;
+        let near = ca.sub(cb).length_squared().simd_lt(reach * reach);
+        let mut wrench = Wrench::zero(simd);
+        let mut hit = false;
+        // Where the centres coincide, `a`'s sphere is pushed along x from `b`'s if `a` comes first
+        // in the robot's order, as `cpu::collision` pushes the first link of a pair.
+        let apart = if a < b { 1.0 } else { -1.0 };
+        let ((ca_base, nca), (cb_base, ncb)) = (self.cluster_ranges[a], self.cluster_ranges[b]);
+        let ((first_a, end_a), (first_b, end_b)) = (self.link_spheres[a], self.link_spheres[b]);
+        if nca > 1 {
+            self.place_clusters(simd, a, state);
+        }
+        if ncb > 1 {
+            self.place_clusters(simd, b, state);
+        }
+        for ca_i in 0..nca.max(1) {
+            let (near, ca_c, ca_r) = if nca > 1 {
+                let (c, r) = (
+                    V3::load(simd, &state.cluster_centers[ca_base + ca_i]),
+                    self.clusters[ca_base + ca_i][3],
+                );
+                let reach = w.self_margin + r + self.bounds[b][3];
+                let near = near & c.sub(cb).length_squared().simd_lt(reach * reach);
+                if !near.any_true() {
+                    continue;
+                }
+                (near, c, r)
+            } else {
+                (near, ca, self.bounds[a][3])
+            };
+            let (start_a, stop_a) = cluster(first_a, end_a, nca, ca_i);
+            for cb_i in 0..ncb.max(1) {
+                let (near, cb_c, cb_r) = if ncb > 1 {
+                    let (c, r) = (
+                        V3::load(simd, &state.cluster_centers[cb_base + cb_i]),
+                        self.clusters[cb_base + cb_i][3],
+                    );
+                    let reach = w.self_margin + ca_r + r;
+                    let near = near & ca_c.sub(c).length_squared().simd_lt(reach * reach);
+                    if !near.any_true() {
+                        continue;
+                    }
+                    (near, c, r)
+                } else {
+                    (near, cb, self.bounds[b][3])
+                };
+                let (start_b, stop_b) = cluster(first_b, end_b, ncb, cb_i);
+                if nca > 1 {
+                    self.place_cluster(simd, a, (ca_base + ca_i, start_a, stop_a), state);
+                } else {
+                    self.place(simd, a, state);
+                }
+                let mut placed = false;
+                for i in start_a..stop_a {
+                    let ci = V3::load(simd, &state.centers[i]);
+                    let ri = w.self_margin + self.self_radius[i];
+                    let reach = (ri + cb_r).max(0.0);
+                    let near = near & ci.sub(cb_c).length_squared().simd_lt(reach * reach);
+                    if !near.any_true() {
+                        continue;
+                    }
+                    if !placed {
+                        placed = true;
+                        if ncb > 1 {
+                            self.place_cluster(simd, b, (cb_base + cb_i, start_b, stop_b), state);
+                        } else {
+                            self.place(simd, b, state);
+                        }
+                    }
+                    let mut force = V3::splat(simd, Vec3::ZERO);
+                    let mut pushed = false;
+                    for j in start_b..stop_b {
+                        let reach = (ri + self.self_radius[j]).max(0.0);
+                        let d = ci.sub(V3::load(simd, &state.centers[j]));
+                        let d2 = d.length_squared();
+                        let close = near & d2.simd_lt(reach * reach);
+                        if !close.any_true() {
+                            continue;
+                        }
+                        pushed = true;
+                        let dist = d2.sqrt();
+                        let zero = F::splat(simd, 0.0);
+                        let pen = close.select(F::splat(simd, reach) - dist, zero);
+                        sum.cost += pen * pen * w.self_collision;
+                        if GRADIENT {
+                            let apart_at = dist.simd_gt(1e-9);
+                            let push = pen * (2.0 * w.self_collision);
+                            let per = apart_at.select(push / dist, zero);
+                            force = force.add(d.scale(per));
+                            force.x += apart_at.select(zero, push * apart);
+                        }
+                    }
+                    if GRADIENT && pushed {
+                        hit = true;
+                        wrench.force = wrench.force.add(force);
+                        wrench.moment = wrench.moment.add(ci.cross(force));
+                    }
+                }
+            }
+        }
+        if GRADIENT && hit {
+            sum.touched = true;
+            wrench.add_to(
+                simd,
+                a,
+                /* negated */ true,
+                &mut s.force,
+                &mut s.moment,
+            );
+            wrench.add_to(
+                simd,
+                b,
+                /* negated */ false,
+                &mut s.force,
+                &mut s.moment,
+            );
+        }
+    }
+
+    /// How link `i`'s joint, if it moves, moves the links below it in the configurations posed: the
+    /// actuated joint that drives it, whether it slides, and the world axis it slides along or
+    /// turns about, times its rate per unit of that joint's motion.
+    #[inline(always)]
+    fn joint_motion<S: Simd>(
+        &self,
+        simd: S,
+        i: usize,
+        axes: &[Vec3],
+        state: &LaneState,
+    ) -> Option<(usize, bool, V3<S>)> {
+        let link = &self.links[i];
+        match link.joint {
+            Joint::Fixed { .. } | Joint::FixedIdentity { .. } => None,
+            Joint::RevoluteZ {
+                dof,
+                ref curve,
+                unit_curve,
+                negative,
+                ..
+            } => {
+                let axis = V3::load(simd, &state.rot[i][2]);
+                let sign = if negative { -1.0 } else { 1.0 };
+                let axis = match (unit_curve, negative) {
+                    (true, false) => axis,
+                    (true, true) => axis.scale(F::splat(simd, sign)),
+                    (false, _) => axis.scale(slope(curve, load(simd, &state.q[dof])) * sign),
+                };
+                Some((dof, false, axis))
+            }
+            Joint::Revolute { dof, ref curve, .. } => {
+                let axis = M3::load(simd, &state.rot[i]).times(axes[i]);
+                Some((
+                    dof,
+                    false,
+                    axis.scale(slope(curve, load(simd, &state.q[dof]))),
+                ))
+            }
+            Joint::Prismatic {
+                dof,
+                ref curve,
+                axis,
+                ..
+            } => {
+                let axis = match link.parent {
+                    None => V3::splat(simd, axis),
+                    Some(p) => M3::load(simd, &state.rot[p]).times(axis),
+                };
+                Some((
+                    dof,
+                    true,
+                    axis.scale(slope(curve, load(simd, &state.q[dof]))),
+                ))
+            }
+        }
+    }
+
+    /// Each link's wrench to the joints at and above it, leaves first, left zero for the next call.
+    #[inline(always)]
+    fn wrenches_to_joints<S: Simd>(&self, simd: S, s: &mut CostLanes) {
+        s.gradient.fill(STORED_ZERO);
+        let state = &s.lanes.state;
+        for &i in self.collision_links.iter().rev() {
+            let link = &self.links[i];
+            let force = V3::load(simd, &s.force[i]);
+            let moment = V3::load(simd, &s.moment[i]);
+            s.force[i] = [STORED_ZERO; 3];
+            s.moment[i] = [STORED_ZERO; 3];
+            if let Some((dof, slides, axis)) = self.joint_motion(simd, i, &s.axes, state) {
+                let part = if slides {
+                    axis.dot_lanes(force)
+                } else {
+                    axis.dot_lanes(moment.sub(V3::load(simd, &state.pos[i]).cross(force)))
+                };
+                s.gradient[dof] = store(load(simd, &s.gradient[dof]) + part);
+            }
+            if let Some(p) = link.parent
+                && !self.static_mask[p]
+            {
+                s.force[p] = V3::load(simd, &s.force[p]).add(force).store();
+                s.moment[p] = V3::load(simd, &s.moment[p]).add(moment).store();
+            }
+        }
+    }
+}
+
+/// What a cost goes over: the whole robot (`Lanes::parts`), or with joints held what moves.
+#[derive(Clone, Copy)]
+struct Parts<'a> {
+    world_links: &'a [(usize, usize, usize, [f32; 4])],
+    pair_links: &'a [usize],
+    pairs: &'a [(usize, usize, f32, f32)],
+}
+
+/// A call's cost so far, and whether any lane has a force to pass down the tree.
+struct Sum<S: Simd> {
+    cost: F<S>,
+    touched: bool,
+}
+
+impl<S: Simd> Sum<S> {
+    /// A sphere at `c` pushed `pen` deep (zero in the lanes it is clear in) along `g`, at weight
+    /// `weight`.
+    #[inline(always)]
+    fn add<const GRADIENT: bool>(
+        &mut self,
+        pen: F<S>,
+        weight: f32,
+        c: V3<S>,
+        g: V3<S>,
+        wrench: &mut Wrench<S>,
+    ) {
+        self.cost += pen * pen * weight;
+        if GRADIENT {
+            let force = g.scale(pen * (-2.0 * weight));
+            wrench.force = wrench.force.add(force);
+            wrench.moment = wrench.moment.add(c.cross(force));
+        }
+    }
+}
+
+/// A force and its moment about the world's origin.
+struct Wrench<S: Simd> {
+    force: V3<S>,
+    moment: V3<S>,
+}
+
+impl<S: Simd> Wrench<S> {
+    #[inline(always)]
+    fn zero(simd: S) -> Self {
+        let zero = V3::splat(simd, Vec3::ZERO);
+        Self {
+            force: zero,
+            moment: zero,
+        }
+    }
+
+    #[inline(always)]
+    fn add_to(
+        &self,
+        simd: S,
+        link: usize,
+        negated: bool,
+        force: &mut [[Stored; 3]],
+        moment: &mut [[Stored; 3]],
+    ) {
+        for (sums, part) in [(force, self.force), (moment, self.moment)] {
+            let sum = V3::load(simd, &sums[link]);
+            sums[link] = if negated {
+                sum.sub(part)
+            } else {
+                sum.add(part)
+            }
+            .store();
+        }
+    }
+}
+
+/// How far a guard of `guard` shifts a link's clearance from an obstacle, and the margin it then
+/// keeps, as `cpu::primitive_run_guarded` takes them.
+#[inline(always)]
+fn guarded_margin(guard: Option<f32>, margin: f32) -> (f32, f32) {
+    match guard {
+        None => (0.0, margin),
+        Some(c) if c <= 0.0 => (c, 0.0),
+        Some(c) => (c, margin),
+    }
+}
+
+/// Spheres of cluster `i` of a link of `count` clusters and spheres `first..end`.
+#[inline(always)]
+fn cluster(first: usize, end: usize, count: usize, i: usize) -> (usize, usize) {
+    if count > 1 {
+        let start = first + i * CLUSTER_SIZE;
+        (start, (start + CLUSTER_SIZE).min(end))
+    } else {
+        (first, end)
+    }
+}
+
+/// The lanes where `p` is nearer `o` than `r`, which only with `GUARDED` may be below zero.
+#[inline(always)]
+fn nearer<S: Simd, const GUARDED: bool>(
+    o: &Prepared,
+    p: V3<S>,
+    r: f32,
+) -> fearless_simd::mask32x8<S> {
+    let reach = F::splat(p.x.simd, r);
+    if GUARDED {
+        distance(o, p).simd_lt(reach)
+    } else {
+        within(o, p, reach)
+    }
+}
+
+/// `curve`'s slope at `x` in every lane (`Curve::value_and_slope`).
+#[inline(always)]
+fn slope<S: Simd>(c: &[f32; 5], x: F<S>) -> F<S> {
+    x * (x * (x * (4.0 * c[4]) + 3.0 * c[3]) + 2.0 * c[2]) + c[1]
+}
+
+/// `v / len`, or `otherwise` where `v` has no direction.
+#[inline(always)]
+fn direction<S: Simd>(v: V3<S>, len: F<S>, otherwise: Vec3) -> V3<S> {
+    let simd = len.simd;
+    let some = len.simd_gt(1e-9);
+    V3 {
+        x: some.select(v.x / len, F::splat(simd, otherwise.x)),
+        y: some.select(v.y / len, F::splat(simd, otherwise.y)),
+        z: some.select(v.z / len, F::splat(simd, otherwise.z)),
+    }
+}
+
+/// `distance`, and its gradient at `p` (`cpu::obstacle_distance`).
+#[inline(always)]
+fn distance_and_gradient<S: Simd>(o: &Prepared, p: V3<S>) -> (F<S>, V3<S>) {
+    let simd = p.x.simd;
+    let (zero, one) = (F::splat(simd, 0.0), F::splat(simd, 1.0));
+    match *o {
+        Prepared::Cuboid {
+            rot,
+            center,
+            half,
+            upright,
+        } => {
+            let l = if upright {
+                p.into_upright_frame(&rot, center)
+            } else {
+                p.into_frame(&rot, center)
+            };
+            let (qx, qy, qz) = (l.x.abs() - half.x, l.y.abs() - half.y, l.z.abs() - half.z);
+            let v = V3 {
+                x: qx.max(zero),
+                y: qy.max(zero),
+                z: qz.max(zero),
+            };
+            let len = v.length();
+            let outside = len.simd_gt(zero);
+            let deepest_x = qx.simd_ge(qy) & qx.simd_ge(qz);
+            let deepest_y = qy.simd_ge(qz) & !deepest_x;
+            let deepest_z = !(deepest_x | deepest_y);
+            // The gradient by the magnitudes of the point's coordinates, then by the coordinates.
+            let m = V3 {
+                x: outside.select(v.x / len, deepest_x.select(one, zero)),
+                y: outside.select(v.y / len, deepest_y.select(one, zero)),
+                z: outside.select(v.z / len, deepest_z.select(one, zero)),
+            };
+            let g = V3 {
+                x: l.x.simd_ge(zero).select(m.x, -m.x),
+                y: l.y.simd_ge(zero).select(m.y, -m.y),
+                z: l.z.simd_ge(zero).select(m.z, -m.z),
+            };
+            let world = if upright {
+                V3 {
+                    x: g.x * rot.x_axis.x + g.y * rot.y_axis.x,
+                    y: g.x * rot.x_axis.y + g.y * rot.y_axis.y,
+                    z: g.z,
+                }
+            } else {
+                out_of_frame(&rot, g)
+            };
+            (outside.select(len, qx.max(qy).max(qz)), world)
+        }
+        Prepared::Sphere { center, radius } => {
+            let v = p.sub(V3::splat(simd, center));
+            let len = v.length();
+            (len - radius, direction(v, len, Vec3::Z))
+        }
+        Prepared::Cylinder {
+            rot,
+            center,
+            radius,
+            half_height,
+        } => {
+            let l = p.into_frame(&rot, center);
+            let rho = (l.x * l.x + l.y * l.y).sqrt();
+            let radial = direction(V3 { z: zero, ..l }, rho, Vec3::X);
+            let axial = l.z.simd_ge(zero).select(one, -one);
+            let (dr, dz) = (rho - radius, l.z.abs() - half_height);
+            let corner = (dr * dr + dz * dz).sqrt();
+            let past_both = dr.simd_gt(zero) & dz.simd_gt(zero);
+            let side = dr.simd_ge(dz);
+            // How much of the gradient is radial, and how much along the axis.
+            let along_r = past_both.select(dr / corner, side.select(one, zero));
+            let along_z = past_both.select(dz / corner, side.select(zero, one));
+            let g = V3 {
+                x: radial.x * along_r,
+                y: radial.y * along_r,
+                z: axial * along_z,
+            };
+            (past_both.select(corner, dr.max(dz)), out_of_frame(&rot, g))
+        }
+        Prepared::Capsule {
+            rot,
+            center,
+            radius,
+            half_length,
+        } => {
+            let l = p.into_frame(&rot, center);
+            let h = F::splat(simd, half_length);
+            let v = V3 {
+                z: l.z - l.z.max(-h).min(h),
+                ..l
+            };
+            let len = v.length();
+            (len - radius, out_of_frame(&rot, direction(v, len, Vec3::X)))
+        }
+    }
+}
+
+/// `r * v` for a constant rotation `r`.
+#[inline(always)]
+fn out_of_frame<S: Simd>(r: &Mat3, v: V3<S>) -> V3<S> {
+    V3 {
+        x: v.x * r.x_axis.x + v.y * r.y_axis.x + v.z * r.z_axis.x,
+        y: v.x * r.x_axis.y + v.y * r.y_axis.y + v.z * r.z_axis.y,
+        z: v.x * r.x_axis.z + v.y * r.y_axis.z + v.z * r.z_axis.z,
+    }
+}
+
+/// The values and gradients of `g` at `p` (`world::sdf_distance`) in the lanes of `at`; zero in
+/// the others.
+#[inline(always)]
+fn grid_values_and_gradients<S: Simd>(
+    g: &PlacedGrid,
+    p: V3<S>,
+    at: fearless_simd::mask32x8<S>,
+) -> (F<S>, V3<S>) {
+    let (x, y, z): ([f32; LANES], [f32; LANES], [f32; LANES]) =
+        (p.x.into(), p.y.into(), p.z.into());
+    let at: [i32; LANES] = at.into();
+    let mut out = [[0.0f32; LANES]; 4];
+    for l in 0..LANES {
+        if at[l] != 0 {
+            let (d, v) = world::sdf_distance(g.rot, g.center, &g.grid, Vec3::new(x[l], y[l], z[l]));
+            (out[0][l], out[1][l], out[2][l], out[3][l]) = (d, v.x, v.y, v.z);
+        }
+    }
+    let simd = p.x.simd;
+    let gradient = V3 {
+        x: F::simd_from(simd, out[1]),
+        y: F::simd_from(simd, out[2]),
+        z: F::simd_from(simd, out[3]),
+    };
+    (F::simd_from(simd, out[0]), gradient)
+}
+
+/// Working memory for [`Lanes::ik_at`]: what the push needs, then the step's system, a row for each
+/// of a targeted hand's position and rotation errors: its Jacobian (`[rows, dof]`), its damped
+/// normal matrix factored (`Lanes::ik_step` says how the hands share it), a right-hand side, the
+/// step, and the push's part in the hands' row spaces.
+pub(crate) struct IkLanes {
+    cost: CostLanes,
+    /// Whether the hands' rows make one system (`Robot::hands_share_joints`).
+    one_system: bool,
+    jac: Vec<Stored>,
+    normal: Vec<Stored>,
+    rhs: Vec<Stored>,
+    dq: Vec<Stored>,
+    push: Vec<Stored>,
+}
+
+/// One problem of IK for up to eight of its seeds ([`Lanes::ik_at`]).
+#[derive(Clone, Copy)]
+pub(crate) struct IkLanesProblem<'a> {
+    pub(crate) world: &'a CpuWorld,
+    /// Per hand, its frame's target, and `goals` those poses as `cpu::ik_step` takes them.
+    pub(crate) targets: &'a [Option<IkTarget>],
+    pub(crate) goals: &'a [Option<(Vec3, Mat3)>],
+    /// The joints of the targeted hands that are not held.
+    pub(crate) moving: &'a [bool],
+    pub(crate) steps: u32,
+}
+
+/// IK steps, up to eight seeds of a problem at a time: `cpu::ik_step`'s.
+impl Lanes {
+    pub(crate) fn ik_scratch(&self, robot: &Robot) -> IkLanes {
+        let (n, rows) = (self.dof, 6 * robot.hands());
+        let one_system = robot.hands_share_joints();
+        let system = if one_system { rows } else { 6 };
+        IkLanes {
+            cost: self.cost_scratch(robot, &[]),
+            one_system,
+            jac: vec![STORED_ZERO; rows * n],
+            normal: vec![STORED_ZERO; rows * system],
+            rhs: vec![STORED_ZERO; rows],
+            dq: vec![STORED_ZERO; n],
+            push: vec![STORED_ZERO; n],
+        }
+    }
+
+    /// Up to `p.steps` steps on each of up to eight seeds of a problem, in place in `q`
+    /// (`[k, dof]`, `k = errors.len()`), and each seed's largest position and rotation errors over
+    /// the targeted hands where it ends. Dispatched once.
+    pub(crate) fn ik_at(
+        &self,
+        robot: &Robot,
+        p: IkLanesProblem<'_>,
+        o: &IkSettings,
+        q: &mut [f32],
+        errors: &mut [[f32; 2]],
+        s: &mut IkLanes,
+    ) {
+        fearless_simd::dispatch!(self.level, simd => self.ik(simd, robot, p, o, q, errors, s));
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`ik_at`'s inputs and the SIMD level it dispatched to"
+    )]
+    fn ik<S: Simd>(
+        &self,
+        simd: S,
+        robot: &Robot,
+        p: IkLanesProblem<'_>,
+        o: &IkSettings,
+        q: &mut [f32],
+        errors: &mut [[f32; 2]],
+        s: &mut IkLanes,
+    ) {
+        self.pose::<_, true>(simd, q, /* with_region */ true, &mut s.cost.lanes);
+        // A seed at rest stays there, so the steps end once every seed is.
+        for _ in 0..p.steps {
+            if !self.ik_step(simd, robot, p, o, s) {
+                break;
+            }
+            self.pose::<_, false>(simd, &[], /* with_region */ true, &mut s.cost.lanes);
+        }
+        let state = &s.cost.lanes.state;
+        for (l, row) in q.chunks_exact_mut(self.dof).enumerate() {
+            for (q, lanes) in row.iter_mut().zip(&state.q) {
+                *q = lanes.0[l];
+            }
+        }
+        let zero = F::splat(simd, 0.0);
+        let (mut position, mut rotation) = (zero, zero);
+        let targets = p.goals.iter().zip(p.targets);
+        for (&ee, target) in robot.ee_links.iter().zip(targets) {
+            let (Some(goal), Some(IkTarget { tool_position, .. })) = target else {
+                continue;
+            };
+            let (away, _, angle) = pose_error(simd, ee, goal, state);
+            let tool = *tool_position;
+            let tool_away = V3::splat(simd, goal.1 * tool)
+                .sub(M3::load(simd, &state.rot[ee]).times(tool))
+                .add(away);
+            position = position.max(tool_away.length());
+            rotation = rotation.max(angle);
+        }
+        let (position, rotation): ([f32; LANES], [f32; LANES]) = (position.into(), rotation.into());
+        for (l, e) in errors.iter_mut().enumerate() {
+            *e = [position[l], rotation[l]];
+        }
+    }
+
+    /// `cpu::ik_step` from the configurations posed; whether it moved any lane. Hands that share
+    /// joints make one system of all their rows, others one of six each.
+    #[inline(always)]
+    fn ik_step<S: Simd>(
+        &self,
+        simd: S,
+        robot: &Robot,
+        p: IkLanesProblem<'_>,
+        o: &IkSettings,
+        s: &mut IkLanes,
+    ) -> bool {
+        let n = self.dof;
+        let mut rows = 0;
+        for (&ee, goal) in robot.ee_links.iter().zip(p.goals) {
+            let Some(goal) = goal else { continue };
+            let state = &s.cost.lanes.state;
+            let (away, turn, _) = pose_error(simd, ee, goal, state);
+            let turn = turn.scale(F::splat(simd, o.rotation_weight));
+            s.rhs[rows..rows + 3].copy_from_slice(&away.store());
+            s.rhs[rows + 3..rows + 6].copy_from_slice(&turn.store());
+            let jac = &mut s.jac[rows * n..(rows + 6) * n];
+            jac.fill(STORED_ZERO);
+            let tip = V3::load(simd, &state.pos[ee]);
+            for (i, dof) in robot.chain(ee) {
+                if !p.moving[dof] {
+                    continue;
+                }
+                let (_, slides, axis) = self
+                    .joint_motion(simd, i, &s.cost.axes, state)
+                    .expect("chain links have moving joints");
+                let (moves, turns) = if slides {
+                    (axis, V3::splat(simd, Vec3::ZERO))
+                } else {
+                    (
+                        axis.cross(tip.sub(V3::load(simd, &state.pos[i]))),
+                        axis.scale(F::splat(simd, o.rotation_weight)),
+                    )
+                };
+                let column = [moves.x, moves.y, moves.z, turns.x, turns.y, turns.z];
+                for (r, v) in column.into_iter().enumerate() {
+                    let entry = &mut jac[r * n + dof];
+                    *entry = store(load(simd, entry) + v);
+                }
+            }
+            rows += 6;
+        }
+        let size = if s.one_system { rows } else { 6 };
+        s.dq.fill(STORED_ZERO);
+        for first in (0..rows).step_by(size.max(1)) {
+            let jac = &s.jac[first * n..(first + size) * n];
+            let factor = &mut s.normal[first * size..(first + size) * size];
+            let rhs = &mut s.rhs[first..first + size];
+            factor_normal(simd, jac, n, o.damping * o.damping, factor);
+            solve_factored(simd, factor, rhs);
+            add_transposed(simd, jac, rhs, &mut s.dq);
+        }
+        if o.collision_step > 0.0
+            && self
+                .cost_posed::<S, true>(simd, self.parts(), p.world, &o.collision, &mut s.cost)
+                .touched
+        {
+            s.push.fill(STORED_ZERO);
+            for first in (0..rows).step_by(size.max(1)) {
+                let jac = &s.jac[first * n..(first + size) * n];
+                let factor = &s.normal[first * size..(first + size) * size];
+                let rhs = &mut s.rhs[first..first + size];
+                for (r, row) in rhs.iter_mut().zip(jac.chunks_exact(n)) {
+                    *r = store(dot(simd, row, &s.cost.gradient));
+                }
+                solve_factored(simd, factor, rhs);
+                add_transposed(simd, jac, rhs, &mut s.push);
+            }
+            for j in 0..n {
+                if p.moving[j] {
+                    let push = load(simd, &s.cost.gradient[j]) - load(simd, &s.push[j]);
+                    s.dq[j] = store(load(simd, &s.dq[j]) - push * o.collision_step);
+                }
+            }
+        }
+        let zero = F::splat(simd, 0.0);
+        let mut largest = zero;
+        for dq in &s.dq {
+            largest = largest.max(load(simd, dq).abs());
+        }
+        let max_step = F::splat(simd, o.max_step);
+        let scale = largest
+            .simd_gt(max_step)
+            .select(max_step / largest, F::splat(simd, 1.0));
+        let q = &mut s.cost.lanes.state.q;
+        let mut moved = zero;
+        for (j, (q, dq)) in q.iter().zip(&mut s.dq).enumerate() {
+            let [lo, hi] = robot.bounds(j);
+            let from = load(simd, q);
+            let to = (from + load(simd, dq) * scale)
+                .max(F::splat(simd, lo))
+                .min(F::splat(simd, hi));
+            moved = moved.max((to - from).abs());
+            *dq = store(to);
+        }
+        let moves = moved.simd_gt(IK_REST);
+        for (q, to) in q.iter_mut().zip(&s.dq) {
+            *q = store(moves.select(load(simd, to), load(simd, q)));
+        }
+        moves.any_true()
+    }
+}
+
+/// Link `ee`'s pose error from `target` in every lane (`cpu::pose_error`): the way there, the
+/// rotation vector there in the world, and its angle.
+#[inline(always)]
+fn pose_error<S: Simd>(
+    simd: S,
+    ee: usize,
+    &(at, turned): &(Vec3, Mat3),
+    state: &LaneState,
+) -> (V3<S>, V3<S>, F<S>) {
+    let away = V3::splat(simd, at).sub(V3::load(simd, &state.pos[ee]));
+    // With `R` the target's rotation times the link's transposed, half its skew part is a sum of
+    // cross products of their columns, and its trace one of dot products.
+    let from = M3::load(simd, &state.rot[ee]);
+    let to = M3::splat(simd, turned);
+    let mut skew = V3::splat(simd, Vec3::ZERO);
+    let mut trace = F::splat(simd, 0.0);
+    for (from, to) in from.0.into_iter().zip(to.0) {
+        skew = skew.add(from.cross(to));
+        trace += from.dot_lanes(to);
+    }
+    let v = skew.scale(F::splat(simd, 0.5));
+    let cos = ((trace - 1.0) * 0.5)
+        .max(F::splat(simd, -1.0))
+        .min(F::splat(simd, 1.0));
+    let sin = v.length();
+    let (s, c): ([f32; LANES], [f32; LANES]) = (sin.into(), cos.into());
+    let angle = F::simd_from(simd, std::array::from_fn(|l| s[l].atan2(c[l])));
+    let some = sin.simd_gt(1e-6);
+    let turn = v.scale(some.select(angle / sin, F::splat(simd, 1.0)));
+    let opposite = !some & cos.simd_le(0.0);
+    if !opposite.any_true() {
+        return (away, turn, angle);
+    }
+    // Half a turn away in some lane, where the skew part has no direction.
+    let opposite: [i32; LANES] = opposite.into();
+    let mut turn = turn.store();
+    for l in (0..LANES).filter(|&l| opposite[l] != 0) {
+        let from = state.rot[ee].map(|c| Vec3::from(c.map(|x| x.0[l])));
+        let from = Mat3::from_cols(from[0], from[1], from[2]);
+        let (exact, _) = rot_log(turned * from.transpose());
+        for (turn, exact) in turn.iter_mut().zip(exact.to_array()) {
+            turn.0[l] = exact;
+        }
+    }
+    (away, V3::load(simd, &turn), angle)
+}
+
+/// `a · b`.
+#[inline(always)]
+fn dot<S: Simd>(simd: S, a: &[Stored], b: &[Stored]) -> F<S> {
+    let mut sum = F::splat(simd, 0.0);
+    for (a, b) in a.iter().zip(b) {
+        sum += load(simd, a) * load(simd, b);
+    }
+    sum
+}
+
+/// The Cholesky factor of `J Jᵀ + damped I`, `jac` holding `J`'s rows of `n`, into `out`'s lower
+/// triangle, each pivot as its reciprocal (`cpu::chol_rows`).
+#[inline(always)]
+fn factor_normal<S: Simd>(simd: S, jac: &[Stored], n: usize, damped: f32, out: &mut [Stored]) {
+    let rows = jac.len() / n;
+    for i in 0..rows {
+        for j in 0..=i {
+            let mut sum = dot(simd, &jac[i * n..(i + 1) * n], &jac[j * n..(j + 1) * n]);
+            if i == j {
+                sum += damped;
+            }
+            for k in 0..j {
+                sum -= load(simd, &out[i * rows + k]) * load(simd, &out[j * rows + k]);
+            }
+            out[i * rows + j] = store(if i == j {
+                F::splat(simd, 1.0) / sum.max(F::splat(simd, PIVOT_FLOOR)).sqrt()
+            } else {
+                sum * load(simd, &out[j * rows + j])
+            });
+        }
+    }
+}
+
+/// `cpu::chol_solve_rows` with `factor_normal`'s factor, in place.
+#[inline(always)]
+fn solve_factored<S: Simd>(simd: S, factor: &[Stored], b: &mut [Stored]) {
+    let rows = b.len();
+    for i in 0..rows {
+        let mut sum = load(simd, &b[i]);
+        for k in 0..i {
+            sum -= load(simd, &factor[i * rows + k]) * load(simd, &b[k]);
+        }
+        b[i] = store(sum * load(simd, &factor[i * rows + i]));
+    }
+    for i in (0..rows).rev() {
+        let mut sum = load(simd, &b[i]);
+        for k in i + 1..rows {
+            sum -= load(simd, &factor[k * rows + i]) * load(simd, &b[k]);
+        }
+        b[i] = store(sum * load(simd, &factor[i * rows + i]));
+    }
+}
+
+/// `out += Jᵀ x`, `jac` holding a row of `J` per entry of `x` (`cpu::add_jt`).
+#[inline(always)]
+fn add_transposed<S: Simd>(simd: S, jac: &[Stored], x: &[Stored], out: &mut [Stored]) {
+    let n = out.len();
+    for (j, out) in out.iter_mut().enumerate() {
+        let mut sum = load(simd, out);
+        for (r, x) in x.iter().enumerate() {
+            sum += load(simd, &jac[r * n + j]) * load(simd, x);
+        }
+        *out = store(sum);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -4148,6 +5295,12 @@ mod tests {
                 (lo, hi) = (lo.min(expected[0]), hi.max(expected[0]));
             }
         }
+        let [world, own] = costs_match_the_scalar_twin(robot, &scenes, &item_world, &q);
+        assert!(
+            !arm || (world > 100 && own > 50),
+            "{}: only {world} costs of the world and {own} of the robot itself",
+            robot.name()
+        );
         // `keeps`, at the best level and the baseline, agrees with the clearances away from the
         // boundary: the world kept at a margin, no self-collision, and with `apart`, links kept
         // that far apart, as splines keep them. A wide margin keeps the twin from letting a link's
@@ -4212,6 +5365,212 @@ mod tests {
             "{name}: world clearances should follow the configuration"
         );
         buried
+    }
+
+    /// `cost_at` against `cpu::collision`, at the best level and the baseline: the cost and its
+    /// gradient of `q` in `scenes`, up to eight at a time. A configuration's are the same to the
+    /// bit alone, and with half the joints held where the first of each eight has them, the others'
+    /// gradient is the scalar's, and the cost less than the scalar's by what the links that do not
+    /// move cost, the same for all eight.
+    /// Returns how many configurations the world pushed, and how many the robot itself.
+    fn costs_match_the_scalar_twin(
+        robot: &Robot,
+        scenes: &[World],
+        item_world: &[WorldId],
+        q: &[f32],
+    ) -> [usize; 2] {
+        let device = Device::cpu(robot).unwrap();
+        let worlds = device.upload(scenes).unwrap();
+        let prepared = crate::cpu::prepare(robot, scenes).expect("the scenes are well formed");
+        let w = CollisionWeights {
+            world: 100.0,
+            self_collision: 100.0,
+            margin: 0.02,
+            self_margin: 0.01,
+        };
+        let (n, name) = (robot.dof(), robot.name());
+        let largest = |row: &[f32]| row.iter().fold(1.0f32, |m, g| m.max(g.abs()));
+        let held: Vec<usize> = (0..n / 2).collect();
+        let mut pushed = [0, 0];
+        for (at, world) in prepared.iter().enumerate() {
+            let items = (0..item_world.len()).filter(|&i| item_world[i] == WorldId(at));
+            let items: Vec<f32> = items
+                .flat_map(|i| &q[i * n..(i + 1) * n])
+                .copied()
+                .collect();
+            for level in [Level::new(), Level::baseline()] {
+                let mut lanes = Lanes::new(robot);
+                lanes.level = level;
+                let mut s = lanes.cost_scratch(robot, &[]);
+                // Of eleven, so eight at a time and three.
+                for q in items.chunks(11 * n).flat_map(|q| q.chunks(LANES * n)) {
+                    let k = q.len() / n;
+                    let of = |q: &[f32]| {
+                        device
+                            .evaluate(&worlds, &vec![WorldId(at); k], q, &w)
+                            .unwrap()
+                    };
+                    let scalar = of(q);
+                    let (mut cost, mut only) = (vec![0.0; k], vec![0.0; k]);
+                    let mut gradient = vec![0.0; k * n];
+                    lanes.cost_at::<true>(world, &w, q, &mut cost, &mut gradient, &mut s);
+                    lanes.cost_at::<false>(world, &w, q, &mut only, &mut [], &mut s);
+                    assert_eq!(cost, only, "{name}: the cost without its gradient");
+                    let rows = gradient.chunks(n).zip(scalar.gradient.chunks(n));
+                    for (i, (row, expected)) in rows.enumerate() {
+                        assert!(
+                            (cost[i] - scalar.cost[i]).abs() <= 2e-5 * (1.0 + scalar.cost[i]),
+                            "{name}: cost {} vs {}",
+                            cost[i],
+                            scalar.cost[i]
+                        );
+                        let size = largest(expected);
+                        for (a, b) in row.iter().zip(expected) {
+                            assert!(
+                                (a - b).abs() <= 2e-4 * size,
+                                "{name}: gradient {row:?} vs {expected:?}"
+                            );
+                        }
+                        pushed[0] += usize::from(scalar.world_clearance[i] < w.margin);
+                        pushed[1] += usize::from(scalar.self_clearance[i] < w.self_margin);
+                    }
+                    let (mut alone, mut row) = ([0.0], vec![0.0; n]);
+                    let last = &q[(k - 1) * n..];
+                    lanes.cost_at::<true>(world, &w, last, &mut alone, &mut row, &mut s);
+                    assert_eq!(
+                        (alone[0], &row[..]),
+                        (cost[k - 1], &gradient[(k - 1) * n..]),
+                        "{name}: a configuration alone and among others"
+                    );
+                    let mut q = q.to_vec();
+                    for i in 1..k {
+                        for &j in &held {
+                            q[i * n + j] = q[j];
+                        }
+                    }
+                    let scalar = of(&q);
+                    let at: Vec<(usize, f32)> = held.iter().map(|&j| (j, q[j])).collect();
+                    let mut s = lanes.cost_scratch(robot, &at);
+                    lanes.cost_at::<true>(world, &w, &q, &mut cost, &mut gradient, &mut s);
+                    for i in 0..k {
+                        let (still, first) = (scalar.cost[i] - cost[i], scalar.cost[0] - cost[0]);
+                        assert!(
+                            (still - first).abs() <= 1e-4 * (1.0 + scalar.cost[i] + scalar.cost[0]),
+                            "{name}: links that do not move cost {still}, then {first}"
+                        );
+                        let expected = &scalar.gradient[i * n..(i + 1) * n];
+                        let size = largest(expected);
+                        for j in n / 2..n {
+                            assert!(
+                                (gradient[i * n + j] - expected[j]).abs() <= 2e-4 * size,
+                                "{name}: joint {j}'s gradient with others held"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        pushed
+    }
+
+    /// One IK step on three seeds, which go in lanes, against the same on the first alone, which
+    /// steps by the scalar kernel: on one hand, two that share joints and two on arms of their own,
+    /// among tabletops that push the arm, with joints held, a hand without a target, tools, and a
+    /// target half a turn from where the hand is.
+    #[test]
+    fn an_ik_step_in_lanes_is_the_scalar_twins() {
+        use crate::robot::Part;
+        use crate::{IkOptions, IkProblem};
+
+        let path = "assets/franka/franka_panda.urdf";
+        let shared = RobotOptions {
+            ee_links: vec!["panda_hand".into(), "panda_link4".into()],
+            ..Default::default()
+        };
+        let arm = |prefix: &str, y: f32| Part {
+            path: path.into(),
+            prefix: prefix.into(),
+            base: Pose::new(Vec3::Y * y, Quat::IDENTITY),
+        };
+        let apart = RobotOptions {
+            ee_links: vec!["l_ee_link".into(), "r_ee_link".into()],
+            ..Default::default()
+        };
+        let robots = [
+            fixtures::panda(),
+            Robot::load(path, &shared).unwrap(),
+            Robot::assemble(&[arm("l_", 0.25), arm("r_", -0.25)], &apart).unwrap(),
+        ];
+        let tool = Pose::new(Vec3::new(0.1, -0.2, 0.3), Quat::from_rotation_y(0.7));
+        for robot in &robots {
+            let (n, hands) = (robot.dof(), robot.hands());
+            let device = Device::cpu(robot).unwrap();
+            let worlds = device.upload(&[scene(1.0)]).unwrap();
+            let mut rng = Rng::new(5);
+            let mut random = || -> Vec<f32> {
+                (0..n)
+                    .map(|j| rng.range(robot.lower[j], robot.upper[j]))
+                    .collect()
+            };
+            let problems: Vec<IkProblem> = (0..96)
+                .map(|i| {
+                    let (aim, seed) = (random(), random());
+                    let half_turn = Quat::from_xyzw(1.0, 0.0, 0.0, 0.0);
+                    let at = |h: usize| match i % 4 {
+                        1 => robot.ee_pose(&aim, Hand(h)).mul_pose(tool),
+                        2 => {
+                            let now = robot.ee_pose(&seed, Hand(h));
+                            Pose::new(now.position, now.rotation * half_turn)
+                        }
+                        _ => robot.ee_pose(&aim, Hand(h)),
+                    };
+                    IkProblem {
+                        targets: (0..hands)
+                            .map(|h| (h == 0 || i % 4 != 0).then(|| at(h)))
+                            .collect(),
+                        tool_offsets: if i % 4 == 1 {
+                            vec![Some(tool); hands]
+                        } else {
+                            vec![]
+                        },
+                        hold: if i % 4 == 3 { vec![0, 2] } else { vec![] },
+                        seed: Some(seed),
+                        ..IkProblem::new(Pose::IDENTITY)
+                    }
+                })
+                .collect();
+            let stepped = |seeds: usize, iterations: u32| {
+                let o = IkOptions {
+                    seeds,
+                    iterations,
+                    max_step: 0.3,
+                    ..IkOptions::default()
+                };
+                crate::solve_ik(&device, &worlds, &problems, &o).unwrap()
+            };
+            for iterations in [0, 1] {
+                let (one, lanes) = (stepped(1, iterations), stepped(3, iterations));
+                let mut moved = 0.0f32;
+                for (i, problem) in problems.iter().enumerate() {
+                    let name = format!("{}: problem {i}", robot.name());
+                    let (a, b) = (
+                        one.seeds(i).next().expect("a seed"),
+                        lanes.seeds(i).next().expect("a seed"),
+                    );
+                    let from = problem.seed.as_ref().expect("given");
+                    for ((x, y), from) in a.q.iter().zip(b.q).zip(from) {
+                        moved = moved.max((x - from).abs());
+                        // Up to 1.1e-4 apart, the most by a target half a turn away.
+                        assert!((x - y).abs() <= 5e-4, "{name}: {:?} vs {:?}", a.q, b.q);
+                    }
+                    let errors = |s: &crate::IkSeed<'_>| [s.position_error, s.rotation_error];
+                    for (a, b) in errors(&a).into_iter().zip(errors(&b)) {
+                        assert!((a - b).abs() <= 1e-3, "{name}: an error of {a} vs {b}");
+                    }
+                }
+                assert!(iterations == 0 || moved > 0.2, "the step moves the arms");
+            }
+        }
     }
 
     /// The box test the searches run before a grid's lookups reaches as far as those lookups
@@ -4540,6 +5899,9 @@ mod tests {
             ..CollisionWeights::NONE
         };
         let scalar_exact = device.evaluate(&worlds, &item_world, &q, &exact).unwrap();
+        let [pushed, _] =
+            costs_match_the_scalar_twin(&robot, std::slice::from_ref(&guarded), &item_world, &q);
+        assert!(pushed > 50, "only {pushed} costs of the guarded world");
         let prepared = crate::cpu::prepare(&robot, std::slice::from_ref(&guarded)).unwrap();
         let mut lane_checker = Lanes::new(&robot);
         lane_checker.level = Level::new();

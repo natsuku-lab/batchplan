@@ -265,7 +265,7 @@ far longer than the plan, so make it on the motions you will run.
 
 ## Devices
 
-Both devices run the same calls and agree within numerical tolerance. Rounding can change IK solutions, plans to poses and optimized trajectory costs. A depth voxel whose centre projects at a pixel boundary can fall in either pixel. Planning searches run on CPU threads on either device; a GPU wins on large batches of IK seeds, trajectory optimization and distance grids, and the CPU device on a few problems a call, since each GPU call has a fixed cost ([Batches and the GPU](../README.md#batches-and-the-gpu)). `Device::cpu_threads(&robot, n)` runs on `n` threads it owns. Every batch is validated before either device sees it, so malformed input is an `Err` on both.
+Both devices run the same calls and agree within numerical tolerance. Rounding can change IK solutions, plans to poses and optimized trajectory costs. A depth voxel whose centre projects at a pixel boundary can fall in either pixel. Planning searches run on CPU threads on either device; a GPU wins on trajectory optimization, distance grids and large batches of IK seeds, how large depending on the GPU and the CPU beside it, and the CPU device on fewer problems a call, since each GPU call has a fixed cost ([Batches and the GPU](../README.md#batches-and-the-gpu)). `Device::cpu_threads(&robot, n)` runs on `n` threads it owns. Every batch is validated before either device sees it, so malformed input is an `Err` on both.
 
 ### Make once, warm up, reuse
 

@@ -1294,17 +1294,19 @@ fn ik_steps_move_a_seed_or_leave_it_at_rest() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         // Every seed takes every step: none is left behind after a screening.
-        let after = |iterations: u32| {
+        let after = |seeds: usize, iterations: u32| {
             let o = IkOptions {
+                seeds,
                 iterations,
                 kept: usize::MAX,
                 ..IkOptions::default()
             };
             batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap()
         };
+        let many = IkOptions::default().seeds;
         let (mut rested, mut moved) = (0, 0);
         for steps in [10, 30, 60] {
-            let (before, one_more) = (after(steps), after(steps + 1));
+            let (before, one_more) = (after(many, steps), after(many, steps + 1));
             let seeds = every_seed(&before).zip(every_seed(&one_more));
             for (seed, (a, b)) in seeds.enumerate() {
                 let step =
@@ -1323,36 +1325,45 @@ fn ik_steps_move_a_seed_or_leave_it_at_rest() {
             }
         }
         // A seed the CPU stopped stepping is one a further step leaves exactly where it is: solved
-        // again from there, it comes back bit for bit. (On the CPU alone: a GPU batch of another
-        // size can take another lane variant, which rounds differently.)
+        // again from there among as many seeds, it comes back bit for bit. (Among as many because
+        // the CPU steps one or two seeds one at a time and more of them in lanes, which rounds
+        // differently, and on the CPU alone because a GPU batch of another size can take another
+        // lane variant.)
         if d.name().starts_with("cpu") {
-            let (ended, one_more) = (after(60), after(61));
-            let mut again = 0;
-            for (p, problem) in problems.iter().enumerate() {
-                let seeds = ended.seeds(p).zip(one_more.seeds(p));
-                for (seed, (a, b)) in seeds.enumerate() {
-                    if a.q != b.q {
-                        continue;
+            for (seeds, least) in [(1, 0), (many, 100)] {
+                let (ended, one_more) = (after(seeds, 60), after(seeds, 61));
+                let mut again = 0;
+                for (p, problem) in problems.iter().enumerate() {
+                    let both = ended.seeds(p).zip(one_more.seeds(p));
+                    for (seed, (a, b)) in both.enumerate() {
+                        if a.q != b.q {
+                            continue;
+                        }
+                        let from = IkProblem {
+                            seed: Some(a.q.to_vec()),
+                            ..problem.clone()
+                        };
+                        let one = IkOptions {
+                            seeds,
+                            iterations: 1,
+                            kept: usize::MAX,
+                            ..IkOptions::default()
+                        };
+                        let stepped = batchplan::solve_ik(&d, &worlds, &[from], &one).unwrap();
+                        assert_eq!(
+                            stepped.seeds(0).next().unwrap().q,
+                            a.q,
+                            "a step moves seed {seed} of {seeds} of problem {p}, which the CPU \
+                             stopped"
+                        );
+                        again += 1;
                     }
-                    let from = IkProblem {
-                        seed: Some(a.q.to_vec()),
-                        ..problem.clone()
-                    };
-                    let one = IkOptions {
-                        seeds: 1,
-                        iterations: 1,
-                        ..IkOptions::default()
-                    };
-                    let stepped = batchplan::solve_ik(&d, &worlds, &[from], &one).unwrap();
-                    assert_eq!(
-                        stepped.seeds(0).next().unwrap().q,
-                        a.q,
-                        "a step moves seed {seed} of problem {p}, which the CPU stopped"
-                    );
-                    again += 1;
                 }
+                assert!(
+                    again > least,
+                    "only {again} seeds at rest after 60 steps of {seeds}"
+                );
             }
-            assert!(again > 100, "only {again} seeds at rest after 60 steps");
         }
         assert!(
             rested > 100 && moved > 100,

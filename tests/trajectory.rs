@@ -1947,7 +1947,7 @@ fn block(mass: f32) -> Held {
 /// within them. Where the timing that ignores torque would break them, it takes longer than the
 /// arm alone, and at least 5% less time than that timing stretched until its torques fit, as a
 /// timing that keeps torque at every stage does and one that only stretches its map does not.
-/// One path gravity alone breaks is refused, naming that.
+/// A path is refused, naming gravity, only where gravity alone breaks it.
 #[test]
 fn a_payload_is_timed_within_the_torque_limits() {
     let robot = torqued_panda(/* torque */ true);
@@ -1970,12 +1970,22 @@ fn a_payload_is_timed_within_the_torque_limits() {
             .fold(0.0, f32::max)
     };
     let n = robot.dof();
-    let (mut broken, mut refused) = (0, 0);
+    let mut broken = 0;
     for ((path, alone), loaded) in paths.iter().zip(alone).zip(loaded) {
         let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(Error::Unsafe(message)) if message.contains("against gravity") => {
-                refused += 1;
+                let breaks = path.chunks(n).any(|q| {
+                    let still = JointState {
+                        position: q.to_vec(),
+                        velocity: vec![0.0; n],
+                        acceleration: vec![0.0; n],
+                    };
+                    let torque = carrying.torque(&still).unwrap();
+                    let limits = robot.torque_limits();
+                    (torque.iter().zip(limits)).any(|(&t, &[lo, hi])| t > hi || t < lo)
+                });
+                assert!(breaks, "held still along the path, but: {message}");
                 continue;
             }
             Err(other) => panic!("{other}"),
@@ -2025,9 +2035,8 @@ fn a_payload_is_timed_within_the_torque_limits() {
         assert!(share < 0.95, "{share} of the stretched timing's duration");
     }
     assert!(
-        broken * 2 >= paths.len() && refused <= 1,
-        "of {} motions, {broken} would break a limit timed without torque and {refused} are \
-         refused",
+        broken * 2 >= paths.len(),
+        "of {} motions, {broken} would break a limit timed without torque",
         paths.len()
     );
 }

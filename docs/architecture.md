@@ -29,7 +29,7 @@ src/
 │   running a batch
 ├── device.rs        # Device: checks every batch, then hands it to a backend
 ├── cpu.rs           # the CPU backend, the scalar twin of the GPU's math
-├── lanes.rs         # SIMD collision checks, eight configurations at a time
+├── lanes.rs         # SIMD collision checks and costs and IK steps, eight configurations at a time
 ├── gpu.rs           # the GPU backend (wgpu), kernels written per robot
 ├── *.wgsl           # the GPU's math, and grid building
 ├── edges.rs         # how searches ask for edge checks, and the threads that answer
@@ -68,7 +68,7 @@ src/
 
 ## How it fits together
 
-A call goes through `Device` (`device.rs`), which checks the batch and hands it to the CPU backend (`cpu.rs`, with `lanes.rs` for the SIMD checks) or the GPU backend (`gpu.rs` and the `*.wgsl` kernels) behind the crate-private `Backend` trait. The algorithm modules are free functions over the device, its uploaded `Worlds` and the shared types. Each owns its seeding (`rng.rs`: the options' seed mixed with the problem's own numbers), validation and choice of answer, so both devices see the same inputs and a problem draws alike in any batch.
+A call goes through `Device` (`device.rs`), which checks the batch and hands it to the CPU backend (`cpu.rs`, with `lanes.rs` for what runs in SIMD lanes) or the GPU backend (`gpu.rs` and the `*.wgsl` kernels) behind the crate-private `Backend` trait. The algorithm modules are free functions over the device, its uploaded `Worlds` and the shared types. Each owns its seeding (`rng.rs`: the options' seed mixed with the problem's own numbers), validation and choice of answer, so both devices see the same inputs and a problem draws alike in any batch.
 
 Searches (`edges.rs`, `rrt/`, `shortcut.rs`, tool paths, joins) run on CPU threads on either device. The GPU runs the batched math: IK steps, trajectory optimization, `evaluate`, and building grids. `CLAUDE.md`'s design rules and invariants say which of these boundaries hold for good.
 
@@ -121,7 +121,7 @@ The robot is spheres; obstacles are boxes, spheres, cylinders, capsules or dista
 - **Grids kept apart.** Grid code costs worlds without grids time. On a GPU, the collision pipelines are built twice from one module, with the pipeline constant `HAS_GRIDS` off and then on, the second at the first upload that holds a grid (or at `warmup`). On the CPU an upload splits each world's obstacles by kind: primitives in loops without grids, grids in functions of their own (`cpu::grid_run`, `Lanes::grids_keep`, `Lanes::grids_clearance`).
 - **Allowed contacts** become one link bit set per obstacle at upload, which every check skips. Links no joint moves are not checked against the world.
 - **Contacts** (`Device::contacts`, `cpu::contacts`) are `collision`'s distances without its gates, on the CPU copy of the worlds, so both devices list the same.
-- **SIMD** (`lanes.rs`): eight configurations in `f32x8` lanes at the widest level the CPU has, chosen once per search. `cpu::collision` is the scalar twin they are tested against.
+- **SIMD** (`lanes.rs`): eight configurations in `f32x8` lanes at the widest level the CPU has, chosen once per search or run of eight. The searches check edges there, trajectory optimization prices a path's samples, and IK steps a problem's seeds, eight at a time (`Lanes::ik_at`), one at a time where only one or two are left (`IK_LANES_FROM`). A lane's result does not depend on what fills the others. `cpu::collision` and `cpu::ik_step` are the scalar twins they are tested against, and `evaluate` is the first of them: one configuration takes longer in lanes than there, and its results must not depend on the batch.
 
 ## The GPU
 
