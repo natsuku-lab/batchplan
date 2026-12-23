@@ -8,6 +8,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Changed
+
+- `solve_ik` on the CPU hands its threads each problem once rather than once each to screen its
+  seeds, measure them, choose among them and step the best further. Against 0.21.0 on every thread
+  of a Ryzen AI Max+ 395 and an M4 Pro, IK for 10 targets takes a fifth to a quarter less time, for
+  100 up to a tenth less and for 1,000 up to 7% less. On one thread, and with one seed, it takes
+  the same. Results are the same to the bit.
+
 ## [0.21.0] - 2026-12-22
 
 ### Added

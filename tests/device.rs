@@ -1459,6 +1459,24 @@ fn ik_does_not_depend_on_the_batch() {
             assert_ne!(random(0), random(1), "{}", d.name());
             assert_eq!(random(0), random(2), "{}", d.name());
         }
+        // Nor on the CPU's threads, on which a problem's runs of seeds end in any order. Nine kept
+        // step on as a run of eight and one alone, which rounds unlike a run.
+        for kept in [o.kept, 9] {
+            let o = IkOptions { kept, ..o };
+            let [one, many] = [1, 8].map(|threads| {
+                let d = Device::cpu_threads(robot, threads).unwrap();
+                let worlds = d.upload(&scene).unwrap();
+                let solved = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
+                let seeds = (0..problems.len()).flat_map(|i| {
+                    each_seed(&solved, i, |s| {
+                        let clear = [s.world_clearance, s.self_clearance];
+                        (s.q.to_vec(), s.position_error, s.rotation_error, clear)
+                    })
+                });
+                seeds.collect::<Vec<_>>()
+            });
+            assert_eq!(one, many, "{}, {kept} kept", robot.name());
+        }
     }
     let robot = common::panda().unwrap();
     let mut rng = Rng::new(9);

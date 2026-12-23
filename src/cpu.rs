@@ -8,8 +8,6 @@
 
 use std::any::Any;
 #[cfg(feature = "plan")]
-use std::borrow::Cow;
-#[cfg(feature = "plan")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "plan")]
@@ -51,8 +49,7 @@ type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [WorldId]));
 /// The largest batch of clearances a device of several threads checks on the calling thread rather
 /// than the pool's, however little its work (`SMALL_WORK`): `Lanes::clearance_work` leaves the
 /// world out, and among many obstacles or a distance grid a robot whose configurations cost little
-/// alone costs far more, so a batch the pool's threads checked before stays theirs. Also the
-/// batches of IK seeds whose `kept` are chosen on the calling thread.
+/// alone costs far more, so a batch the pool's threads checked before stays theirs.
 #[cfg(feature = "plan")]
 const SMALL_BATCH: usize = 1024;
 
@@ -1937,13 +1934,87 @@ fn ik_step(
 }
 
 #[cfg(feature = "plan")]
-/// Up to eight seeds of one problem of IK: its index, the seeds and their errors.
-type IkRun<'a> = (usize, &'a mut [f32], &'a mut [[f32; 2]]);
+/// Up to eight seeds of one problem of IK, from its seed `first` on, stepped in place, and where
+/// each ends (`CpuBackend::ik_run`).
+struct IkRun<'a> {
+    problem: usize,
+    first: usize,
+    q: &'a mut [f32],
+    ends: &'a mut [[f32; 4]],
+}
+
+#[cfg(feature = "plan")]
+/// The runs of the seeds in `q`, `seeds` of `n` joints to a problem, which end in `ends`.
+fn ik_runs_of<'a>(
+    q: &'a mut [f32],
+    ends: &'a mut [[f32; 4]],
+    seeds: usize,
+    n: usize,
+) -> Vec<IkRun<'a>> {
+    let problems = q.chunks_mut(seeds * n).zip(ends.chunks_mut(seeds));
+    problems
+        .enumerate()
+        .flat_map(|(problem, (q, ends))| {
+            let runs = q.chunks_mut(LANES * n).zip(ends.chunks_mut(LANES));
+            runs.enumerate().map(move |(run, (q, ends))| IkRun {
+                problem,
+                first: run * LANES,
+                q,
+                ends,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "plan")]
+/// The seeds of one problem of IK that go on past the screening, chosen as its runs end.
+struct IkChoice<'a> {
+    /// The runs still screening.
+    left: usize,
+    /// The chosen, the best first: how each stands and which of the problem's seeds it is.
+    best: Vec<((u8, f32), usize)>,
+    /// Theirs, a row each in the same order, whichever run ended first.
+    q: &'a mut [f32],
+    ends: &'a mut [[f32; 4]],
+}
+
+#[cfg(feature = "plan")]
+impl IkChoice<'_> {
+    /// Takes the seeds of `run`, at the end of its screening, that stand before the last of those
+    /// chosen; one that ties another goes after it if its index does.
+    fn consider(&mut self, run: &IkRun<'_>, o: &IkSettings) {
+        let (n, kept) = (run.q.len() / run.ends.len(), self.ends.len());
+        let seeds = run.q.chunks_exact(n).zip(&*run.ends).enumerate();
+        for (i, (q, end)) in seeds {
+            let standing = o.standing(end);
+            let seed = run.first + i;
+            // From the last: most seeds stand after every one chosen.
+            let before = self.best.iter().rposition(|&((class, error), other)| {
+                class
+                    .cmp(&standing.0)
+                    .then(error.total_cmp(&standing.1))
+                    .then(other.cmp(&seed))
+                    .is_lt()
+            });
+            let at = before.map_or(0, |last| last + 1);
+            if at == kept {
+                continue;
+            }
+            self.best.truncate(kept - 1);
+            let after = at * n..self.best.len() * n;
+            self.q.copy_within(after, (at + 1) * n);
+            self.q[at * n..(at + 1) * n].copy_from_slice(q);
+            self.best.insert(at, (standing, seed));
+        }
+    }
+}
 
 #[cfg(feature = "plan")]
 /// A thread's working memory for IK: a problem's targets and the joints that move toward them, and
 /// what each way of stepping needs, made by the first run that takes it.
-struct IkScratch {
+struct IkScratch<'a> {
+    /// The joints that move each hand.
+    hand_joints: &'a [Vec<usize>],
     goals: Vec<Option<(Vec3, Mat3)>>,
     moving: Vec<bool>,
     lanes: Option<IkLanes>,
@@ -3232,105 +3303,112 @@ pub(crate) fn run_searches(
 
 impl CpuBackend {
     #[cfg(feature = "plan")]
-    /// `iterations` IK steps at most on each stepping item of `batch` (frozen problems take no
-    /// steps), every item to the end: each item's largest position and rotation errors over its
-    /// targeted hands, the position error at the tool where a target gives a tool offset.
-    fn ik_steps(
+    /// Up to `steps` IK steps on each seed of `run`, all of one problem of `batch`, and where they
+    /// end: each one's largest position and rotation errors over the targeted hands, the position
+    /// error at the tool where a target gives a tool offset, and its world and self clearance, zero
+    /// unless `measured`.
+    fn ik_run(
         &self,
-        worlds: &Worlds,
+        prepared: &CpuWorlds,
         batch: IkBatch<'_>,
-        q: &mut [f32],
-        iterations: u32,
+        run: &mut IkRun<'_>,
+        (steps, measured): (u32, bool),
         o: &IkSettings,
-    ) -> Result<Vec<[f32; 2]>> {
+        s: &mut IkScratch<'_>,
+    ) {
         let (n, hands) = (self.robot.dof(), self.robot.hands());
-        // Items to a problem, whose targets they share.
-        let seeds = (batch.item_world.len() * hands)
-            .checked_div(batch.targets.len())
-            .unwrap_or(1);
-        let prepared: &CpuWorlds = worlds.prepared();
-        let hand_joints: Vec<Vec<usize>> = (0..hands)
-            .map(|h| self.robot.hand_joints(Hand(h)))
-            .collect();
-        let mut errors = vec![[0.0f32; 2]; batch.item_world.len()];
-        let runs: Vec<IkRun<'_>> = q
-            .chunks_mut(seeds * n)
-            .zip(errors.chunks_mut(seeds))
-            .enumerate()
-            .flat_map(|(problem, (q, errors))| {
-                let runs = q.chunks_mut(LANES * n).zip(errors.chunks_mut(LANES));
-                runs.map(move |(q, errors)| (problem, q, errors))
-            })
-            .collect();
+        let IkScratch {
+            hand_joints,
+            goals,
+            moving,
+            lanes,
+            one,
+        } = s;
+        // A problem's seeds are in one world and hold the same joints.
+        let first = run.problem * o.seeds;
+        let targets = &batch.targets[run.problem * hands..][..hands];
+        moving.fill(false);
+        for (h, (goal, target)) in goals.iter_mut().zip(targets).enumerate() {
+            *goal = target.map(|t| {
+                let p = t.pose;
+                (p.position, Mat3::from_quat(p.rotation))
+            });
+            if goal.is_some() {
+                for &j in &hand_joints[h] {
+                    moving[j] = true;
+                }
+            }
+        }
+        let held = batch
+            .held
+            .get(first * n..(first + 1) * n)
+            .unwrap_or_default();
+        for (m, &h) in moving.iter_mut().zip(held) {
+            *m &= !h;
+        }
+        // A frozen problem's seeds take no steps.
+        let frozen = batch.frozen.get(run.problem).copied().unwrap_or(false);
+        let steps = if frozen { 0 } else { steps };
+        let world = &prepared[batch.item_world[first].0];
+        let mut errors = [[0.0; 2]; LANES];
+        let errors = &mut errors[..run.ends.len()];
+        let alone = errors.len() < IK_LANES_FROM;
+        if alone {
+            let one = one.get_or_insert_with(|| Scratch::new(&self.robot));
+            one.moving.copy_from_slice(moving);
+            one.holding = held.contains(&true);
+            for (q, errors) in run.q.chunks_exact_mut(n).zip(&mut *errors) {
+                *errors = ik_alone(&self.robot, world, goals, targets, q, steps, o, one);
+            }
+        } else {
+            let lanes = lanes.get_or_insert_with(|| self.lanes.ik_scratch(&self.robot));
+            let problem = IkLanesProblem {
+                world,
+                goals,
+                targets,
+                moving,
+                steps,
+            };
+            self.lanes
+                .ik_at(&self.robot, problem, o, run.q, errors, lanes);
+        }
+        let mut clear = [[0.0; 2]; LANES];
+        let clear = &mut clear[..run.ends.len()];
+        if measured {
+            let lanes = lanes.get_or_insert_with(|| self.lanes.ik_scratch(&self.robot));
+            let q = alone.then_some(&*run.q);
+            self.lanes.ik_clearance(world, q, clear, lanes);
+        }
+        for ((end, e), c) in run.ends.iter_mut().zip(errors).zip(clear) {
+            *end = [e[0], e[1], c[0], c[1]];
+        }
+    }
+
+    #[cfg(feature = "plan")]
+    /// Takes `each` over `runs` on the pool's threads, with working memory for each share of them.
+    fn ik_runs<'a>(
+        &self,
+        runs: Vec<IkRun<'_>>,
+        hand_joints: &'a [Vec<usize>],
+        each: impl Fn(&mut IkScratch<'a>, IkRun<'_>) + Send + Sync,
+    ) {
         let scratch = || IkScratch {
-            goals: vec![None; hands],
-            moving: vec![false; n],
+            hand_joints,
+            goals: vec![None; self.robot.hands()],
+            moving: vec![false; self.robot.dof()],
             lanes: None,
             one: None,
         };
-        let solve = |s: &mut IkScratch, (problem, q, errors): IkRun<'_>| {
-            let IkScratch {
-                goals,
-                moving,
-                lanes,
-                one,
-            } = s;
-            let first = problem * seeds;
-            let targets = &batch.targets[problem * hands..][..hands];
-            moving.fill(false);
-            for (h, (goal, target)) in goals.iter_mut().zip(targets).enumerate() {
-                *goal = target.map(|t| {
-                    let p = t.pose;
-                    (p.position, Mat3::from_quat(p.rotation))
-                });
-                if goal.is_some() {
-                    for &j in &hand_joints[h] {
-                        moving[j] = true;
-                    }
-                }
-            }
-            let held = batch
-                .held
-                .get(first * n..(first + 1) * n)
-                .unwrap_or_default();
-            for (m, &h) in moving.iter_mut().zip(held) {
-                *m &= !h;
-            }
-            // A frozen problem's seeds take no steps.
-            let frozen = batch.frozen.get(problem).copied().unwrap_or(false);
-            let steps = if frozen { 0 } else { iterations };
-            let world = &prepared[batch.item_world[first].0];
-            if errors.len() < IK_LANES_FROM {
-                let one = one.get_or_insert_with(|| Scratch::new(&self.robot));
-                one.moving.copy_from_slice(moving);
-                one.holding = held.contains(&true);
-                for (q, errors) in q.chunks_exact_mut(n).zip(errors) {
-                    *errors = ik_alone(&self.robot, world, goals, targets, q, steps, o, one);
-                }
-            } else {
-                let lanes = lanes.get_or_insert_with(|| self.lanes.ik_scratch(&self.robot));
-                let problem = IkLanesProblem {
-                    world,
-                    goals,
-                    targets,
-                    moving,
-                    steps,
-                };
-                self.lanes.ik_at(&self.robot, problem, o, q, errors, lanes);
-            }
-        };
         if runs.len() <= 1 {
-            // One run has nothing to share, so it wakes no thread of the pool: the few seeds a call
-            // for one target keeps past the screening are stepped here.
+            // One run has nothing to share, so it wakes no thread of the pool.
             let mut s = scratch();
             for run in runs {
-                solve(&mut s, run);
+                each(&mut s, run);
             }
         } else {
             self.pool
-                .install(|| runs.into_par_iter().for_each_init(scratch, solve));
+                .install(|| runs.into_par_iter().for_each_init(scratch, each));
         }
-        Ok(errors)
     }
 }
 
@@ -3465,115 +3543,124 @@ impl Backend for CpuBackend {
         q: &mut [f32],
         o: &IkSettings,
     ) -> Result<Vec<[f32; 4]>> {
-        let rows = |errors: Vec<[f32; 2]>, clear: &[[f32; 2]]| -> Vec<[f32; 4]> {
-            let items = errors.iter().zip(clear);
-            items.map(|(e, c)| [e[0], e[1], c[0], c[1]]).collect()
-        };
-        let all_frozen = !batch.frozen.is_empty() && batch.frozen.iter().all(|&f| f);
-        if !o.screens() || all_frozen {
-            let errors = self.ik_steps(worlds, batch, q, o.iterations, o)?;
-            return Ok(rows(errors, &self.clearance(worlds, batch.item_world, q)?));
-        }
-        let n = self.robot.dof();
+        let (n, hands) = (self.robot.dof(), self.robot.hands());
+        let prepared: &CpuWorlds = worlds.prepared();
+        let hand_joints: Vec<Vec<usize>> = (0..hands)
+            .map(|h| self.robot.hand_joints(Hand(h)))
+            .collect();
+        let (items, seeds) = (batch.item_world.len(), o.seeds);
+        let mut ends = vec![[0.0f32; 4]; items];
         // The choice counts collisions where the steps push away from them. Elsewhere whether a
         // seed collides after the screening says little about where it ends, so the seeds stand
         // by their errors alone, and the clearances are found once, at the end.
-        let errors = self.ik_steps(worlds, batch, q, o.screening, o)?;
-        let mut solved = if o.pushes() {
-            rows(errors, &self.clearance(worlds, batch.item_world, q)?)
+        let measured = o.screens() && o.pushes();
+        let kept = o.kept.min(seeds);
+        let rows = if o.screens() { items / seeds * kept } else { 0 };
+        let (mut kept_q, mut kept_ends) = (vec![0.0; rows * n], vec![[0.0; 4]; rows]);
+        let rows = kept_q.chunks_mut(kept * n).zip(kept_ends.chunks_mut(kept));
+        let mut choices: Vec<Mutex<IkChoice<'_>>> = rows
+            .map(|(q, ends)| {
+                Mutex::new(IkChoice {
+                    left: seeds.div_ceil(LANES),
+                    best: Vec::with_capacity(kept),
+                    q,
+                    ends,
+                })
+            })
+            .collect();
+        let (first_steps, more_steps) = if o.screens() {
+            (o.screening, o.iterations - o.screening)
         } else {
-            rows(errors, &vec![[0.0; 2]; batch.item_world.len()])
+            (o.iterations, 0)
         };
-        let problems = batch.item_world.len() / o.seeds;
-        let has_frozen = batch.frozen.contains(&true);
-        let active: Vec<usize> = if has_frozen {
-            (0..problems).filter(|&p| !batch.frozen[p]).collect()
-        } else {
-            Vec::new()
+        // A problem's seeds are measured and chosen among where its screening ends, and the chosen
+        // go on there, on the thread that ends it, so that the call hands its threads work once.
+        // More chosen than a run holds are shared out after. One thread is handed nothing: it takes
+        // the whole batch through each step in turn, which keeps to one piece of code at a time.
+        let shared = self.pool.current_num_threads() > 1;
+        let at_once = shared && kept <= LANES;
+        let frozen = |problem: usize| batch.frozen.get(problem).copied().unwrap_or(false);
+        let refine = |s: &mut IkScratch<'_>, mut run: IkRun<'_>| {
+            let steps = (more_steps, /* measured */ false);
+            self.ik_run(prepared, batch, &mut run, steps, o, s);
         };
-        let count = if has_frozen { active.len() } else { problems };
-        // Each stepping problem's `kept` seeds that stand first take the remaining steps as a
-        // batch of their own; one that ties another goes after it.
-        let choose = |(idx, chosen): (usize, &mut [usize])| {
-            let p = if has_frozen { active[idx] } else { idx };
-            let mut best: Vec<((u8, f32), usize)> = Vec::with_capacity(o.kept);
-            let first = p * o.seeds;
-            let seeds = solved[first..first + o.seeds].iter().enumerate();
-            for (s, seed) in seeds {
-                let standing = o.standing(seed);
-                let at = best.partition_point(|&((class, error), _)| {
-                    class
-                        .cmp(&standing.0)
-                        .then(error.total_cmp(&standing.1))
-                        .is_le()
-                });
-                if at < o.kept {
-                    best.truncate(o.kept - 1);
-                    best.insert(at, (standing, first + s));
+        let runs = ik_runs_of(q, &mut ends, seeds, n);
+        self.ik_runs(runs, &hand_joints, |s, mut run| {
+            let steps = (first_steps, measured && shared);
+            self.ik_run(prepared, batch, &mut run, steps, o, s);
+            let problem = run.problem;
+            let choice = choices.get(problem).filter(|_| shared && !frozen(problem));
+            let Some(choice) = choice else { return };
+            let mut choice = choice.lock().expect("a run of its seeds panicked");
+            choice.consider(&run, o);
+            choice.left -= 1;
+            if at_once && choice.left == 0 {
+                let IkChoice { q, ends, .. } = &mut *choice;
+                let run = IkRun {
+                    problem,
+                    first: 0,
+                    q,
+                    ends,
+                };
+                refine(s, run);
+            }
+        });
+        if !shared && o.screens() {
+            if measured {
+                let clear = self.clearances(prepared, batch.item_world, q);
+                for (end, clear) in ends.iter_mut().zip(clear) {
+                    end[2..].copy_from_slice(&clear);
                 }
             }
-            for (slot, &(_, item)) in chosen.iter_mut().zip(&best) {
-                *slot = item;
-            }
-        };
-        let mut chosen = vec![0; count * o.kept];
-        if count * o.seeds < SMALL_BATCH {
-            for problem in chosen.chunks_mut(o.kept).enumerate() {
-                choose(problem);
-            }
-        } else {
-            self.pool
-                .install(|| chosen.par_chunks_mut(o.kept).enumerate().for_each(choose));
-        }
-        let mut refined: Vec<f32> = Vec::with_capacity(chosen.len() * n);
-        let mut refined_held = Vec::with_capacity(if batch.held.is_empty() {
-            0
-        } else {
-            refined.capacity()
-        });
-        for &item in &chosen {
-            refined.extend_from_slice(&q[item * n..(item + 1) * n]);
-            if !batch.held.is_empty() {
-                refined_held.extend_from_slice(&batch.held[item * n..(item + 1) * n]);
+            let problems = q.chunks_mut(seeds * n).zip(ends.chunks_mut(seeds));
+            for (problem, (q, ends)) in problems.enumerate().filter(|&(p, _)| !frozen(p)) {
+                let run = IkRun {
+                    problem,
+                    first: 0,
+                    q,
+                    ends,
+                };
+                let choice = choices[problem].get_mut();
+                choice.expect("no run holds it").consider(&run, o);
             }
         }
-        let refined_world: Vec<WorldId> =
-            chosen.iter().map(|&item| batch.item_world[item]).collect();
-        let refined_targets: Cow<'_, [Option<IkTarget>]> = if has_frozen {
-            let hands = self.robot.hands();
-            Cow::Owned(
-                active
-                    .iter()
-                    .flat_map(|&p| &batch.targets[p * hands..(p + 1) * hands])
-                    .copied()
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(batch.targets)
-        };
-        let refine = IkBatch {
-            item_world: &refined_world,
-            targets: &refined_targets,
-            held: &refined_held,
-            frozen: &[],
-        };
-        let errors = self.ik_steps(worlds, refine, &mut refined, o.iterations - o.screening, o)?;
-        let again = if o.pushes() {
-            rows(errors, &self.clearance(worlds, &refined_world, &refined)?)
-        } else {
-            rows(errors, &vec![[0.0; 2]; chosen.len()])
-        };
-        for ((&item, row), seed) in chosen.iter().zip(again).zip(refined.chunks(n)) {
-            q[item * n..(item + 1) * n].copy_from_slice(seed);
-            solved[item] = row;
+        // Each chosen item and its row of `kept_q`.
+        let chosen: Vec<(usize, usize)> = choices
+            .into_iter()
+            .enumerate()
+            .flat_map(|(problem, choice)| {
+                let choice = choice.into_inner().expect("a run of its seeds panicked");
+                let best = choice.best.into_iter().enumerate();
+                best.map(move |(row, (_, seed))| (problem * seeds + seed, problem * kept + row))
+            })
+            .collect();
+        if !at_once {
+            let runs = ik_runs_of(&mut kept_q, &mut kept_ends, kept, n);
+            self.ik_runs(runs, &hand_joints, refine);
         }
-        if !o.pushes() {
-            let clear = self.clearance(worlds, batch.item_world, q)?;
-            for (row, c) in solved.iter_mut().zip(clear) {
-                row[2..].copy_from_slice(&c);
+        for &(item, row) in &chosen {
+            ends[item] = kept_ends[row];
+            q[item * n..(item + 1) * n].copy_from_slice(&kept_q[row * n..(row + 1) * n]);
+        }
+        // The seeds that stepped since they were measured, or every seed if none was. A pass of its
+        // own fills the lanes, which a problem's few chosen seeds do not.
+        if measured {
+            let worlds: Vec<WorldId> = chosen.iter().map(|&(i, _)| batch.item_world[i]).collect();
+            let rows = chosen
+                .iter()
+                .flat_map(|&(_, row)| &kept_q[row * n..(row + 1) * n]);
+            let ended: Vec<f32> = rows.copied().collect();
+            let clear = self.clearances(prepared, &worlds, &ended);
+            for (&(item, _), clear) in chosen.iter().zip(clear) {
+                ends[item][2..].copy_from_slice(&clear);
+            }
+        } else {
+            let clear = self.clearances(prepared, batch.item_world, q);
+            for (end, clear) in ends.iter_mut().zip(clear) {
+                end[2..].copy_from_slice(&clear);
             }
         }
-        Ok(solved)
+        Ok(ends)
     }
 
     #[cfg(feature = "plan")]
