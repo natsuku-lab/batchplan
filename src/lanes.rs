@@ -1913,9 +1913,7 @@ impl Lanes {
         }
     }
 
-    /// Dispatches [`Lanes::clearance`] once at `level` so `CpuBackend::clearances` and unit tests
-    /// share one instantiation per SIMD level.
-    #[inline(never)]
+    /// World and self clearance of up to eight configurations ([`Lanes::clearance`]).
     pub(crate) fn clearance_at(
         &self,
         level: Level,
@@ -1924,23 +1922,39 @@ impl Lanes {
         out: &mut [[f32; 2]],
         s: &mut LaneScratch,
     ) {
+        self.clearance_outlined(level, world, Some(q), out, s);
+    }
+
+    /// Dispatches [`Lanes::clearance`] once at `level` so `CpuBackend::clearances`, IK and unit
+    /// tests share one instantiation per SIMD level.
+    #[inline(never)]
+    fn clearance_outlined(
+        &self,
+        level: Level,
+        world: &CpuWorld,
+        q: Option<&[f32]>,
+        out: &mut [[f32; 2]],
+        s: &mut LaneScratch,
+    ) {
         fearless_simd::dispatch!(level, simd => {
             self.clearance(simd, world, q, out, s)
         });
     }
 
-    /// World and self clearance of up to eight configurations (`[k, dof]`, `k = out.len()`), as
-    /// `cpu::collision` computes them with no margins.
+    /// World and self clearance of up to eight configurations (`[k, dof]`, `k = out.len()`), or
+    /// without `q` of those posed, as `cpu::collision` computes them with no margins.
     #[inline(always)]
     fn clearance<S: Simd>(
         &self,
         simd: S,
         world: &CpuWorld,
-        q: &[f32],
+        q: Option<&[f32]>,
         out: &mut [[f32; 2]],
         s: &mut LaneScratch,
     ) {
-        self.pose::<_, true>(simd, q, /* with_region */ false, s);
+        if let Some(q) = q {
+            self.pose::<_, true>(simd, q, /* with_region */ false, s);
+        }
         let s = &mut s.state;
         let zero = F::splat(simd, 0.0);
         let far = F::splat(simd, FAR);
@@ -4832,6 +4846,18 @@ impl Lanes {
         s: &mut IkLanes,
     ) {
         fearless_simd::dispatch!(self.level, simd => self.ik(simd, robot, p, o, q, errors, s));
+    }
+
+    /// World and self clearance of up to eight seeds (`q`), or without `q` of those
+    /// [`Lanes::ik_at`] stepped last with `s`, where they ended: their last step posed them there.
+    pub(crate) fn ik_clearance(
+        &self,
+        world: &CpuWorld,
+        q: Option<&[f32]>,
+        out: &mut [[f32; 2]],
+        s: &mut IkLanes,
+    ) {
+        self.clearance_outlined(self.level, world, q, out, &mut s.cost.lanes);
     }
 
     #[inline(always)]
