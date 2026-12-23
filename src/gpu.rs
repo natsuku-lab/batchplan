@@ -56,23 +56,27 @@ fn lanes_for(configurations: usize) -> u32 {
     }
 }
 
-/// IK configurations per collision sphere up to which IK that pushes away from obstacles keeps
-/// `SHARED_LANES` lanes past the `lanes_for` bound. Splitting a configuration's checks pays up to
-/// a batch size that grows with the robot's collision work: the crossover was about 26
-/// configurations per sphere on a Radeon 8060S at 128 spheres and 32–40 at 507, and 34 to past 32
-/// on an M4 Pro, so robots with many spheres keep their lanes past 4,096 configurations
-/// (0.11.0's benchmarks page, "How the speed came").
-const IK_SHARED_PER_SPHERE: usize = 25;
-
-/// Lanes per configuration for IK that pushes away from obstacles, on `configurations` of a robot
-/// with `spheres` collision spheres.
-fn ik_lanes(configurations: usize, spheres: usize) -> u32 {
-    if configurations <= IK_SHARED_PER_SPHERE * spheres {
+/// Lanes per configuration for IK that pushes away from obstacles, on `configurations` of `robot`.
+///
+/// Lanes split a configuration's sphere checks, but each works out the whole robot's kinematics
+/// for itself. So splitting pays past the `lanes_for` bound up to a batch size that grows with the
+/// spheres and falls with the arms: as many as the robot's hands, or as its joints make at six to
+/// an arm where it names fewer hands. Measured with one lane and eight in tabletop clutter, on a
+/// Radeon 8060S (RADV) and an M4 Pro: with one arm eight were no slower on either up to 25
+/// configurations per sphere, from 199 spheres to 900. With two the crossover lies between 13 and
+/// past 25, by the spheres and hands, and 25 keeps what eight gain. Past the bound for three to
+/// five UR5es, or three or four hands on one Panda, one lane took 3 to 72% less time.
+fn ik_lanes(configurations: usize, robot: &Robot) -> u32 {
+    let arms = robot.hands().max(robot.dof() / 6);
+    // One arm takes the bound of two.
+    let per_sphere = 50 / arms.max(2);
+    if configurations <= per_sphere * robot.spheres.len() {
         SHARED_LANES
     } else {
         lanes_for(configurations)
     }
 }
+
 /// Storage buffers in bind group 0: bindings 1..=9 are read-only, 10..=12 read-write (see
 /// kernels.wgsl).
 const READ_ONLY_STORAGE: u32 = 9;
@@ -2464,8 +2468,8 @@ struct GuardedChecks {
 struct Checks {
     /// One lane per configuration, for large batches and IK without the push (`ik_lanes`).
     single: CollisionKernels,
-    /// SHARED_LANES per configuration, for batches too small to fill the GPU with one, and IK of
-    /// robots with many spheres (`ik_lanes`).
+    /// SHARED_LANES per configuration, for batches too small to fill the GPU with one, which for IK
+    /// depends on the robot (`ik_lanes`).
     shared: CollisionKernels,
     /// The trajectory kernels that keep constraints, for one lane and SHARED_LANES, built the
     /// first time a constrained path is optimized (`Kernels::constrain`).
@@ -4560,7 +4564,7 @@ impl GpuBackend {
         // its size with none frozen does: a GPU rounds by its lane count, so its stepping problems
         // return the bits they would with none frozen beside them.
         let lanes = if pushes {
-            ik_lanes(items, self.robot.spheres.len())
+            ik_lanes(items, &self.robot)
         } else {
             1
         };
@@ -4900,7 +4904,7 @@ impl GpuBackend {
             // The chosen seeds' steps and clearances take the lanes every problem's chosen seeds
             // would, frozen problems' included, as the screening's do (see `lanes`).
             let lanes = if pushes {
-                ik_lanes(full_slots, self.robot.spheres.len())
+                ik_lanes(full_slots, &self.robot)
             } else {
                 1
             };

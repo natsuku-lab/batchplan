@@ -624,10 +624,9 @@ fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: 
 
 // Collision kernels give each configuration LANES consecutive invocations, which split its
 // collision work (see collision()). gpu.rs builds them twice: with one lane, where the lane code
-// folds away, for large batches, and with several for batches too small to fill the GPU and for
-// IK of robots with many spheres (`ik_lanes`). They have
-// no early returns, because the lanes meet at barriers: invocations past the end work on the last
-// configuration and write nothing.
+// folds away, for large batches, and with several for batches too small to fill the GPU, which for
+// IK depends on the robot (`ik_lanes`). They have no early returns, because the lanes meet at
+// barriers: invocations past the end work on the last configuration and write nothing.
 override LANES: u32 = 1u;
 // What the lanes of a configuration pass each other, STAGED joints a round in STAGES rounds: a
 // robot's joints in one round where the adapter's workgroup memory holds a float per thread and

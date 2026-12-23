@@ -15,6 +15,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   of a Ryzen AI Max+ 395 and an M4 Pro, IK for 10 targets takes a fifth to a quarter less time, for
   100 up to a tenth less and for 1,000 up to 7% less. On one thread, and with one seed, it takes
   the same. Results are the same to the bit.
+- `solve_ik` on a GPU no longer splits each configuration's collision checks over eight threads in
+  batches where one is faster on a robot of three arms or more. Against 0.21.0 on an M4 Pro and a
+  Radeon 8060S, batches of about 65 to 350 targets for three to five arms take 6 to 58% less time
+  with a target for every hand, and up to 72% less on a robot that names one hand: 168 targets for
+  five UR5es take 51 ms rather than 96, and 41 rather than 83. Other batches take the same.
 
 ## [0.21.0] - 2026-12-22
 
