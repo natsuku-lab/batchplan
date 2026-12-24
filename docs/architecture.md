@@ -169,7 +169,12 @@ The final sweep covers the entire assembled trajectory on its returned clock.
 ## Perception and training data
 
 - **Distance grids** are a CPU/GPU twin (`sdf.rs` / `grids.wgsl`): voxels classified from depth images or points, then an exact distance transform in integers, so both devices build identical grids. On a GPU the host computes an image's bounds and the grid points the robot fills; the rest runs in kernels.
-- **Map updates.** The GPU's `map_update` visits every voxel, so its cost follows the map's size. The CPU's visits, per row, only the span whose middles may project into the image (`sdf::span`), and past it the voxels holding a reading or inside the mask (`sdf::flagged`): the same map to the byte, at a cost that follows the view.
+- **Map updates.** The GPU's `map_update` visits every voxel, four per thread, advancing camera
+  coordinates along each row, hoisting the shared robot and hit bit-mask words, and reading back
+  through a kept staging buffer in one submission; its cost follows the map's size. The CPU's
+  visits, per row, only the span whose middles may project into the image (`sdf::span`), and past
+  it the voxels holding a reading or inside the mask (`sdf::flagged`): the same map to the byte,
+  at a cost that follows the view.
 - **Shapes in a mask.** `with_shapes` measures a pixel against a shape only where the shape's box, grown by the margin and cut to the view, projects, so a shape behind the camera or beside its view costs nothing. Every shape but a grid is convex, so a fuse finds the space one fills as one run of voxels per row: a shape costs by the rows its box spans in the map.
 - **The band** (`with_band`) finds each reading's nearest flagged depth within the band in a pass along the columns and one along the rows, which settles most readings at a cost of the image's pixels times the band.
 - **Training data** is the crate `batchplan-data` (`datagen/src/datagen.rs`), which runs the planners in batches through their public calls; `npy` and `lerobot` export what it makes.

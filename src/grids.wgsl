@@ -79,31 +79,16 @@ fn on_robot(i: u32) -> bool {
     return ((robot[i >> 5u] >> (i & 31u)) & 1u) == 1u;
 }
 
-// Whether grid point `n` is inside the robot (`RobotMask::inside`).
-fn inside_robot(n: u32) -> bool {
-    if G.has_robot == 0u {
-        return false;
-    }
-    let first = (G.width * G.height + 31u) / 32u;
-    return ((robot[first + (n >> 5u)] >> (n & 31u)) & 1u) == 1u;
-}
-
-// What the image says about the grid point `p`, point `n` of the grid, with the space the robot
-// fills free (`DepthImage::classify`).
-fn classify(p: vec3<f32>, n: u32) -> u32 {
-    let seen = sees(p);
-    if (seen == NEAR || seen == HIDDEN || seen == SHADOW || seen == UNSEEN) && inside_robot(n) {
-        return FREE;
-    }
-    return seen;
-}
-
-// What the image shows of the grid point `p` (`DepthImage::sees`).
-fn sees(p: vec3<f32>) -> u32 {
-    let voxel = G.origin.w;
-    let half = 0.5 * voxel;
+// Camera-space position of grid point `(0, iy, iz)`.
+fn row_in_camera(iy: u32, iz: u32) -> vec3<f32> {
+    let p = G.origin.xyz + vec3<f32>(0.0, f32(iy), f32(iz)) * G.origin.w;
     let d = p - G.camera.xyz;
-    let c = vec3<f32>(dot(G.to_camera0.xyz, d), dot(G.to_camera1.xyz, d), dot(G.to_camera2.xyz, d));
+    return vec3<f32>(dot(G.to_camera0.xyz, d), dot(G.to_camera1.xyz, d), dot(G.to_camera2.xyz, d));
+}
+
+// What the image shows of a point at camera-space coordinates `c` (`DepthImage::sees`).
+fn sees_cam(c: vec3<f32>) -> u32 {
+    let half = 0.5 * G.origin.w;
     if c.z <= 0.0 {
         return UNSEEN;
     }
@@ -141,13 +126,24 @@ fn depth_occupancy(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
     if w >= (G.points + 31u) / 32u {
         return;
     }
+    var robot_word = 0u;
+    if G.has_robot == 1u {
+        let first = (G.width * G.height + 31u) / 32u;
+        robot_word = robot[first + w];
+    }
     var word = 0u;
     for (var b = 0u; b < 32u; b++) {
         let n = w * 32u + b;
         if n >= G.points {
             break;
         }
-        let seen = classify(grid_point(n), n);
+        let d = grid_point(n) - G.camera.xyz;
+        let c = vec3<f32>(dot(G.to_camera0.xyz, d), dot(G.to_camera1.xyz, d), dot(G.to_camera2.xyz, d));
+        var seen = sees_cam(c);
+        if (seen == NEAR || seen == HIDDEN || seen == SHADOW || seen == UNSEEN)
+            && ((robot_word >> b) & 1u) == 1u {
+            seen = FREE;
+        }
         let hidden_solid = seen == HIDDEN && G.behind != BEHIND_FREE && G.behind != BEHIND_BAND;
         let shadow_solid = seen == SHADOW && G.behind == BEHIND_OCCUPIED;
         if seen == SURFACE || seen == NEAR || hidden_solid || shadow_solid {
@@ -192,36 +188,59 @@ fn map_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     if w >= (G.points + 3u) / 4u {
         return;
     }
+    let n0 = w * 4u;
+    let nxy = G.nx * G.ny;
+    var ix = n0 % G.nx;
+    var iy = (n0 / G.nx) % G.ny;
+    var iz = n0 / nxy;
+    let dc_dx = vec3<f32>(G.to_camera0.x, G.to_camera1.x, G.to_camera2.x) * G.origin.w;
+    var c_row = row_in_camera(iy, iz);
+    // Four divides 32, so all four voxels in this word share one bitset word in `robot` and `bits`.
+    var robot_word = 0u;
+    if G.has_robot == 1u {
+        let first = (G.width * G.height + 31u) / 32u;
+        robot_word = robot[first + (n0 >> 5u)];
+    }
+    let hit_word = atomicLoad(&bits[n0 >> 5u]);
     var word = log_odds[w];
     for (var b = 0u; b < 4u; b++) {
-        let n = w * 4u + b;
+        let n = n0 + b;
         if n >= G.points {
             break;
         }
-        let seen = classify(grid_point(n), n);
+        var seen = sees_cam(c_row + f32(ix) * dc_dx);
+        let bit = n & 31u;
+        if (seen == NEAR || seen == HIDDEN || seen == SHADOW || seen == UNSEEN)
+            && ((robot_word >> bit) & 1u) == 1u {
+            seen = FREE;
+        }
         let shift = 8u * b;
         var l = i32(word << (24u - shift)) >> 24u;
-        var step: i32;
-        if is_set(n) || seen == SURFACE {
-            step = HIT;
-        } else if seen == FREE {
-            step = MISS;
+        let hit = ((hit_word >> bit) & 1u) == 1u || seen == SURFACE;
+        if hit || seen == FREE {
+            let step = select(MISS, HIT, hit);
+            if l == UNOBSERVED || l == SHADOWED || l == OCCLUDED {
+                l = 0;
+            }
+            l = clamp(l + step, CLAMP_LO, CLAMP_HI);
+            word = (word & ~(0xffu << shift)) | ((u32(l) & 0xffu) << shift);
         } else if seen == SHADOW && l == UNOBSERVED {
             // Only the robot hides it: noted, until an image observes it or another surface hides
             // it.
             word = (word & ~(0xffu << shift)) | ((u32(SHADOWED) & 0xffu) << shift);
-            continue;
         } else if seen == HIDDEN && (l == UNOBSERVED || l == SHADOWED) {
             word = (word & ~(0xffu << shift)) | ((u32(OCCLUDED) & 0xffu) << shift);
-            continue;
-        } else {
-            continue;
         }
-        if l == UNOBSERVED || l == SHADOWED || l == OCCLUDED {
-            l = 0;
+        ix += 1u;
+        if ix == G.nx {
+            ix = 0u;
+            iy += 1u;
+            if iy == G.ny {
+                iy = 0u;
+                iz += 1u;
+            }
+            c_row = row_in_camera(iy, iz);
         }
-        l = clamp(l + step, CLAMP_LO, CLAMP_HI);
-        word = (word & ~(0xffu << shift)) | ((u32(l) & 0xffu) << shift);
     }
     log_odds[w] = word;
 }
