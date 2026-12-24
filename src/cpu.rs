@@ -596,6 +596,8 @@ impl Scratch {
         } else {
             0
         };
+        #[cfg(feature = "plan")]
+        let primal = use_primal_stack(robot);
         Self {
             fk: Fk::new(links),
             collision: CollisionBuffers {
@@ -621,6 +623,7 @@ impl Scratch {
             moving: vec![false; n],
             #[cfg(feature = "plan")]
             stack: Stack {
+                primal,
                 jac: vec![0.0; rows * n],
                 normal: vec![0.0; rows * rows],
                 rhs: vec![0.0; rows],
@@ -635,6 +638,7 @@ impl Scratch {
 /// each), their damped normal matrix factored, and a right-hand side.
 #[cfg(feature = "plan")]
 struct Stack {
+    primal: bool,
     jac: Vec<f32>,
     normal: Vec<f32>,
     rhs: Vec<f32>,
@@ -1808,6 +1812,16 @@ fn add_jt(jac: &[f32], x: &[f32], out: &mut [f32]) {
 }
 
 #[cfg(feature = "plan")]
+/// Whether a robot whose hands share joints solves its stacked IK system in primal joint space
+/// `(J^T J + damping^2 I)` (`dof <= 12`, keeping the unrolled GPU lower triangle within register
+/// budgets; sharing hands implies at least two hands so `dof <= 6 * hands` also holds), shared by
+/// scalar CPU, SIMD CPU and GPU kernels so all three solve the same linear system and match within
+/// `f32` tolerance.
+pub(crate) fn use_primal_stack(robot: &Robot) -> bool {
+    robot.dof() <= 12 && robot.hands_share_joints()
+}
+
+#[cfg(feature = "plan")]
 /// The largest joint change, in radians or meters, of an IK step that is not taken: a few times
 /// what an `f32` resolves at a joint's range. The GPU's kernels are generated with it.
 pub(crate) const IK_REST: f32 = 1e-6;
@@ -1855,9 +1869,33 @@ fn ik_step(
     dq.fill(0.0);
     let keep = holding.then_some(moving);
     let stacked = !stack.jac.is_empty();
+    let primal = stack.primal;
     let mut rows = 0;
     let mut last = None;
-    if stacked {
+    if primal {
+        let d2 = o.damping * o.damping;
+        stack.normal[..n * n].fill(0.0);
+        for i in 0..n {
+            stack.normal[i * n + i] = d2;
+        }
+        for (h, target) in targets.iter().enumerate() {
+            let Some(target) = target else { continue };
+            let (e, _, _) = pose_error(fk, robot.ee_links[h], target, o.rotation_weight);
+            hand_jacobian(robot, fk, h, o, keep, jac);
+            for i in 0..n {
+                for j in 0..=i {
+                    let mut sum = 0.0;
+                    for r in 0..6 {
+                        sum += jac[r * n + i] * jac[r * n + j];
+                    }
+                    stack.normal[i * n + j] += sum;
+                }
+            }
+            add_jt(jac, &e, dq);
+        }
+        chol_rows(&mut stack.normal, n, 0, n);
+        chol_solve_rows(&stack.normal, n, dq);
+    } else if stacked {
         rows = stack_system(robot, fk, targets, o, keep, jac, stack);
         let targeted = targets
             .iter()
@@ -1880,37 +1918,53 @@ fn ik_step(
     if o.collision_step > 0.0 {
         grad.fill(0.0);
         collision::<true, false>(robot, world, fk, &o.collision, grad, buffers);
-        push.fill(0.0);
-        if stacked {
-            let jg = &mut stack.rhs[..rows];
-            for (r, v) in jg.iter_mut().enumerate() {
-                *v = 0.0;
+        if primal {
+            if (0..n).any(|j| moving[j] && grad[j] != 0.0) {
                 for j in 0..n {
-                    *v += stack.jac[r * n + j] * grad[j];
+                    push[j] = if moving[j] { grad[j] } else { 0.0 };
                 }
-            }
-            chol_solve_rows(&stack.normal, rows, jg);
-            add_jt(&stack.jac, jg, push);
-        } else {
-            // The last hand's system is still in `jac` and `a`: its push first, then the others'.
-            let targeted = targets.iter().enumerate().filter(|(_, t)| t.is_some());
-            let others = targeted.map(|(h, _)| h).filter(|&h| Some(h) != last);
-            for (k, h) in last.into_iter().chain(others).enumerate() {
-                if k > 0 {
-                    hand_system(robot, fk, h, o, keep, jac, &mut a);
-                }
-                let mut jg = [0.0f32; 6];
-                for r in 0..6 {
-                    for j in 0..n {
-                        jg[r] += jac[r * n + j] * grad[j];
+                chol_solve_rows(&stack.normal, n, push);
+                let scale = o.collision_step * (o.damping * o.damping);
+                for j in 0..n {
+                    if moving[j] {
+                        dq[j] -= scale * push[j];
                     }
                 }
-                add_jt(jac, &chol6_solve(&a, jg), push);
             }
-        }
-        for j in 0..n {
-            if moving[j] {
-                dq[j] -= o.collision_step * (grad[j] - push[j]);
+        } else {
+            push.fill(0.0);
+            if stacked {
+                let jg = &mut stack.rhs[..rows];
+                for (r, v) in jg.iter_mut().enumerate() {
+                    *v = 0.0;
+                    for j in 0..n {
+                        *v += stack.jac[r * n + j] * grad[j];
+                    }
+                }
+                chol_solve_rows(&stack.normal, rows, jg);
+                add_jt(&stack.jac, jg, push);
+            } else {
+                // The last hand's system is still in `jac` and `a`: its push first, then the
+                // others'.
+                let targeted = targets.iter().enumerate().filter(|(_, t)| t.is_some());
+                let others = targeted.map(|(h, _)| h).filter(|&h| Some(h) != last);
+                for (k, h) in last.into_iter().chain(others).enumerate() {
+                    if k > 0 {
+                        hand_system(robot, fk, h, o, keep, jac, &mut a);
+                    }
+                    let mut jg = [0.0f32; 6];
+                    for r in 0..6 {
+                        for j in 0..n {
+                            jg[r] += jac[r * n + j] * grad[j];
+                        }
+                    }
+                    add_jt(jac, &chol6_solve(&a, jg), push);
+                }
+            }
+            for j in 0..n {
+                if moving[j] {
+                    dq[j] -= o.collision_step * (grad[j] - push[j]);
+                }
             }
         }
     }

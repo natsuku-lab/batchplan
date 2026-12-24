@@ -787,68 +787,216 @@ fn free_near_default(
 }
 
 /// One IK step of hands that share joints, which IK solves as one stacked system, matches the
-/// CPU's element-wise, where it steps one seed and where it steps three in lanes: the Panda's hand
-/// and a second hand at its fourth link, on tabletops whose collision push moves the arm too.
+/// CPU's element-wise, where it steps one seed and where it steps three in lanes: a Panda with a
+/// second hand at its fourth link (7 DOF, register-frame primal path), the same Panda fitted to
+/// stored-frame clustered spheres (7 DOF, `frames_in_aux && primal_stack`), and two Pandas on a
+/// torso (15 DOF, dual stacked path above 12 DOF), on tabletops whose collision push moves the arm
+/// too, with partial targets and held joints. Also checks primal-vs-dual null-space equivalence by
+/// comparing 1-hand Panda (`Chol6`) against 2-hand primal Panda targeting only `Hand(0)`.
 #[test]
 fn ik_steps_of_hands_sharing_joints_match_cpu() {
     if setup().is_none() {
         return;
     }
+    let single = Robot::load(
+        common::asset("franka/franka_panda.urdf"),
+        &RobotOptions {
+            ee_links: vec!["panda_hand".into()],
+            ..common::panda_options()
+        },
+    )
+    .unwrap();
     let options = RobotOptions {
         ee_links: vec!["panda_hand".into(), "panda_link4".into()],
         ..common::panda_options()
     };
-    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
-    let (gpu, cpu) = (common::gpu(&robot).unwrap(), Device::cpu(&robot).unwrap());
+    let primal = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
+    let primal_stored = Robot::load(
+        common::asset("franka/franka_panda.urdf"),
+        &RobotOptions {
+            ee_links: vec!["panda_hand".into(), "panda_link4".into()],
+            collision_model: None,
+            spheres: SphereOptions {
+                budget: Some(512),
+                ..Default::default()
+            },
+            ..common::panda_options()
+        },
+    )
+    .unwrap();
+    let dual = common::pandas_on_a_torso();
+    assert!(
+        primal.dof() <= 12 && primal_stored.dof() <= 12 && dual.dof() > 12,
+        "tests both the <=12 DOF primal path and the >12 DOF dual stacked path"
+    );
+    assert!(
+        primal_stored
+            .collision_model()
+            .spheres
+            .values()
+            .any(|s| s.len() > 64),
+        "primal_stored must have a clustered link (> 64 spheres) to enter frames_in_aux"
+    );
     let scene = worlds(32, 6);
-    let mut rng = Rng::new(7);
-    let problems: Vec<IkProblem> = (0..scene.len())
-        .map(WorldId)
-        .map(|world| {
-            let aim = common::random_q(&robot, &mut rng);
-            IkProblem {
-                world,
-                targets: vec![
-                    Some(robot.ee_pose(&aim, Hand(0))),
-                    Some(robot.ee_pose(&aim, Hand(1))),
-                ],
-                seed: Some(common::random_q(&robot, &mut rng)),
-                hold: vec![],
-                holding: vec![],
-                tool_offsets: vec![],
-            }
-        })
-        .collect();
-    let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
-    // The GPU's rounding grows with the step (about 1.7e-4 of it): a 0.3 rad step keeps the bound
-    // for the seeds given. Among three, two are drawn at random, some where the hands' rows are
-    // worse conditioned. There the scalar step, which this test holds to 1e-4 on the seeds given,
-    // is itself 1.7e-4 rad from the GPU's, and the lanes' 1.9e-4 (M4 Pro): the bound is twice that.
-    for (seeds, bound) in [(1, 1e-4), (3, 4e-4)] {
-        let o = IkOptions {
-            seeds,
-            iterations: 1,
-            max_step: 0.3,
-            ..IkOptions::default()
+    for (label, robot) in [
+        ("primal (7 DOF)", &primal),
+        ("primal stored-frame (7 DOF)", &primal_stored),
+        ("dual (15 DOF)", &dual),
+    ] {
+        let (gpu, cpu) = (common::gpu(robot).unwrap(), Device::cpu(robot).unwrap());
+        let mut rng = Rng::new(7);
+        let problems: Vec<IkProblem> = (0..scene.len())
+            .map(|i| {
+                let world = WorldId(i);
+                let aim = common::random_q(robot, &mut rng);
+                let targets = match i % 4 {
+                    1 => vec![Some(robot.ee_pose(&aim, Hand(0))), None],
+                    2 => vec![None, Some(robot.ee_pose(&aim, Hand(1)))],
+                    _ => vec![
+                        Some(robot.ee_pose(&aim, Hand(0))),
+                        Some(robot.ee_pose(&aim, Hand(1))),
+                    ],
+                };
+                IkProblem {
+                    world,
+                    targets,
+                    seed: Some(common::random_q(robot, &mut rng)),
+                    hold: if i % 4 == 3 { vec![0, 2] } else { vec![] },
+                    holding: vec![],
+                    tool_offsets: vec![],
+                }
+            })
+            .collect();
+        let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
+        // The GPU's rounding grows with the step (about 1.7e-4 of it): a 0.3 rad step keeps the
+        // bound for the seeds given. Among three, two are drawn at random, some where the hands'
+        // rows are worse conditioned. There the scalar step, which this test holds to 1e-4 on the
+        // seeds given, is itself 1.7e-4 rad from the GPU's, and the lanes' 1.9e-4 (M4 Pro): the
+        // bound is twice that.
+        for (seeds, bound) in [(1, 1e-4), (3, 4e-4)] {
+            let o = IkOptions {
+                seeds,
+                iterations: 1,
+                max_step: 0.3,
+                ..IkOptions::default()
+            };
+            let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
+            let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
+            let first = (0..problems.len()).flat_map(|p| a.seeds(p).next().expect("a seed").q);
+            let given = problems.iter().flat_map(|p| p.seed.clone().expect("given"));
+            let moved = first
+                .zip(given)
+                .fold(0.0f32, |m, (x, s)| m.max((x - s).abs()));
+            let (a, b) = (
+                configurations(&every_seed(&a)),
+                configurations(&every_seed(&b)),
+            );
+            let apart = a
+                .iter()
+                .zip(&b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+            eprintln!(
+                "{label}: one step moves joints up to {moved:.3} rad; |cpu-gpu| at most {apart:.2e}"
+            );
+            assert!(moved > 0.05, "{label}: the step moves the arm ({moved})");
+            assert!(
+                apart < bound,
+                "{label}: one IK step differs by {apart} rad (bound {bound})"
+            );
+        }
+    }
+
+    // Primal-vs-dual null-space equivalence: targeting only `Hand(0)` on 2-hand primal Panda has a
+    // 1-D null space (7 DOF, 6 rows) identical to 1-hand Panda (`Chol6`), so the collision push
+    // `lambda^2 (J^T J + lambda^2 I)^-1 g` must match `(I - J^T (J J^T + lambda^2 I)^-1 J) g` on
+    // CPU and GPU. Placing a ball beside the elbow while `Hand(0)` starts at or near its target
+    // produces a large null-space push without saturating `max_step`. Uses `seeds = 1` so both
+    // robots start from the exact supplied `seed` (`s > 0` hashes `targets.len()`, which differs
+    // between 1-hand and 2-hand problems); SIMD lanes match scalar CPU in `lanes.rs` and GPU in
+    // the 3-seed loop above.
+    let (dual_cpu, dual_gpu) = (Device::cpu(&single).unwrap(), common::gpu(&single).unwrap());
+    let (primal_cpu, primal_gpu) = (Device::cpu(&primal).unwrap(), common::gpu(&primal).unwrap());
+    let mut rng = Rng::new(13);
+    let mut push_worlds = Vec::with_capacity(scene.len());
+    let mut dual_problems = Vec::with_capacity(scene.len());
+    let mut primal_problems = Vec::with_capacity(scene.len());
+    for i in 0..scene.len() {
+        let world = WorldId(i);
+        let seed = common::random_q(&single, &mut rng);
+        let aim = if i % 2 == 0 {
+            seed.clone()
+        } else {
+            seed.iter()
+                .zip(single.lower().iter().zip(single.upper()))
+                .map(|(&s, (&lo, &hi))| (s + rng.range(-0.08, 0.08)).clamp(lo, hi))
+                .collect()
         };
-        let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
-        let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
-        let first = (0..problems.len()).flat_map(|p| a.seeds(p).next().expect("a seed").q);
-        let given = problems.iter().flat_map(|p| p.seed.clone().expect("given"));
-        let moved = first
-            .zip(given)
-            .fold(0.0f32, |m, (x, s)| m.max((x - s).abs()));
-        let (a, b) = (
-            configurations(&every_seed(&a)),
-            configurations(&every_seed(&b)),
-        );
-        let apart = a
+        let elbow = single.link_pose(&seed, "panda_link4").unwrap().position;
+        push_worlds.push(World::new(vec![Obstacle::sphere(
+            elbow + Vec3::new(0.06, -0.05, 0.04),
+            0.18,
+        )]));
+        let target = single.ee_pose(&aim, Hand(0));
+        let hold = if i % 3 == 0 { vec![0] } else { vec![] };
+        dual_problems.push(IkProblem {
+            world,
+            targets: vec![Some(target)],
+            seed: Some(seed.clone()),
+            hold: hold.clone(),
+            holding: vec![],
+            tool_offsets: vec![],
+        });
+        primal_problems.push(IkProblem {
+            world,
+            targets: vec![Some(target), None],
+            seed: Some(seed),
+            hold,
+            holding: vec![],
+            tool_offsets: vec![],
+        });
+    }
+    let (w_dc, w_dg) = (
+        dual_cpu.upload(&push_worlds).unwrap(),
+        dual_gpu.upload(&push_worlds).unwrap(),
+    );
+    let (w_pc, w_pg) = (
+        primal_cpu.upload(&push_worlds).unwrap(),
+        primal_gpu.upload(&push_worlds).unwrap(),
+    );
+    let empty = vec![World::default(); push_worlds.len()];
+    let w_empty = dual_cpu.upload(&empty).unwrap();
+    let one_step = IkOptions {
+        seeds: 1,
+        iterations: 1,
+        max_step: 0.3,
+        ..IkOptions::default()
+    };
+    let free_ref = batchplan::solve_ik(&dual_cpu, &w_empty, &dual_problems, &one_step).unwrap();
+    let pushed_ref = batchplan::solve_ik(&dual_cpu, &w_dc, &dual_problems, &one_step).unwrap();
+    let push_effect = configurations(&every_seed(&free_ref))
+        .iter()
+        .zip(configurations(&every_seed(&pushed_ref)))
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        push_effect > 1e-2,
+        "test scenes must exercise a non-trivial null-space collision push ({push_effect})"
+    );
+    let pc = batchplan::solve_ik(&primal_cpu, &w_pc, &primal_problems, &one_step).unwrap();
+    let dg = batchplan::solve_ik(&dual_gpu, &w_dg, &dual_problems, &one_step).unwrap();
+    let pg = batchplan::solve_ik(&primal_gpu, &w_pg, &primal_problems, &one_step).unwrap();
+    for (name, a, b) in [
+        ("cpu dual vs primal", &pushed_ref, &pc),
+        ("gpu dual vs primal", &dg, &pg),
+    ] {
+        let apart = configurations(&every_seed(a))
             .iter()
-            .zip(&b)
+            .zip(configurations(&every_seed(b)))
             .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
-        eprintln!("one step moves joints up to {moved:.3} rad; |cpu-gpu| at most {apart:.2e}");
-        assert!(moved > 0.05, "the step moves the arm ({moved})");
-        assert!(apart < bound, "one IK step differs by {apart} rad");
+        eprintln!("{name}: push_effect={push_effect:.3} rad; |dual-primal|={apart:.2e}");
+        assert!(
+            apart < 2e-4,
+            "{name}: primal differs from dual by {apart} rad (bound 2e-4)"
+        );
     }
 }
 

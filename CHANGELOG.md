@@ -10,6 +10,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- `solve_ik` on robots whose hands share joints and have at most 12 degrees of freedom solves the
+  stacked damped least-squares system in primal joint space (`Jᵀ J + λ² I`, with null-space
+  collision push `λ² (Jᵀ J + λ² I)⁻¹ g`) on CPU, SIMD lanes and GPU. For two hands on a Panda
+  (`examples/latency.rs`, 1 to 1,000 targets), GPU IK takes 44–55% less time on an M4 Pro
+  (25.76 ms to 11.55 ms at 1,000 targets) and 72–81% less on a Radeon 8060S (19.00 ms to 4.90 ms
+  at 1,000 targets); CPU IK takes 13–18% less on an M4 Pro and 9–20% less on a Ryzen AI Max+ 395
+  at 10–1,000 targets.
 - `OccupancyMap::integrate` on the GPU steps camera coordinates along each row, hoists the robot
   and hit bit-mask loads out of the four-voxel loop, and fuses clear, dispatch and readback into
   one submission with a reusable staging buffer, uploading four-aligned log-odds without an extra

@@ -4797,6 +4797,8 @@ pub(crate) struct IkLanes {
     cost: CostLanes,
     /// Whether the hands' rows make one system (`Robot::hands_share_joints`).
     one_system: bool,
+    /// Whether that stacked system solves in primal joint space (`cpu::use_primal_stack`).
+    primal: bool,
     jac: Vec<Stored>,
     normal: Vec<Stored>,
     rhs: Vec<Stored>,
@@ -4821,10 +4823,12 @@ impl Lanes {
     pub(crate) fn ik_scratch(&self, robot: &Robot) -> IkLanes {
         let (n, rows) = (self.dof, 6 * robot.hands());
         let one_system = robot.hands_share_joints();
+        let primal = crate::cpu::use_primal_stack(robot);
         let system = if one_system { rows } else { 6 };
         IkLanes {
             cost: self.cost_scratch(robot, &[]),
             one_system,
+            primal,
             jac: vec![STORED_ZERO; rows * n],
             normal: vec![STORED_ZERO; rows * system],
             rhs: vec![STORED_ZERO; rows],
@@ -4956,36 +4960,68 @@ impl Lanes {
             }
             rows += 6;
         }
+        let primal = s.primal;
         let size = if s.one_system { rows } else { 6 };
         s.dq.fill(STORED_ZERO);
-        for first in (0..rows).step_by(size.max(1)) {
-            let jac = &s.jac[first * n..(first + size) * n];
-            let factor = &mut s.normal[first * size..(first + size) * size];
-            let rhs = &mut s.rhs[first..first + size];
-            factor_normal(simd, jac, n, o.damping * o.damping, factor);
-            solve_factored(simd, factor, rhs);
-            add_transposed(simd, jac, rhs, &mut s.dq);
+        if primal {
+            let factor = &mut s.normal[..n * n];
+            factor_primal(
+                simd,
+                &s.jac[..rows * n],
+                rows,
+                n,
+                o.damping * o.damping,
+                factor,
+            );
+            add_transposed(simd, &s.jac[..rows * n], &s.rhs[..rows], &mut s.dq);
+            solve_factored(simd, factor, &mut s.dq);
+        } else {
+            for first in (0..rows).step_by(size.max(1)) {
+                let jac = &s.jac[first * n..(first + size) * n];
+                let factor = &mut s.normal[first * size..(first + size) * size];
+                let rhs = &mut s.rhs[first..first + size];
+                factor_normal(simd, jac, n, o.damping * o.damping, factor);
+                solve_factored(simd, factor, rhs);
+                add_transposed(simd, jac, rhs, &mut s.dq);
+            }
         }
         if o.collision_step > 0.0
             && self
                 .cost_posed::<S, true>(simd, self.parts(), p.world, &o.collision, &mut s.cost)
                 .touched
         {
-            s.push.fill(STORED_ZERO);
-            for first in (0..rows).step_by(size.max(1)) {
-                let jac = &s.jac[first * n..(first + size) * n];
-                let factor = &s.normal[first * size..(first + size) * size];
-                let rhs = &mut s.rhs[first..first + size];
-                for (r, row) in rhs.iter_mut().zip(jac.chunks_exact(n)) {
-                    *r = store(dot(simd, row, &s.cost.gradient));
+            if primal {
+                for j in 0..n {
+                    s.push[j] = if p.moving[j] {
+                        s.cost.gradient[j]
+                    } else {
+                        STORED_ZERO
+                    };
                 }
-                solve_factored(simd, factor, rhs);
-                add_transposed(simd, jac, rhs, &mut s.push);
-            }
-            for j in 0..n {
-                if p.moving[j] {
-                    let push = load(simd, &s.cost.gradient[j]) - load(simd, &s.push[j]);
-                    s.dq[j] = store(load(simd, &s.dq[j]) - push * o.collision_step);
+                solve_factored(simd, &s.normal[..n * n], &mut s.push);
+                let scale = o.collision_step * (o.damping * o.damping);
+                for j in 0..n {
+                    if p.moving[j] {
+                        s.dq[j] = store(load(simd, &s.dq[j]) - load(simd, &s.push[j]) * scale);
+                    }
+                }
+            } else {
+                s.push.fill(STORED_ZERO);
+                for first in (0..rows).step_by(size.max(1)) {
+                    let jac = &s.jac[first * n..(first + size) * n];
+                    let factor = &s.normal[first * size..(first + size) * size];
+                    let rhs = &mut s.rhs[first..first + size];
+                    for (r, row) in rhs.iter_mut().zip(jac.chunks_exact(n)) {
+                        *r = store(dot(simd, row, &s.cost.gradient));
+                    }
+                    solve_factored(simd, factor, rhs);
+                    add_transposed(simd, jac, rhs, &mut s.push);
+                }
+                for j in 0..n {
+                    if p.moving[j] {
+                        let push = load(simd, &s.cost.gradient[j]) - load(simd, &s.push[j]);
+                        s.dq[j] = store(load(simd, &s.dq[j]) - push * o.collision_step);
+                    }
                 }
             }
         }
@@ -5072,6 +5108,36 @@ fn dot<S: Simd>(simd: S, a: &[Stored], b: &[Stored]) -> F<S> {
         sum += load(simd, a) * load(simd, b);
     }
     sum
+}
+
+/// The Cholesky factor of `Jᵀ J + damped I`, `jac` holding `J`'s `rows` rows of `n`, into `out`'s
+/// lower triangle (`n x n`), each pivot as its reciprocal. Inlined into `Lanes::ik_step` so the
+/// vector ops keep the enclosing SIMD dispatch target features (as `factor_normal`).
+#[inline(always)]
+fn factor_primal<S: Simd>(
+    simd: S,
+    jac: &[Stored],
+    rows: usize,
+    n: usize,
+    damped: f32,
+    out: &mut [Stored],
+) {
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = F::splat(simd, if i == j { damped } else { 0.0 });
+            for r in 0..rows {
+                sum += load(simd, &jac[r * n + i]) * load(simd, &jac[r * n + j]);
+            }
+            for k in 0..j {
+                sum -= load(simd, &out[i * n + k]) * load(simd, &out[j * n + k]);
+            }
+            out[i * n + j] = store(if i == j {
+                F::splat(simd, 1.0) / sum.max(F::splat(simd, PIVOT_FLOOR)).sqrt()
+            } else {
+                sum * load(simd, &out[j * n + j])
+            });
+        }
+    }
 }
 
 /// The Cholesky factor of `J Jᵀ + damped I`, `jac` holding `J`'s rows of `n`, into `out`'s lower
@@ -5518,9 +5584,20 @@ mod tests {
             ee_links: vec!["l_ee_link".into(), "r_ee_link".into()],
             ..Default::default()
         };
+        let primal_shared = Robot::load(path, &shared).unwrap();
+        let dual_shared = crate::common::pandas_on_a_torso();
+        assert!(
+            crate::cpu::use_primal_stack(&primal_shared),
+            "Panda with link4 takes the primal stacked solver"
+        );
+        assert!(
+            dual_shared.hands_share_joints() && !crate::cpu::use_primal_stack(&dual_shared),
+            "two Pandas on a torso (>12 DOF) take the dual stacked solver"
+        );
         let robots = [
             fixtures::panda(),
-            Robot::load(path, &shared).unwrap(),
+            primal_shared,
+            dual_shared,
             Robot::assemble(&[arm("l_", 0.25), arm("r_", -0.25)], &apart).unwrap(),
         ];
         let tool = Pose::new(Vec3::new(0.1, -0.2, 0.3), Quat::from_rotation_y(0.7));
