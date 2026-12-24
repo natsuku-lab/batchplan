@@ -2388,28 +2388,34 @@ impl GridKernels {
 #[derive(Default)]
 struct GridBuffers(HashMap<&'static str, wgpu::Buffer>);
 
+struct GridSizes {
+    points: usize,
+    edt: usize,
+    pixels: usize,
+    robot: usize,
+    table: usize,
+    readback: usize,
+}
+
 impl GridBuffers {
-    /// Bindings 1 to 10 of grids.wgsl, for grids of `points` points, images of `pixels` pixels,
-    /// robot masks of `robot` words and finishing tables of `table` entries.
+    /// Bindings 1 to 10 of grids.wgsl, plus a reusable staging buffer for reading back
+    /// `sizes.readback` `u32` words.
     fn bindings(
         &mut self,
         device: &wgpu::Device,
-        points: usize,
-        pixels: usize,
-        robot: usize,
-        table: usize,
-    ) -> [&wgpu::Buffer; 10] {
+        sizes: GridSizes,
+    ) -> ([&wgpu::Buffer; 10], &wgpu::Buffer) {
         let words = [
-            ("depth", pixels),
-            ("robot", robot),
-            ("bits", points.div_ceil(32)),
-            ("to solid", points),
-            ("to free", points),
-            ("next solid", points),
-            ("next free", points),
-            ("envelope", points),
-            ("log-odds", points.div_ceil(4)),
-            ("finishing table", table),
+            ("depth", sizes.pixels),
+            ("robot", sizes.robot),
+            ("bits", sizes.points.div_ceil(32)),
+            ("to solid", sizes.edt),
+            ("to free", sizes.edt),
+            ("next solid", sizes.edt),
+            ("next free", sizes.edt),
+            ("envelope", sizes.edt),
+            ("log-odds", sizes.points.div_ceil(4)),
+            ("finishing table", sizes.table),
         ];
         for (name, len) in words {
             if self
@@ -2420,7 +2426,23 @@ impl GridBuffers {
                 self.0.insert(name, storage_zeroed(device, name, len));
             }
         }
-        words.map(|(name, _)| &self.0[name])
+        let readback_bytes = (sizes.readback.max(1) * 4) as u64;
+        if self
+            .0
+            .get("staging")
+            .is_none_or(|b| b.size() < readback_bytes)
+        {
+            self.0.insert(
+                "staging",
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("grid staging"),
+                    size: readback_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+        }
+        (words.map(|(name, _)| &self.0[name]), &self.0["staging"])
     }
 }
 
@@ -3872,7 +3894,7 @@ impl GpuBackend {
     /// copying each out first.
     fn read_into<T: Pod, R, const N: usize>(
         &self,
-        mut enc: wgpu::CommandEncoder,
+        enc: wgpu::CommandEncoder,
         parts: [(&wgpu::Buffer, usize); N],
         take: impl FnOnce([&[T]; N]) -> R,
     ) -> Result<R> {
@@ -3883,9 +3905,26 @@ impl GpuBackend {
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             bytes,
         );
+        let out = self.read_with_staging(enc, &staging, parts, take)?;
+        self.give_back([staging]);
+        Ok(out)
+    }
+
+    /// Submits `enc` with copies of `parts` into caller-supplied `staging`, maps and passes them
+    /// to `take`, and unmaps before returning.
+    fn read_with_staging<T: Pod, R, const N: usize>(
+        &self,
+        mut enc: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        parts: [(&wgpu::Buffer, usize); N],
+        take: impl FnOnce([&[T]; N]) -> R,
+    ) -> Result<R> {
+        let size = std::mem::size_of::<T>() as u64;
+        let total: usize = parts.iter().map(|&(_, len)| len).sum();
+        let bytes = (total as u64 * size).max(size);
         let mut offset = 0;
         for &(buf, len) in &parts {
-            enc.copy_buffer_to_buffer(buf, 0, &staging, offset, len as u64 * size);
+            enc.copy_buffer_to_buffer(buf, 0, staging, offset, len as u64 * size);
             offset += len as u64 * size;
         }
         self.submit(enc.finish())?;
@@ -3895,14 +3934,16 @@ impl GpuBackend {
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-        self.wait()?;
+        self.wait().inspect_err(|_| staging.unmap())?;
         rx.recv()
-            .map_err(|e| Error::Gpu(e.to_string()))?
-            .map_err(|e| Error::Gpu(e.to_string()))?;
+            .map_err(|e| Error::Gpu(e.to_string()))
+            .and_then(|r| r.map_err(|e| Error::Gpu(e.to_string())))
+            .inspect_err(|_| staging.unmap())?;
         let mapped = staging
             .slice(..bytes)
             .get_mapped_range()
-            .map_err(|e| Error::Gpu(e.to_string()))?;
+            .map_err(|e| Error::Gpu(e.to_string()))
+            .inspect_err(|_| staging.unmap())?;
         let values: &[T] = bytemuck::cast_slice(&mapped);
         let mut start = 0;
         let out = take(parts.map(|(_, len)| {
@@ -3912,7 +3953,6 @@ impl GpuBackend {
         }));
         drop(mapped);
         staging.unmap();
-        self.give_back([staging]);
         Ok(out)
     }
 
@@ -4233,12 +4273,16 @@ impl Backend for GpuBackend {
             }
             Occupancy::Given(_) => (0, 0),
         };
-        let bindings = buffers.bindings(
+        let (bindings, _) = buffers.bindings(
             &self.device,
-            points,
-            pixels,
-            robot,
-            grid.diagonal() as usize + 1,
+            GridSizes {
+                points,
+                edt: points,
+                pixels,
+                robot,
+                table: grid.diagonal() as usize + 1,
+                readback: 0,
+            },
         );
         let (params, mut steps) = match occupancy {
             Occupancy::Given(occupied) => {
@@ -4338,31 +4382,46 @@ impl Backend for GpuBackend {
             .grid_buffers
             .lock()
             .expect("no thread panics while holding the grid buffers");
-        let bindings = buffers.bindings(
+        let readback = grid.points().div_ceil(4);
+        let (bindings, staging) = buffers.bindings(
             &self.device,
-            grid.points(),
-            image.depth.len(),
-            robot.map_or(0, |r| mask_words(r, grid)),
-            0,
+            GridSizes {
+                points: grid.points(),
+                edt: 0,
+                pixels: image.depth.len(),
+                robot: robot.map_or(0, |r| mask_words(r, grid)),
+                table: 0,
+                readback,
+            },
         );
         self.upload_image(&bindings, grid, image, robot);
-        let mut words = bytemuck::cast_slice::<i8, u8>(log_odds).to_vec();
-        words.resize(log_odds.len().next_multiple_of(4), 0);
-        self.queue.write_buffer(bindings[8], 0, &words);
+        if log_odds.len().is_multiple_of(4) {
+            self.queue
+                .write_buffer(bindings[8], 0, bytemuck::cast_slice::<i8, u8>(log_odds));
+        } else {
+            let mut words = bytemuck::cast_slice::<i8, u8>(log_odds).to_vec();
+            words.resize(log_odds.len().next_multiple_of(4), 0);
+            self.queue.write_buffer(bindings[8], 0, &words);
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(bindings[2], 0, None);
-        self.submit(enc.finish())?;
         let params = GpuGridParams {
             map: 1,
             ..grid_params(grid, Some(image), robot, Occlusion::Free)
         };
         let steps = [
             (&kernels.depth_hits, params, image.depth.len()),
-            (update, params, grid.points().div_ceil(4)),
+            (update, params, readback),
         ];
-        self.run_grid(kernels, &bindings, &steps)?;
-        let words: Vec<u32> = self.read(bindings[8], grid.points().div_ceil(4))?;
-        log_odds.copy_from_slice(&bytemuck::cast_slice::<u32, i8>(&words)[..log_odds.len()]);
+        self.encode_grid(&mut enc, kernels, &bindings, &steps);
+        self.read_with_staging(
+            enc,
+            staging,
+            [(bindings[8], readback)],
+            |[words]: [&[u32]; 1]| {
+                log_odds.copy_from_slice(&bytemuck::cast_slice::<u32, i8>(words)[..log_odds.len()]);
+            },
+        )?;
         Ok(())
     }
 }
@@ -4411,6 +4470,19 @@ impl GpuBackend {
         bindings: &[&wgpu::Buffer; 10],
         steps: &[(&wgpu::ComputePipeline, GpuGridParams, usize)],
     ) -> Result<()> {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_grid(&mut enc, kernels, bindings, steps);
+        self.submit(enc.finish())
+    }
+
+    /// Encodes each `(kernel, params, invocations)` step into one compute pass on `enc`.
+    fn encode_grid(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        kernels: &GridKernels,
+        bindings: &[&wgpu::Buffer; 10],
+        steps: &[(&wgpu::ComputePipeline, GpuGridParams, usize)],
+    ) {
         let groups: Vec<_> = steps
             .iter()
             .map(|(_, params, _)| {
@@ -4430,14 +4502,12 @@ impl GpuBackend {
                 })
             })
             .collect();
-        self.submit_pass(|pass| {
-            for ((kernel, _, invocations), group) in steps.iter().zip(&groups) {
-                pass.set_pipeline(kernel);
-                pass.set_bind_group(0, group, &[]);
-                dispatch(pass, *invocations);
-            }
-        })?;
-        Ok(())
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        for ((kernel, _, invocations), group) in steps.iter().zip(&groups) {
+            pass.set_pipeline(kernel);
+            pass.set_bind_group(0, group, &[]);
+            dispatch(&mut pass, *invocations);
+        }
     }
 
     fn uniform_of<T: Pod>(&self, value: &T) -> wgpu::Buffer {

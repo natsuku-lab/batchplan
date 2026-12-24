@@ -10,6 +10,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- `OccupancyMap::integrate` on the GPU steps camera coordinates along each row, hoists the robot
+  and hit bit-mask loads out of the four-voxel loop, and fuses clear, dispatch and readback into
+  one submission with a reusable staging buffer, uploading four-aligned log-odds without an extra
+  host copy (and without sizing unused distance-transform buffers). Fusing a 640×480 image into a
+  13.4M-voxel map takes 24–34% less time on an M4 Pro (3.97–4.79 ms to 2.77–3.52 ms) and 76–83%
+  less on a Radeon 8060S (7.82–9.25 ms to 1.36–2.18 ms); a 1.8M-voxel map takes 1–14% less time
+  on both.
 - `solve_ik` on the CPU hands its threads each problem once rather than once each to screen its
   seeds, measure them, choose among them and step the best further. Against 0.21.0 on every thread
   of a Ryzen AI Max+ 395 and an M4 Pro, IK for 10 targets takes a fifth to a quarter less time, for

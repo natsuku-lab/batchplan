@@ -346,9 +346,10 @@ impl DepthImage<'_> {
     }
 
     /// What the image says about the point `p` of a grid with `voxel` spacing, with the space the
-    /// robot fills free: `inside` says whether `p` is in it ([`RobotMask::inside`]). `classify` in
-    /// grids.wgsl mirrors it. `BAND` compiles in the test for points within `band` behind a
-    /// reading (`Seen::Near`); `MASK` keeps the robot's checks out of images without a mask.
+    /// robot fills free: `inside` says whether `p` is in it ([`RobotMask::inside`]).
+    /// `depth_occupancy` and `map_update` in grids.wgsl mirror it. `BAND` compiles in the test for
+    /// points within `band` behind a reading (`Seen::Near`); `MASK` keeps the robot's checks out
+    /// of images without a mask.
     fn classify<const BAND: bool, const MASK: bool>(
         &self,
         robot: Option<&RobotMask>,
@@ -380,7 +381,7 @@ impl DepthImage<'_> {
         self.sees::<false, true>(robot, p, voxel, 0.0)
     }
 
-    /// What the image shows of the point `p`. `sees` in grids.wgsl mirrors it.
+    /// What the image shows of the point `p`. `sees_cam` in grids.wgsl mirrors it.
     #[inline(always)]
     fn sees<const BAND: bool, const MASK: bool>(
         &self,
@@ -755,8 +756,8 @@ impl RobotMask {
     /// by the balls' volumes and not by the grid's points times the spheres: a robot fitted
     /// with several hundred costs a map's update what one of a few dozen does. A shape but a
     /// grid marks each row of its box in one run ([`shape_run`]), so it costs by the rows its
-    /// box spans in the grid, not by their voxels. Both devices read these bits (`inside_robot`
-    /// in grids.wgsl).
+    /// box spans in the grid, not by their voxels. Both devices read these bits (`robot_word` in
+    /// grids.wgsl).
     pub(crate) fn inside(&self, grid: &Layout) -> Vec<u32> {
         if self.shapes.is_empty() {
             self.inside_with::<false>(grid)
@@ -4299,6 +4300,53 @@ mod tests {
                 differ * 2000 <= a.len(),
                 "{differ} of {} log-odds differ",
                 a.len()
+            );
+        }
+        // An unaligned map inside the camera frustum straddling the table and arm exercises the
+        // padded log-odds upload path, mid-word row and plane wraps (`nx = 15`, `nx * ny = 195`,
+        // `points = 2145`, all not divisible by 4), trailing partial word, and reused staging
+        // across shrinking readbacks beside the 4-aligned `grid` above.
+        assert!(
+            grid.points().is_multiple_of(4),
+            "aligned map exercises the direct four-aligned upload path"
+        );
+        let unaligned = Layout {
+            dims: UVec3::new(15, 13, 11),
+            voxel: 0.03,
+            origin: Vec3::new(-0.25, -0.25, -0.05),
+        };
+        assert!(
+            !unaligned.points().is_multiple_of(4),
+            "unaligned map exercises padded upload and mid-word row/plane wraps"
+        );
+        let fuse_unaligned = |device: &Device| {
+            let mut log_odds = vec![UNOBSERVED; unaligned.points()];
+            device
+                .integrate(
+                    &unaligned,
+                    &mut log_odds,
+                    &image,
+                    Some(&mask),
+                    Weighing::Evidence,
+                )
+                .unwrap();
+            let masked = log_odds.clone();
+            device
+                .integrate(&unaligned, &mut log_odds, &table, None, Weighing::Evidence)
+                .unwrap();
+            [masked, log_odds]
+        };
+        for (a, b) in fuse_unaligned(&cpu).iter().zip(&fuse_unaligned(&gpu)) {
+            let differ = a.iter().zip(b).filter(|(a, b)| a != b).count();
+            assert!(
+                differ * 2000 <= a.len(),
+                "unaligned map: {differ} of {} log-odds differ",
+                a.len()
+            );
+            assert_eq!(
+                a.last(),
+                b.last(),
+                "unaligned map: trailing partial word must match CPU"
             );
         }
     }

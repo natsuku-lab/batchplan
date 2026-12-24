@@ -279,7 +279,7 @@ The table is read once for the 64 boxes. A flat bottom on a flat top is judged i
 
 `examples/perception.rs` times each call for a 640×480 image that shows the arm, each cell from a camera across the table and then from one on the Panda's palm looking along its fingers. The mask is padded 4 cm, for the Panda's 61 spheres and for a Panda fitted with 573.
 
-**Runs:** the median the example prints of 21 calls (9 for a surface, a grid, a fuse and the map's calls), one unit; on the M4 Pro the least of twelve runs in two sessions on 2026-11-26, `perception --cpu 14` at a load of 6.0 to 12.4 and its GPU at 5.8 to 11.8; on the Ryzen AI Max+ 395 the least of six runs, `perception --cpu 32` at 1.12 to 3.95 and its Radeon at 3.63 to 4.3.
+**Runs:** the median the example prints of 21 calls (9 for a surface, a grid, a fuse and the map's calls), one unit; on the M4 Pro the least of twelve runs in two sessions on 2026-11-26, `perception --cpu 14` at a load of 6.0 to 12.4 and its GPU at 5.8 to 11.8; on the Ryzen AI Max+ 395 the least of six runs, `perception --cpu 32` at 1.12 to 3.95 and its Radeon at 3.63 to 4.3. GPU map-update rows updated from five alternated runs on 2026-12-23 on both GPUs.
 
 The filter, the masks, the points and a surface are read on the host (the `--cpu` runs):
 
@@ -299,12 +299,12 @@ Fusing and grids run on the device:
 
 | | M4 Pro (CPU, 14 threads) | M4 Pro (GPU) | Ryzen AI Max+ 395 (CPU, 32 threads) | Radeon 8060S (GPU) |
 |---|---|---|---|---|
-| Fusing the image into a 1.8M-voxel map, no mask | 1.5 ms, 1.3 ms | 1.0 ms, 1.0 ms | 3.1 ms, 2.4 ms | 0.6 ms, 0.6 ms |
-| With a mask of 61 spheres | 1.9 ms, 1.5 ms | 1.3 ms, 1.3 ms | 3.4 ms, 2.8 ms | 0.8 ms, 0.9 ms |
-| With a mask of 573 spheres | 2.1 ms, 1.8 ms | 1.5 ms, 1.5 ms | 3.7 ms, 2.8 ms | 1.1 ms, 1.1 ms |
-| With the robot's mask and the scene's three shapes left out | 1.3 ms, 0.9 ms | 1.7 ms, 1.7 ms | 2.3 ms, 1.2 ms | 0.8 ms, 0.9 ms |
-| Fusing the image into a 13.4M-voxel map (2.9 m by 2.9 m by 1.55 m), no mask | 2.1 ms, 1.4 ms | 4.0 ms, 3.8 ms | 4.9 ms, 3.0 ms | 8.0 ms, 7.5 ms |
-| With a mask of 61 spheres | 2.8 ms, 1.8 ms | 4.5 ms, 4.5 ms | 6.0 ms, 3.3 ms | 9.9 ms, 9.2 ms |
+| Fusing the image into a 1.8M-voxel map, no mask | 1.5 ms, 1.3 ms | 0.9 ms, 0.9 ms | 3.1 ms, 2.4 ms | 0.6 ms, 0.6 ms |
+| With a mask of 61 spheres | 1.9 ms, 1.5 ms | 1.2 ms, 1.2 ms | 3.4 ms, 2.8 ms | 0.8 ms, 0.9 ms |
+| With a mask of 573 spheres | 2.1 ms, 1.8 ms | 1.4 ms, 1.5 ms | 3.7 ms, 2.8 ms | 1.1 ms, 1.1 ms |
+| With the robot's mask and the scene's three shapes left out | 1.3 ms, 0.9 ms | 1.4 ms, 1.6 ms | 2.3 ms, 1.2 ms | 0.8 ms, 0.9 ms |
+| Fusing the image into a 13.4M-voxel map (2.9 m by 2.9 m by 1.55 m), no mask | 2.1 ms, 1.4 ms | 2.7 ms, 2.7 ms | 4.9 ms, 3.0 ms | 1.3 ms, 1.3 ms |
+| With a mask of 61 spheres | 2.8 ms, 1.8 ms | 3.5 ms, 3.3 ms | 6.0 ms, 3.3 ms | 2.1 ms, 2.0 ms |
 | A 1 cm grid of the image, no mask (3.1M and 2.1M points) | 12.1 ms, 8.7 ms | 5.2 ms, 4.0 ms | 19.8 ms, 11.9 ms | 6.7 ms, 5.3 ms |
 | With a mask of 61 spheres (2.3M and 1.6M points) | 9.9 ms, 7.4 ms | 4.6 ms, 3.8 ms | 14.5 ms, 10.8 ms | 5.4 ms, 4.9 ms |
 | With a mask of 573 spheres | 10.1 ms, 7.6 ms | 4.7 ms, 4.0 ms | 14.6 ms, 10.8 ms | 6.1 ms, 5.0 ms |
