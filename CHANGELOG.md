@@ -10,6 +10,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- GPU trajectory optimization, collision evaluation and buffer reuse now fuse `traj_grad` into
+  `lbfgs_direction`, skip redundant round-0 line-search steps and post-reset gradient passes, hoist
+  candidate spline loads, evaluate distance-only obstacle/grid helpers (`obstacle_distance_scalar`,
+  `grid_distance_scalar`, `link_world_collision_cost`) when gradients are not needed, fuse
+  `evaluate`/`clearance` and final `trajopt` readbacks into one submission, reuse scratch buffers
+  within a 20 MiB per-device cap with FIFO eviction, and bound trajectory-optimization rounds per
+  submission by sphere-samples (`traj_iters_per_submit`). Against 0.21.0 on an M4 Pro and a Radeon
+  8060S: `evaluate` of 512 and 16,384 configurations takes 13.2% and 9.1% less time on M4 Pro
+  (4.1% less at 512 on Radeon); `plans past a ball` (256 × 4 seeds) takes 3.3% and 3.6% less; and
+  cluttered gridded trajectory optimization takes 10.2–15.0% less on M4 Pro and 8.2–13.0% less on
+  Radeon.
 - GPU collision, IK and trajectory-optimization kernels now use WGSL subgroup operations
   (`lanes_subgroup.wgsl`) for lane and workgroup reductions on Metal and Vulkan adapters verified
   at device creation to execute full power-of-two subgroups of 8 to 64 threads, falling back to

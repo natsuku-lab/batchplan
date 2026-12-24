@@ -86,6 +86,40 @@ fn rodrigues(a: vec3<f32>, angle: f32) -> mat3x3<f32> {
         vec3<f32>(t * a.x * a.z + s * a.y, t * a.y * a.z - s * a.x, t * a.z * a.z + c));
 }
 
+// Primitive (non-SDF) obstacle signed distance only (no gradient or world-frame back-transform).
+// Held to `obstacle_distance` / CPU by `evaluate_matches_cpu_for_every_obstacle_kind` in
+// tests/gpu.rs; paired with `grid_distance_scalar` it cuts cluttered gridded trajopt by 9.7-15.8%
+// on an M4 Pro (Metal) and 9.2-13.0% on a Radeon 8060S (RADV) (3 rounds alternated).
+fn obstacle_distance_prim_scalar(o: Obstacle, p: vec3<f32>) -> f32 {
+    let v = p - o.center.xyz;
+    let kind = u32(o.center.w);
+    if (kind == SPHERE) {
+        return length(v) - o.half.x;
+    }
+    let lp = vec3<f32>(dot(o.r0.xyz, v), dot(o.r1.xyz, v), dot(o.r2.xyz, v));
+    if (kind == CUBOID) {
+        let qd = abs(lp) - o.half.xyz;
+        return length(max(qd, vec3<f32>(0.0))) + min(max(qd.x, max(qd.y, qd.z)), 0.0);
+    }
+    if (kind == CYLINDER) {
+        let dr = length(lp.xy) - o.half.x;
+        let dz = abs(lp.z) - o.half.y;
+        return length(max(vec2<f32>(dr, dz), vec2<f32>(0.0))) + min(max(dr, dz), 0.0);
+    }
+    let w = lp - vec3<f32>(0.0, 0.0, clamp(lp.z, -o.half.y, o.half.y));
+    return length(w) - o.half.x;
+}
+
+// Signed distance only for any obstacle (used when gradient is not needed).
+fn obstacle_distance_scalar(o: Obstacle, p: vec3<f32>) -> f32 {
+    if (HAS_GRIDS && u32(o.center.w) == SDF) {
+        let v = p - o.center.xyz;
+        let lp = vec3<f32>(dot(o.r0.xyz, v), dot(o.r1.xyz, v), dot(o.r2.xyz, v));
+        return grid_distance_scalar(o, lp);
+    }
+    return obstacle_distance_prim_scalar(o, p);
+}
+
 // Returns (gradient direction, signed distance). Mirrors the distance functions in world.rs.
 fn obstacle_distance(o: Obstacle, p: vec3<f32>) -> vec4<f32> {
     let v = p - o.center.xyz;
@@ -1123,6 +1157,30 @@ fn candidate(item: u32, t: u32, j: u32, alpha: f32) -> f32 {
     return clamp(x + alpha * aux[dir_at(item) + i], lim.x, lim.y);
 }
 
+// Loads the B-spline sample at `span` with basis `w` of candidate path `x + alpha d` into `q`,
+// hoisting path offsets, free-point checks and joint limits outside the four-point sum.
+fn load_candidate_q(item: u32, span: u32, w: vec4<f32>, alpha: f32) {
+    let q_base = (item * P.points + span) * MAX_DOF;
+    let d_base = dir_at(item) + span * MAX_DOF;
+    let last_free = P.points - 3u;
+    let f0 = span >= 3u && span < last_free;
+    let f1 = span + 1u >= 3u && span + 1u < last_free;
+    let f2 = span + 2u >= 3u && span + 2u < last_free;
+    let f3 = span + 3u >= 3u && span + 3u < last_free;
+    for (var j = 0u; j < MAX_DOF; j++) {
+        let lim = limits[j];
+        let x0 = qbuf[q_base + j];
+        let x1 = qbuf[q_base + MAX_DOF + j];
+        let x2 = qbuf[q_base + 2u * MAX_DOF + j];
+        let x3 = qbuf[q_base + 3u * MAX_DOF + j];
+        let c0 = select(x0, clamp(x0 + alpha * aux[d_base + j], lim.x, lim.y), f0);
+        let c1 = select(x1, clamp(x1 + alpha * aux[d_base + MAX_DOF + j], lim.x, lim.y), f1);
+        let c2 = select(x2, clamp(x2 + alpha * aux[d_base + 2u * MAX_DOF + j], lim.x, lim.y), f2);
+        let c3 = select(x3, clamp(x3 + alpha * aux[d_base + 3u * MAX_DOF + j], lim.x, lim.y), f3);
+        q[j] = w.x * c0 + w.y * c1 + w.z * c2 + w.w * c3;
+    }
+}
+
 // One lane group per line-search step and collision sample: the collision cost at that point of
 // the candidate path, and the constraints' if CONSTRAINED.
 @compute @workgroup_size(WORKGROUP)
@@ -1139,31 +1197,31 @@ fn traj_costs(inv: Invocation) {
         let sample = idx % per_item;
         let span = sample / P.samples;
         let w = basis(sample_u(sample % P.samples));
+        let sc = scalars_at(item);
         let going = at.z == 1u && aux[over_at(item)] < 0.5;
+        let started = aux[sc + 3u] > 0.5;
         // Bound by a name `loops_written_out` does not know, so the loop stays one: written out,
         // it would be four copies of fk() and collision() in this kernel.
         let line_steps = LINE_STEPS;
         for (var c = 0u; c < line_steps; c++) {
+            let step_going = going && (c == 0u || started);
             let alpha = line_search(c);
             var part = vec3<f32>(0.0);
-            if (going) {
-                for (var j = 0u; j < MAX_DOF; j++) {
-                    q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
-                        + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
-                }
+            if (step_going) {
+                load_candidate_q(item, span, w, alpha);
                 if (at.y == 0u) {
                     fk(at.x);
                 }
             }
             fk_barrier();
-            if (going) {
+            if (step_going) {
                 part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
                 if (CONSTRAINED && at.y == 0u) {
                     part.x += constraint_cost(at.x, item, false);
                 }
             }
             let c3 = group_collision(lid, part);
-            if (going && at.y == 0u) {
+            if (step_going && at.y == 0u) {
                 aux[costs_at(item) + c * per_item + sample] = c3.x;
             }
         }
@@ -1172,18 +1230,17 @@ fn traj_costs(inv: Invocation) {
         let idx = at.x;
         let item = idx / (LINE_STEPS * per_item);
         let c = idx / per_item % LINE_STEPS;
-        let sample = idx % per_item;
-        let span = sample / P.samples;
-        let w = basis(sample_u(sample % P.samples));
-        let alpha = line_search(c);
-        // A path whose optimization is over is left out; its lanes still meet at the barriers.
-        let going = aux[over_at(item)] < 0.5;
+        let sc = scalars_at(item);
+        // A path whose optimization is over is left out, and round 0 only prices c == 0 (dir == 0);
+        // its lanes still meet at the barriers.
+        let going = aux[over_at(item)] < 0.5 && (c == 0u || aux[sc + 3u] > 0.5);
         var part = vec3<f32>(0.0);
         if (going) {
-            for (var j = 0u; j < MAX_DOF; j++) {
-                q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
-                    + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
-            }
+            let sample = idx % per_item;
+            let span = sample / P.samples;
+            let w = basis(sample_u(sample % P.samples));
+            let alpha = line_search(c);
+            load_candidate_q(item, span, w, alpha);
             fk(at.x);
             part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
             if (CONSTRAINED && at.y == 0u) {
@@ -1192,7 +1249,7 @@ fn traj_costs(inv: Invocation) {
         }
         let c3 = group_collision(lid, part);
         if (going && at.z == 1u && at.y == 0u) {
-            aux[costs_at(item) + c * per_item + sample] = c3.x;
+            aux[costs_at(item) + c * per_item + idx % per_item] = c3.x;
         }
     }
 }
@@ -1229,34 +1286,51 @@ fn traj_search(inv: WorkgroupInvocation) {
     if (uniform_aux(lid, over_at(item)) > 0.5) {
         return;
     }
+    let started = uniform_aux(lid, sc + 3u) > 0.5;
+    let steps = select(1u, LINE_STEPS, started);
     var part = vec4<f32>(0.0);
     for (var s = lid; s < per_item; s += WORKGROUP) {
-        for (var c = 0u; c < LINE_STEPS; c++) {
+        for (var c = 0u; c < steps; c++) {
             part[c] += aux[costs_at(item) + c * per_item + s];
         }
     }
     // Velocity and acceleration ending at each control point.
+    let q_item = item * tn * n;
+    let d_item = dir_at(item);
+    let last_free = tn - 3u;
     for (var k = n + lid; k < tn * n; k += WORKGROUP) {
         let t = k / n;
         let j = k % n;
-        for (var c = 0u; c < LINE_STEPS; c++) {
+        let lim = limits[j];
+        let x0 = qbuf[q_item + k];
+        let x1 = qbuf[q_item + k - n];
+        let f0 = t >= 3u && t < last_free;
+        let f1 = t >= 4u && t - 1u < last_free;
+        let d0 = select(0.0, aux[d_item + k], f0);
+        let d1 = select(0.0, aux[d_item + k - n], f1);
+        let has_acc = t >= 2u;
+        let k2 = max(k, 2u * n) - 2u * n;
+        let f2 = has_acc && t >= 5u && t - 2u < last_free;
+        let x2 = select(0.0, qbuf[q_item + k2], has_acc);
+        let d2 = select(0.0, aux[d_item + k2], f2);
+        for (var c = 0u; c < steps; c++) {
             let alpha = line_search(c);
-            let current = candidate(item, t, j, alpha);
-            let previous = candidate(item, t - 1u, j, alpha);
+            let current = select(x0, clamp(x0 + alpha * d0, lim.x, lim.y), f0);
+            let previous = select(x1, clamp(x1 + alpha * d1, lim.x, lim.y), f1);
             let v = current - previous;
             part[c] += P.velocity_weight * v * v;
-            if (t >= 2u) {
-                let a = current - 2.0 * previous + candidate(item, t - 2u, j, alpha);
+            if (has_acc) {
+                let prev2 = select(x2, clamp(x2 + alpha * d2, lim.x, lim.y), f2);
+                let a = current - 2.0 * previous + prev2;
                 part[c] += P.acceleration_weight * a * a;
             }
         }
     }
     let totals = workgroup_sum(inv, part);
-    let started = uniform_aux(lid, sc + 3u) > 0.5;
     let steepest = uniform_aux(lid, sc + 1u) < 0.5;
     var cost = uniform_aux(lid, sc);
     var best = -1;
-    for (var c = 0u; c < LINE_STEPS; c++) {
+    for (var c = 0u; c < steps; c++) {
         if ((best < 0 && !started) || totals[c] < cost) {
             cost = totals[c];
             best = i32(c);
@@ -1264,7 +1338,9 @@ fn traj_search(inv: WorkgroupInvocation) {
     }
     if (best < 0) {
         if (lid == 0u) {
-            aux[sc + 4u] = 0.0;
+            // A non-steepest reset leaves qbuf untouched, so mark pending = -1 to reuse the
+            // already-computed gradient in aux[grad_at(item)] without rerunning traj_samples.
+            aux[sc + 4u] = select(-1.0, 0.0, steepest);
             aux[sc + 1u] = 0.0;
             if (steepest) {
                 aux[over_at(item)] = 1.0;
@@ -1296,9 +1372,10 @@ fn lbfgs_dots(inv: WorkgroupInvocation, a: u32, b: u32, c: u32, e: u32) -> vec2<
     return workgroup_sum(inv, part).xy;
 }
 
-// One workgroup per path: records the last step and the gradient change it caused, then the
-// L-BFGS two-loop recursion for the next direction; steepest descent scaled to initial_step
-// without history or when the recursion fails to descend.
+// One workgroup per path: accumulates the path gradient from `traj_samples` and smoothness (unless
+// a history reset left `qbuf` and `aux[g]` unchanged), records the last step and gradient change,
+// then runs the L-BFGS two-loop recursion for the next direction; steepest descent scaled to
+// `initial_step` without history or when the recursion fails to descend.
 @compute @workgroup_size(WORKGROUP)
 fn lbfgs_direction(inv: WorkgroupInvocation) {
     let lid = inv.lid;
@@ -1318,7 +1395,35 @@ fn lbfgs_direction(inv: WorkgroupInvocation) {
     let d = dir_at(item);
     var count = u32(uniform_aux(lid, sc + 1u));
     var newest = u32(uniform_aux(lid, sc + 2u));
-    if (uniform_aux(lid, sc + 4u) > 0.5) {
+    let pending = uniform_aux(lid, sc + 4u);
+    // Accumulate the path's gradient from `traj_samples` and smoothness (matching `traj_grad` in
+    // cpu.rs) using the same per-thread `i` ownership as the L-BFGS loops below, skipping when a
+    // history reset (`pending < -0.5`) left `qbuf` and `aux[g]` unchanged.
+    if (pending >= -0.5) {
+        let item_base = item * lbfgs_stride();
+        let q_item = item * P.points * MAX_DOF;
+        for (var i = first; i < end; i += WORKGROUP) {
+            let t = i / MAX_DOF;
+            let j = i % MAX_DOF;
+            var acc = 0.0;
+            for (var k = 0u; k < 4u; k++) {
+                for (var s = 0u; s < P.samples; s++) {
+                    let w = basis(sample_u(s))[k];
+                    acc += w * aux[item_base + ((t - k) * P.samples + s) * MAX_DOF + j];
+                }
+            }
+            let base = q_item + i;
+            let qm = qbuf[base - MAX_DOF];
+            let q0 = qbuf[base];
+            let qp = qbuf[base + MAX_DOF];
+            var sm = 2.0 * P.velocity_weight * (2.0 * q0 - qm - qp);
+            sm += 2.0 * P.acceleration_weight * -2.0 * (qp - 2.0 * q0 + qm);
+            sm += 2.0 * P.acceleration_weight * (q0 - 2.0 * qm + qbuf[base - 2u * MAX_DOF]);
+            sm += 2.0 * P.acceleration_weight * (qbuf[base + 2u * MAX_DOF] - 2.0 * qp + q0);
+            aux[g + i] = acc + sm;
+        }
+    }
+    if (pending > 0.5) {
         let s = pending_step_at(item);
         var part = 0.0;
         for (var i = first; i < end; i += WORKGROUP) {
@@ -1337,6 +1442,10 @@ fn lbfgs_direction(inv: WorkgroupInvocation) {
             newest = slot;
             count = min(count + 1u, m);
         }
+        if (lid == 0u) {
+            aux[sc + 4u] = 0.0;
+        }
+    } else if (pending < -0.5) {
         if (lid == 0u) {
             aux[sc + 4u] = 0.0;
         }
@@ -1413,16 +1522,18 @@ fn traj_samples(inv: Invocation) {
     let at = lane_of(invocation_index(inv), P.n_items * per_item);
     let idx = at.x;
     let item = idx / per_item;
-    let span = (idx % per_item) / P.samples;
-    let w = basis(sample_u(idx % P.samples));
     let n = MAX_DOF;
-    let base = (item * P.points + span) * n;
-    // A path whose optimization is over is left out; its lanes still meet at the barriers.
-    let going = (!FRAMES_IN_AUX || at.z == 1u) && aux[over_at(item)] < 0.5;
+    let sc = scalars_at(item);
+    // A path whose optimization is over, or whose history reset left qbuf unchanged
+    // (`pending < 0`), is left out; its lanes still meet at the barriers.
+    let going = (!FRAMES_IN_AUX || at.z == 1u) && aux[over_at(item)] < 0.5 && aux[sc + 4u] >= -0.5;
     for (var j = 0u; j < n; j++) {
         grad[j] = 0.0;
     }
     if (going) {
+        let span = (idx % per_item) / P.samples;
+        let w = basis(sample_u(idx % P.samples));
+        let base = (item * P.points + span) * n;
         for (var j = 0u; j < n; j++) {
             q[j] = w.x * qbuf[base + j] + w.y * qbuf[base + n + j] + w.z * qbuf[base + 2u * n + j] + w.w * qbuf[base + 3u * n + j];
         }
@@ -1447,48 +1558,5 @@ fn traj_samples(inv: Invocation) {
         for (var j = 0u; j < n; j++) {
             aux[item * lbfgs_stride() + sample * n + j] = grad[j];
         }
-    }
-}
-
-// One invocation per free control point: the collision gradients of the samples it shapes, each
-// weighted by its basis value there, plus smoothness on the control points.
-@compute @workgroup_size(64)
-fn traj_grad(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let idx = item_index(gid, nwg);
-    let tn = P.points;
-    let free = tn - 6u;
-    if (idx >= P.n_items * free) {
-        return;
-    }
-    let item = idx / free;
-    if (aux[over_at(item)] > 0.5) {
-        return;
-    }
-    // A free point, three pinned on either side: t - 2 and t + 2 are points, t - i a span.
-    let t = idx % free + 3u;
-    let n = P.n_dof;
-    let base = (item * tn + t) * n;
-    for (var j = 0u; j < n; j++) {
-        grad[j] = 0.0;
-    }
-    // Control point t is point i of span t - i.
-    for (var i = 0u; i < 4u; i++) {
-        for (var s = 0u; s < P.samples; s++) {
-            let w = basis(sample_u(s))[i];
-            let g = item * lbfgs_stride() + ((t - i) * P.samples + s) * n;
-            for (var j = 0u; j < n; j++) {
-                grad[j] += w * aux[g + j];
-            }
-        }
-    }
-    for (var j = 0u; j < n; j++) {
-        let qm = qbuf[base - n + j];
-        let q0 = qbuf[base + j];
-        let qp = qbuf[base + n + j];
-        var g = 2.0 * P.velocity_weight * (2.0 * q0 - qm - qp);
-        g += 2.0 * P.acceleration_weight * -2.0 * (qp - 2.0 * q0 + qm);
-        g += 2.0 * P.acceleration_weight * (q0 - 2.0 * qm + qbuf[base - 2u * n + j]);
-        g += 2.0 * P.acceleration_weight * (qbuf[base + 2u * n + j] - 2.0 * qp + q0);
-        aux[grad_at(item) + t * n + j] = grad[j] + g;
     }
 }

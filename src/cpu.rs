@@ -2821,7 +2821,8 @@ impl SamplePricing<'_> {
 /// Gradient of the trajectory cost w.r.t. free control point `t`: the collision gradients of the
 /// samples it shapes, each weighted by its basis value there, plus smoothness on the control
 /// points. A free point has three pinned ones on either side, so `t - 2` and `t + 2` are points of
-/// the path and `t - i` a span of it for each `i < 4`. Must match `traj_grad` in kernels.wgsl.
+/// the path and `t - i` a span of it for each `i < 4`. Must match the gradient accumulation in
+/// `lbfgs_direction` in kernels.wgsl.
 fn traj_grad(
     cp: &[f32],
     sample_grad: &[f32],
