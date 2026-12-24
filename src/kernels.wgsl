@@ -46,10 +46,12 @@ var<private> jac_p: array<vec3<f32>, MAX_DOF>;
 var<private> jac_o: array<vec3<f32>, MAX_DOF>;
 // The stacked hands' damped normal matrix, factored (STACKED only; 1 float otherwise).
 var<private> chol: array<f32, STACK_CHOL>;
-// IK: each hand's target (position with w = 1 when it has one, rotation), loaded once per item,
-// and the joints the targeted hands move.
-var<private> goal_pos: array<vec4<f32>, HANDS>;
-var<private> goal_rot: array<mat3x3<f32>, HANDS>;
+// IK: the single hand's target when HANDS == 1 (loaded once per seed so single-hand IK never
+// reloads `targets` inside the iteration loop; multi-hand robots read `targets` where needed so
+// they do not keep 13 * HANDS floats live across `collision()`), and the joints the targeted
+// hands move (less those held).
+var<private> goal_pos: vec4<f32>;
+var<private> goal_rot: mat3x3<f32>;
 var<private> moving: array<bool, MAX_DOF>;
 const DOF4: u32 = (MAX_DOF + 3u) / 4u;
 // IK when the hands share joints (STACKED): the targeted hands' Jacobians stacked, 6 rows each in
@@ -460,23 +462,25 @@ fn stack_solve(b: array<f32, STACK>, m: u32) -> array<f32, MAX_DOF> {
     return out;
 }
 
-// Item `item`'s targets into goal_pos and goal_rot, and the joints they move, less those it holds
-// (P.held), into `moving`. Hands that share joints (STACKED) read `targets` where they use them
-// instead: kept across collision(), the hands' goals cost RADV 32 and 36 spilled registers in two
-// hands' ik_main (1 and 8 lanes), and 9 and 13 read from the buffer.
+// Loads the single hand's target (HANDS == 1) and marks the joints item `item`'s targeted hands
+// move, less those it holds (P.held), into `moving`.
 fn load_goals(item: u32, target_base: u32) {
     for (var j = 0u; j < MAX_DOF; j++) {
         moving[j] = false;
     }
-    for (var h = 0u; h < HANDS; h++) {
-        let t = target_base + h * 4u;
-        let gp = targets[t];
-        if (!STACKED) {
-            goal_pos[h] = gp;
-            goal_rot[h] = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
-        }
+    if (HANDS == 1u) {
+        let gp = targets[target_base];
+        goal_pos = gp;
+        goal_rot = mat3x3<f32>(targets[target_base + 1u].xyz, targets[target_base + 2u].xyz, targets[target_base + 3u].xyz);
         if (gp.w > 0.5) {
-            mark_moving(h);
+            mark_moving(0u);
+        }
+    } else {
+        for (var h = 0u; h < HANDS; h++) {
+            let gp = targets[target_base + h * 4u];
+            if (gp.w > 0.5) {
+                mark_moving(h);
+            }
         }
     }
     if (P.held == 1u) {
@@ -520,8 +524,8 @@ fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: 
         var last_chol = Chol6();
         var rows = 0u;
         if (HANDS == 1u) {
-            let ep = goal_pos[0u].xyz - ee_pos(cfg, 0u);
-            let eo = rot_log(goal_rot[0u] * transpose(ee_rot(cfg, 0u))).xyz * P.rotation_weight;
+            let ep = goal_pos.xyz - ee_pos(cfg, 0u);
+            let eo = rot_log(goal_rot * transpose(ee_rot(cfg, 0u))).xyz * P.rotation_weight;
             last_chol = hand_system(cfg, 0u);
             let y = chol6_solve(last_chol, ep, eo);
             dq = jac_t(y[0], y[1]);
@@ -548,9 +552,12 @@ fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: 
             dq = stack_solve(e, rows);
         } else {
             for (var h = 0u; h < HANDS; h++) {
-                if (goal_pos[h].w > 0.5) {
-                    let ep = goal_pos[h].xyz - ee_pos(cfg, h);
-                    let eo = rot_log(goal_rot[h] * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
+                let t = target_base + h * 4u;
+                let gp = targets[t];
+                if (gp.w > 0.5) {
+                    let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
+                    let ep = gp.xyz - ee_pos(cfg, h);
+                    let eo = rot_log(gr * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
                     last_chol = hand_system(cfg, h);
                     let y = chol6_solve(last_chol, ep, eo);
                     dq = add_dof(dq, jac_t(y[0], y[1]));
@@ -587,7 +594,7 @@ fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: 
                 // then the others'.
                 push = null_part(last_chol);
                 for (var h = 0u; h < HANDS; h++) {
-                    if (goal_pos[h].w > 0.5 && h != last) {
+                    if (targets[target_base + h * 4u].w > 0.5 && h != last) {
                         push = add_dof(push, null_part(hand_system(cfg, h)));
                     }
                 }
@@ -627,107 +634,24 @@ fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: 
 // Collision kernels give each configuration LANES consecutive invocations, which split its
 // collision work (see collision()). gpu.rs builds them twice: with one lane, where the lane code
 // folds away, for large batches, and with several for batches too small to fill the GPU and for
-// IK of robots with many spheres (`ik_lanes`). They have
-// no early returns, because the lanes meet at barriers: invocations past the end work on the last
-// configuration and write nothing.
+// IK of robots with many spheres (`ik_lanes`). They have no early returns, because the lanes meet
+// at barriers: invocations past the end work on the last configuration and write nothing.
 override LANES: u32 = 1u;
-// What the lanes of a configuration pass each other, STAGED joints a round in STAGES rounds: a
-// robot's joints in one round where the adapter's workgroup memory holds a float per thread and
-// joint (`staged_joints` in gpu.rs), as it does for most.
-var<workgroup> grads: array<f32, WORKGROUP * STAGED>;
 
 // The configuration and lane of invocation `thread` among `configurations`, and whether it has
-// work of its own.
+// work of its own. `Invocation`, `WorkgroupInvocation`, `invocation_index`, `invocation_lane`,
+// `group_collision`, `group_grad`, `lead`, `workgroup_sum` and `workgroup_max` come from
+// `lanes_subgroup.wgsl` or `lanes_workgroup.wgsl`.
 fn lane_of(thread: u32, configurations: u32) -> vec3<u32> {
     let config = thread >> countTrailingZeros(LANES);
     return vec3<u32>(min(config, configurations - 1u), thread & (LANES - 1u), u32(config < configurations));
 }
 
-// Combines the lanes' collision() results: costs add, clearances take the minimum. Every lane gets
-// the total.
-fn group_collision(lid: u32, c: vec3<f32>) -> vec3<f32> {
-    let lanes = LANES;
-    if (lanes == 1u) {
-        return c;
-    }
-    workgroupBarrier();
-    partial[lid] = vec4<f32>(c, 0.0);
-    workgroupBarrier();
-    for (var stride = lanes / 2u; stride > 0u; stride >>= 1u) {
-        if ((lid & (lanes - 1u)) < stride) {
-            let o = partial[lid + stride];
-            let m = partial[lid];
-            partial[lid] = vec4<f32>(m.x + o.x, min(m.y, o.y), min(m.z, o.z), 0.0);
-        }
-        workgroupBarrier();
-    }
-    return partial[lid & ~(lanes - 1u)].xyz;
-}
-
-// Sums the lanes' partial gradients in `grad`; every lane gets the total. A round past the joints'
-// end reads the last joint again and writes nothing; its indices are clamped as well as guarded,
-// because a constant index past an array's end does not validate even where it is never reached.
-fn group_grad(lid: u32) {
-    let lanes = LANES;
-    if (lanes == 1u) {
-        return;
-    }
-    for (var c = 0u; c < STAGES; c++) {
-        let base = c * STAGED;
-        workgroupBarrier();
-        for (var j = 0u; j < STAGED; j++) {
-            grads[lid * STAGED + j] = grad[min(base + j, MAX_DOF - 1u)];
-        }
-        workgroupBarrier();
-        for (var stride = lanes / 2u; stride > 0u; stride >>= 1u) {
-            if ((lid & (lanes - 1u)) < stride) {
-                for (var j = 0u; j < STAGED; j++) {
-                    grads[lid * STAGED + j] += grads[(lid + stride) * STAGED + j];
-                }
-            }
-            workgroupBarrier();
-        }
-        let first = (lid & ~(lanes - 1u)) * STAGED;
-        for (var j = 0u; j < STAGED; j++) {
-            if (base + j < MAX_DOF) {
-                grad[min(base + j, MAX_DOF - 1u)] = grads[first + j];
-            }
-        }
-    }
-}
-
-// Gives every lane of a configuration the configuration its first lane has in `q`.
-fn lead(lid: u32) {
-    let lanes = LANES;
-    if (lanes == 1u) {
-        return;
-    }
-    for (var c = 0u; c < STAGES; c++) {
-        let base = c * STAGED;
-        workgroupBarrier();
-        if ((lid & (lanes - 1u)) == 0u) {
-            for (var j = 0u; j < STAGED; j++) {
-                grads[lid * STAGED + j] = q[min(base + j, MAX_DOF - 1u)];
-            }
-        }
-        workgroupBarrier();
-        let first = (lid & ~(lanes - 1u)) * STAGED;
-        for (var j = 0u; j < STAGED; j++) {
-            if (base + j < MAX_DOF) {
-                q[min(base + j, MAX_DOF - 1u)] = grads[first + j];
-            }
-        }
-    }
-}
-
 // One configuration per lane group: out = [world clearance, self clearance, cost, grad...].
 @compute @workgroup_size(WORKGROUP)
-fn evaluate_main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let at = lane_of(item_index(gid, nwg), P.n_items);
+fn evaluate_main(inv: Invocation) {
+    let lid = invocation_lane(inv);
+    let at = lane_of(invocation_index(inv), P.n_items);
     let item = at.x;
     let valid = at.z == 1u;
     let n = MAX_DOF;
@@ -770,12 +694,9 @@ fn item_of(config: u32) -> u32 {
 // One configuration per lane group: out = [world clearance, self clearance], without cost or
 // gradient.
 @compute @workgroup_size(WORKGROUP)
-fn clearance_main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let at = lane_of(item_index(gid, nwg), P.n_items);
+fn clearance_main(inv: Invocation) {
+    let lid = invocation_lane(inv);
+    let at = lane_of(invocation_index(inv), P.n_items);
     let item = item_of(at.x);
     let valid = at.z == 1u;
     let n = MAX_DOF;
@@ -801,12 +722,9 @@ fn clearance_main(
 // lanes split each step's collision gradient; the first takes the step and gives the others the
 // configuration (lead).
 @compute @workgroup_size(WORKGROUP)
-fn ik_main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let at = lane_of(item_index(gid, nwg), P.n_items);
+fn ik_main(inv: Invocation) {
+    let lid = invocation_lane(inv);
+    let at = lane_of(invocation_index(inv), P.n_items);
     let item = item_of(at.x);
     let valid = at.z == 1u;
     let n = MAX_DOF;
@@ -825,8 +743,14 @@ fn ik_main(
         }
         fk(at.x);
         var errors = vec2<f32>(0.0);
-        for (var h = 0u; h < HANDS; h++) {
-            if (STACKED) {
+        if (HANDS == 1u) {
+            if (goal_pos.w > 0.5) {
+                let pos_err = length(goal_pos.xyz - ee_pos(at.x, 0u));
+                let rot_err = rot_log(goal_rot * transpose(ee_rot(at.x, 0u))).w;
+                errors = vec2<f32>(pos_err, rot_err);
+            }
+        } else {
+            for (var h = 0u; h < HANDS; h++) {
                 let t = target_base + h * 4u;
                 let gp = targets[t];
                 if (gp.w > 0.5) {
@@ -835,10 +759,6 @@ fn ik_main(
                     let rot_err = rot_log(gr * transpose(ee_rot(at.x, h))).w;
                     errors = max(errors, vec2<f32>(pos_err, rot_err));
                 }
-            } else if (goal_pos[h].w > 0.5) {
-                let pos_err = length(goal_pos[h].xyz - ee_pos(at.x, h));
-                let rot_err = rot_log(goal_rot[h] * transpose(ee_rot(at.x, h))).w;
-                errors = max(errors, vec2<f32>(pos_err, rot_err));
             }
         }
         outbuf[item * 2u] = errors.x;
@@ -910,14 +830,59 @@ fn standing(item: u32) -> vec2<f32> {
     return vec2<f32>(select(select(0.0, 1.0, !clear), 2.0, arrived), select(FAR, error, error < FAR));
 }
 
-// One IK seed per invocation, after the screening, with the items' [pos err, rot err] bound as
-// qbuf and their clearances as aux: counts the seeds of its problem (P.per_target consecutive
-// items) that stand before it, one that ties it going first if it is earlier, and, among the first
-// P.kept, writes its index at that place among its problem's, at P.chosen in both. On a mixed
-// chunk (P.frozen_offset > 0), `problem_meta(problem)` at the tail of `targets` is negative for a
-// frozen problem (skipped) and `rank + 1` for the `rank`-th stepping problem.
+// One workgroup per problem when `P.per_target <= WORKGROUP` (each seed loads its standing once
+// into `partial` before the workgroup ranks them in shared memory), or one invocation per seed
+// otherwise: with the items' [pos err, rot err] bound as qbuf and their clearances as aux, counts
+// the seeds of its problem (P.per_target consecutive items) that stand before it, one that ties it
+// going first if it is earlier, and, among the first P.kept, writes its index at that place among
+// its problem's, at P.chosen in both. On a mixed chunk (P.frozen_offset > 0),
+// `problem_meta(problem)` at the tail of `targets` is negative for a frozen problem (skipped) and
+// `rank + 1` for the `rank`-th stepping problem.
 @compute @workgroup_size(WORKGROUP)
-fn ik_select(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn ik_select(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if (P.per_target <= WORKGROUP) {
+        let problem = wid.x + wid.y * nwg.x;
+        let n_problems = P.n_items / P.per_target;
+        if (problem >= n_problems) {
+            return;
+        }
+        let base = problem * P.per_target;
+        let in_range = lid < P.per_target;
+        var mine = vec2<f32>(0.0);
+        if (in_range) {
+            mine = standing(base + lid);
+            partial[lid] = vec4<f32>(mine, 0.0, 0.0);
+        }
+        workgroupBarrier();
+        if (!in_range) {
+            return;
+        }
+        var slot_problem = problem;
+        if (P.frozen_offset > 0u) {
+            let rank = problem_meta(problem);
+            if (rank < 0.0) {
+                return;
+            }
+            slot_problem = u32(rank) - 1u;
+        }
+        var place = 0u;
+        for (var s = 0u; s < P.per_target; s++) {
+            let theirs = partial[s].xy;
+            let before = theirs.x < mine.x || (theirs.x == mine.x && (theirs.y < mine.y || (theirs.y == mine.y && s < lid)));
+            place += u32(before);
+        }
+        if (place < P.kept) {
+            let at = P.chosen + slot_problem * P.kept + place;
+            qbuf[at] = f32(base + lid);
+            aux[at] = f32(base + lid);
+        }
+        return;
+    }
     let item = item_index(gid, nwg);
     if (item >= P.n_items) {
         return;
@@ -1161,16 +1126,14 @@ fn candidate(item: u32, t: u32, j: u32, alpha: f32) -> f32 {
 // One lane group per line-search step and collision sample: the collision cost at that point of
 // the candidate path, and the constraints' if CONSTRAINED.
 @compute @workgroup_size(WORKGROUP)
-fn traj_costs(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
+fn traj_costs(inv: Invocation) {
+    let lid = invocation_lane(inv);
+    let thread = invocation_index(inv);
     let per_item = path_samples();
     if (FRAMES_IN_AUX) {
         // One lane group per sample, taking the line-search steps in turn, so `aux` holds a
         // quarter of the frames one per step would.
-        let at = lane_of(item_index(gid, nwg), P.n_items * per_item);
+        let at = lane_of(thread, P.n_items * per_item);
         let idx = at.x;
         let item = idx / per_item;
         let sample = idx % per_item;
@@ -1205,7 +1168,7 @@ fn traj_costs(
             }
         }
     } else {
-        let at = lane_of(item_index(gid, nwg), P.n_items * LINE_STEPS * per_item);
+        let at = lane_of(thread, P.n_items * LINE_STEPS * per_item);
         let idx = at.x;
         let item = idx / (LINE_STEPS * per_item);
         let c = idx / per_item % LINE_STEPS;
@@ -1235,42 +1198,10 @@ fn traj_costs(
 }
 
 // Per-path kernels run one workgroup per path, each invocation owning every WORKGROUP-th element,
-// so their loads coalesce; sums over a path go through workgroup memory.
+// so their loads coalesce; reductions (`workgroup_sum` / `workgroup_max`) come from
+// `lanes_subgroup.wgsl` or `lanes_workgroup.wgsl`.
 var<workgroup> partial: array<vec4<f32>, WORKGROUP>;
 var<workgroup> reduced: vec4<f32>;
-
-// The component-wise sum of `v` over the workgroup, uniform in every invocation. Every invocation
-// must call it.
-fn workgroup_sum(lid: u32, v: vec4<f32>) -> vec4<f32> {
-    partial[lid] = v;
-    workgroupBarrier();
-    for (var stride = WORKGROUP / 2u; stride > 0u; stride >>= 1u) {
-        if (lid < stride) {
-            partial[lid] += partial[lid + stride];
-        }
-        workgroupBarrier();
-    }
-    if (lid == 0u) {
-        reduced = partial[0];
-    }
-    return workgroupUniformLoad(&reduced);
-}
-
-// The component-wise maximum of `v` over the workgroup, like workgroup_sum.
-fn workgroup_max(lid: u32, v: vec4<f32>) -> vec4<f32> {
-    partial[lid] = v;
-    workgroupBarrier();
-    for (var stride = WORKGROUP / 2u; stride > 0u; stride >>= 1u) {
-        if (lid < stride) {
-            partial[lid] = max(partial[lid], partial[lid + stride]);
-        }
-        workgroupBarrier();
-    }
-    if (lid == 0u) {
-        reduced = partial[0];
-    }
-    return workgroupUniformLoad(&reduced);
-}
 
 // `aux[at]`, uniform in every invocation.
 fn uniform_aux(lid: u32, at: u32) -> f32 {
@@ -1285,12 +1216,9 @@ fn uniform_aux(lid: u32, at: u32) -> f32 {
 // One workgroup per path: the trajectory cost of each line-search step (up to four, one per
 // component); the cheapest moves the path if it lowers the cost, otherwise the history resets.
 @compute @workgroup_size(WORKGROUP)
-fn traj_search(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let item = wid.x + wid.y * nwg.x;
+fn traj_search(inv: WorkgroupInvocation) {
+    let lid = inv.lid;
+    let item = inv.wid.x + inv.wid.y * inv.nwg.x;
     if (item >= P.n_items) {
         return;
     }
@@ -1323,7 +1251,7 @@ fn traj_search(
             }
         }
     }
-    let totals = workgroup_sum(lid, part);
+    let totals = workgroup_sum(inv, part);
     let started = uniform_aux(lid, sc + 3u) > 0.5;
     let steepest = uniform_aux(lid, sc + 1u) < 0.5;
     var cost = uniform_aux(lid, sc);
@@ -1359,25 +1287,22 @@ fn traj_search(
 }
 
 // The dot products a.b and c.e over a path's free control points, uniform in every invocation.
-fn lbfgs_dots(lid: u32, a: u32, b: u32, c: u32, e: u32) -> vec2<f32> {
+fn lbfgs_dots(inv: WorkgroupInvocation, a: u32, b: u32, c: u32, e: u32) -> vec2<f32> {
     var part = vec4<f32>(0.0);
-    for (var i = 3u * MAX_DOF + lid; i < (P.points - 3u) * MAX_DOF; i += WORKGROUP) {
+    for (var i = 3u * MAX_DOF + inv.lid; i < (P.points - 3u) * MAX_DOF; i += WORKGROUP) {
         part.x += aux[a + i] * aux[b + i];
         part.y += aux[c + i] * aux[e + i];
     }
-    return workgroup_sum(lid, part).xy;
+    return workgroup_sum(inv, part).xy;
 }
 
 // One workgroup per path: records the last step and the gradient change it caused, then the
 // L-BFGS two-loop recursion for the next direction; steepest descent scaled to initial_step
 // without history or when the recursion fails to descend.
 @compute @workgroup_size(WORKGROUP)
-fn lbfgs_direction(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let item = wid.x + wid.y * nwg.x;
+fn lbfgs_direction(inv: WorkgroupInvocation) {
+    let lid = inv.lid;
+    let item = inv.wid.x + inv.wid.y * inv.nwg.x;
     if (item >= P.n_items) {
         return;
     }
@@ -1399,7 +1324,7 @@ fn lbfgs_direction(
         for (var i = first; i < end; i += WORKGROUP) {
             part += aux[s + i] * (aux[g + i] - aux[gp + i]);
         }
-        let sy = workgroup_sum(lid, vec4<f32>(part, 0.0, 0.0, 0.0)).x;
+        let sy = workgroup_sum(inv, vec4<f32>(part, 0.0, 0.0, 0.0)).x;
         if (sy > 1e-10) {
             var slot = 0u;
             if (count > 0u) {
@@ -1422,13 +1347,13 @@ fn lbfgs_direction(
         aux[d + i] = -aux[g + i];
         big = max(big, abs(aux[g + i]));
     }
-    let largest = workgroup_max(lid, vec4<f32>(big)).x;
+    let largest = workgroup_max(inv, vec4<f32>(big)).x;
     var alpha: array<f32, MAX_HISTORY>;
     for (var a = 0u; a < count; a++) {
         let slot = (newest + m - a) % m;
         let s = steps_at(item, slot);
         let y = changes_at(item, slot);
-        let dots = lbfgs_dots(lid, s, d, y, s);
+        let dots = lbfgs_dots(inv, s, d, y, s);
         alpha[a] = dots.x / dots.y;
         for (var i = first; i < end; i += WORKGROUP) {
             aux[d + i] -= alpha[a] * aux[y + i];
@@ -1438,7 +1363,7 @@ fn lbfgs_direction(
     if (count > 0u) {
         let s = steps_at(item, newest);
         let y = changes_at(item, newest);
-        let dots = lbfgs_dots(lid, s, y, y, y);
+        let dots = lbfgs_dots(inv, s, y, y, y);
         gamma = dots.x / dots.y;
     } else if (largest > 0.0) {
         gamma = P.initial_step / largest;
@@ -1451,14 +1376,14 @@ fn lbfgs_direction(
         let slot = (newest + m - a) % m;
         let s = steps_at(item, slot);
         let y = changes_at(item, slot);
-        let dots = lbfgs_dots(lid, y, d, y, s);
+        let dots = lbfgs_dots(inv, y, d, y, s);
         let beta = dots.x / dots.y;
         for (var i = first; i < end; i += WORKGROUP) {
             aux[d + i] += (alpha[a] - beta) * aux[s + i];
         }
     }
     if (largest > 0.0) {
-        if (lbfgs_dots(lid, d, g, d, g).x >= 0.0) {
+        if (lbfgs_dots(inv, d, g, d, g).x >= 0.0) {
             count = 0u;
             for (var i = first; i < end; i += WORKGROUP) {
                 aux[d + i] = -aux[g + i] * (P.initial_step / largest);
@@ -1482,13 +1407,10 @@ fn sample_gradient(cfg: u32, item: u32, lane: u32) {
 // One lane group per collision sample: writes d(collision cost)/dq at that point of the curve, and
 // the constraints' if CONSTRAINED.
 @compute @workgroup_size(WORKGROUP)
-fn traj_samples(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
+fn traj_samples(inv: Invocation) {
+    let lid = invocation_lane(inv);
     let per_item = (P.points - 3u) * P.samples;
-    let at = lane_of(item_index(gid, nwg), P.n_items * per_item);
+    let at = lane_of(invocation_index(inv), P.n_items * per_item);
     let idx = at.x;
     let item = idx / per_item;
     let span = (idx % per_item) / P.samples;

@@ -43,6 +43,10 @@ const FRAME_FLOATS: usize = 12;
 /// Lanes per configuration in the collision kernels built for small batches (`LANES` in
 /// kernels.wgsl).
 const SHARED_LANES: u32 = 8;
+const _: () = assert!(
+    SHARED_LANES <= 8 && SHARED_LANES.is_power_of_two(),
+    "subgroup reductions unroll shifts 4, 2 and 1"
+);
 /// Invocations a collision dispatch should reach: batches that reach it with one lane per
 /// configuration use the single-lane kernels.
 const LANE_TARGET: usize = 1 << 15;
@@ -56,18 +60,42 @@ fn lanes_for(configurations: usize) -> u32 {
     }
 }
 
-/// IK configurations per collision sphere up to which IK that pushes away from obstacles keeps
-/// `SHARED_LANES` lanes past the `lanes_for` bound. Splitting a configuration's checks pays up to
-/// a batch size that grows with the robot's collision work: the crossover was about 26
-/// configurations per sphere on a Radeon 8060S at 128 spheres and 32–40 at 507, and 34 to past 32
-/// on an M4 Pro, so robots with many spheres keep their lanes past 4,096 configurations
-/// (0.11.0's benchmarks page, "How the speed came").
+/// IK configurations per collision sphere up to which single-arm IK that pushes away from
+/// obstacles keeps `SHARED_LANES` lanes past the `lanes_for` bound: 64 with subgroup reductions
+/// (`lanes_subgroup.wgsl`) and 25 with workgroup-memory barriers (`lanes_workgroup.wgsl`).
 const IK_SHARED_PER_SPHERE: usize = 25;
+const IK_SHARED_PER_SPHERE_SUBGROUP: usize = 64;
 
-/// Lanes per configuration for IK that pushes away from obstacles, on `configurations` of a robot
-/// with `spheres` collision spheres.
-fn ik_lanes(configurations: usize, spheres: usize) -> u32 {
-    if configurations <= IK_SHARED_PER_SPHERE * spheres {
+/// Lanes per configuration for IK that pushes away from obstacles, on `configurations` of `robot`.
+///
+/// Lanes split a configuration's sphere checks, while lane 0 solves the least-squares step (and on
+/// register-frame robots every lane runs kinematics). Measured with one lane and eight subgroup
+/// lanes on screening (keeping `lanes_for` on refinement) in tabletop clutter across 1–5 UR5e arms
+/// (all hands and one hand named) and 399-sphere Panda on an M4 Pro (Metal) and a Radeon 8060S
+/// (RADV):
+/// - One arm keeps eight lanes to 64 configurations per sphere with subgroups (25 without),
+///   taking 17% less time on M4 Pro and 27% less on Radeon at 300 targets of 399 spheres while
+///   switching to one lane by 1,000 targets (160/sphere) where one lane wins on M4 Pro.
+/// - Two arms keep eight lanes to `25 * hands / 2` configurations per sphere (25 for two named
+///   hands, preserving 7–15% Radeon wins on 398-sphere two-arm IK; 12 for one named hand, cutting
+///   M4 Pro by 10–29% and Radeon by 5–18% where unmoved arms' spheres are masked).
+/// - Three or more arms (or three+ hands on one arm) fall straight to `lanes_for`: past 4,096
+///   configurations, one-lane screening beat eight subgroup lanes on every 3–5 arm batch on both
+///   GPUs, cutting latency by 14–61% on M4 Pro and 19–75% on Radeon.
+fn ik_lanes(configurations: usize, robot: &Robot, subgroups: bool) -> u32 {
+    let arms = robot.hands().max(robot.dof() / 6);
+    let per_sphere = match arms {
+        0 | 1 => {
+            if subgroups {
+                IK_SHARED_PER_SPHERE_SUBGROUP
+            } else {
+                IK_SHARED_PER_SPHERE
+            }
+        }
+        2 => IK_SHARED_PER_SPHERE * robot.hands() / 2,
+        _ => 0,
+    };
+    if configurations <= per_sphere * robot.spheres.len() {
         SHARED_LANES
     } else {
         lanes_for(configurations)
@@ -2536,6 +2564,8 @@ struct Kernels {
     /// compile `guarded` lazily only if a guarded world is uploaded (zero shader change otherwise).
     guarded_source: String,
     shape: (usize, usize, usize),
+    /// Whether the module uses WGSL subgroup reductions instead of workgroup-memory barriers.
+    subgroups: bool,
     /// The module and collision kernels for worlds with guarded touches (and grids), built when
     /// the device first uploads one (`GpuBackend::upload_worlds`).
     guarded: OnceLock<GuardedChecks>,
@@ -2557,8 +2587,8 @@ struct GuardedChecks {
 struct Checks {
     /// One lane per configuration, for large batches and IK without the push (`ik_lanes`).
     single: CollisionKernels,
-    /// SHARED_LANES per configuration, for batches too small to fill the GPU with one, and IK of
-    /// robots with many spheres (`ik_lanes`).
+    /// SHARED_LANES per configuration, for batches too small to fill the GPU with one, which for IK
+    /// depends on the robot (`ik_lanes`).
     shared: CollisionKernels,
     /// The trajectory kernels that keep constraints, for one lane and SHARED_LANES, built the
     /// first time a constrained path is optimized (`Kernels::constrain`).
@@ -2734,6 +2764,7 @@ impl Kernels {
         let what = "the kernels for distance grids";
         let mut built = self.build(device, info, what, entries)?;
         let checks = Checks::from_built(&mut built, constrained);
+        verify_checks_subgroups(info, self.subgroups, &checks, what)?;
         self.gridded.get_or_init(|| checks);
         Ok(())
     }
@@ -2744,7 +2775,13 @@ impl Kernels {
         if self.guarded.get().is_some() {
             return Ok(());
         }
-        let module = compile_module(device, info, &self.guarded_source, self.shape)?;
+        let module = compile_module(
+            device,
+            info,
+            &self.guarded_source,
+            self.shape,
+            self.subgroups,
+        )?;
         let constrained = self.plain.constrained.get().is_some();
         let kept =
             constrained_entries(/* grids */ true).take(if constrained { usize::MAX } else { 0 });
@@ -2752,6 +2789,7 @@ impl Kernels {
         let what = "the kernels for guarded touches";
         let mut built = built_pipelines(device, info, &self.layout, &module, what, entries)?;
         let checks = Checks::from_built(&mut built, constrained);
+        verify_checks_subgroups(info, self.subgroups, &checks, what)?;
         self.guarded
             .get_or_init(|| GuardedChecks { module, checks });
         Ok(())
@@ -2800,6 +2838,12 @@ impl Kernels {
             let mut built = self.build(device, info, what, entries)?;
             for (checks, _) in missing {
                 let traj = TrajKernels::from_built(&mut built);
+                verify_subgroup_pipelines(
+                    info,
+                    self.subgroups,
+                    [&traj[1].traj_costs, &traj[1].traj_samples],
+                    what,
+                )?;
                 checks.constrained.get_or_init(|| traj);
             }
         }
@@ -2816,6 +2860,12 @@ impl Kernels {
                 constrained_entries(/* grids */ true),
             )?;
             let traj = TrajKernels::from_built(&mut built);
+            verify_subgroup_pipelines(
+                info,
+                self.subgroups,
+                [&traj[1].traj_costs, &traj[1].traj_samples],
+                what,
+            )?;
             guarded.checks.constrained.get_or_init(|| traj);
         }
         Ok(())
@@ -3080,6 +3130,14 @@ impl RobotBuffers {
     }
 }
 
+/// Which optional kernel variants `build_kernels` compiles into a robot's [`Kernels`].
+#[derive(Clone, Copy)]
+struct KernelFlags {
+    grids: bool,
+    guards: bool,
+    subgroups: bool,
+}
+
 /// The kernels built on a device, by their robot-specific source, and whether the device has
 /// uploaded a world that holds a distance grid, from when on every robot's kernels have pipelines
 /// for grids too.
@@ -3097,9 +3155,17 @@ fn kernels_for(
     info: &wgpu::AdapterInfo,
     built: &Mutex<Built>,
     robot: &Robot,
+    subgroups: bool,
 ) -> Result<Arc<Kernels>> {
     let room = device.limits().max_compute_workgroup_storage_size;
-    kernels_staged(device, info, built, robot, staged_joints(robot.dof(), room))
+    kernels_staged(
+        device,
+        info,
+        built,
+        robot,
+        staged_joints(robot.dof(), room),
+        subgroups,
+    )
 }
 
 /// [`kernels_for`], the lanes of a configuration passing each other `staged` joints a round.
@@ -3109,6 +3175,7 @@ fn kernels_staged(
     built: &Mutex<Built>,
     robot: &Robot,
     staged: usize,
+    subgroups: bool,
 ) -> Result<Arc<Kernels>> {
     let room = device.limits().max_compute_workgroup_storage_size;
     let wg_frames = use_wg_frames(robot, staged, room);
@@ -3125,15 +3192,18 @@ fn kernels_staged(
     }
     let guarded_source = format!(
         "{}const STAGED: u32 = {staged}u;\nconst STAGES: u32 = {stages}u;\n",
-        robot_wgsl_inner(robot, wg_frames, true),
+        robot_wgsl_inner(robot, wg_frames, /* guarded */ true),
     );
     let kernels = Arc::new(build_kernels(
         device,
         info,
         &robot_source,
         guarded_source,
-        built.grids,
-        built.guards,
+        KernelFlags {
+            grids: built.grids,
+            guards: built.guards,
+            subgroups,
+        },
         (robot.dof(), robot.hands(), staged),
     )?);
     built.kernels.insert(robot_source, kernels.clone());
@@ -3242,7 +3312,7 @@ fn specialize_kernels(
              \x20               // then the others'.\n\
              \x20               push = null_part(last_chol);\n\
              \x20               for (var h = 0u; h < HANDS; h++) {\n\
-             \x20                   if (goal_pos[h].w > 0.5 && h != last) {\n\
+             \x20                   if (targets[target_base + h * 4u].w > 0.5 && h != last) {\n\
              \x20                       push = add_dof(push, null_part(hand_system(cfg, h)));\n\
              \x20                   }\n\
              \x20               }\n\
@@ -3403,17 +3473,23 @@ fn specialize_kernels(
     Cow::Owned(s)
 }
 
-/// Assembles the full WGSL module source from `robot_source`, `kernels.wgsl` and `grid.wgsl`.
-fn module_source(robot_source: &str, (dof, hands, staged): (usize, usize, usize)) -> String {
+/// Assembles the full WGSL module source from `robot_source`, `kernels.wgsl`, the lane-reduction
+/// file for `subgroups`, and `grid.wgsl`.
+fn module_source(
+    robot_source: &str,
+    (dof, hands, staged): (usize, usize, usize),
+    subgroups: bool,
+) -> String {
     let frames_in_aux = robot_source.contains("const FRAMES_IN_AUX: bool = true;");
     let use_move_mask = robot_source.contains("fn set_move_mask()");
     let primal_stack = robot_source.contains("const PRIMAL_STACK: bool = true;");
-    let kernels = specialize_kernels(
-        include_str!("kernels.wgsl"),
-        frames_in_aux,
-        use_move_mask,
-        primal_stack,
-    );
+    let lanes = if subgroups {
+        include_str!("lanes_subgroup.wgsl")
+    } else {
+        include_str!("lanes_workgroup.wgsl")
+    };
+    let combined = format!("{}\n{lanes}", include_str!("kernels.wgsl"));
+    let kernels = specialize_kernels(&combined, frames_in_aux, use_move_mask, primal_stack);
     // Constants and shared structs are generated from their Rust definitions.
     [
         "alias Vec4 = vec4<f32>;\n",
@@ -3439,15 +3515,16 @@ fn module_source(robot_source: &str, (dof, hands, staged): (usize, usize, usize)
     .concat()
 }
 
-/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module
-/// ([`module_source`]).
+/// Compiles `robot_source` with `kernels.wgsl`, the lane-reduction file for `subgroups`, and
+/// `grid.wgsl` into a validated shader module ([`module_source`]).
 fn compile_module(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
     robot_source: &str,
     shape: (usize, usize, usize),
+    subgroups: bool,
 ) -> Result<wgpu::ShaderModule> {
-    let source = module_source(robot_source, shape);
+    let source = module_source(robot_source, shape, subgroups);
     // The module's validation and internal failures become errors with compiler messages, not
     // panics; each pipeline reports its own (`pipeline`).
     let descriptor = wgpu::ShaderModuleDescriptor {
@@ -3493,17 +3570,21 @@ fn compile_module(
 }
 
 /// A robot's module from its robot-specific source, and its pipelines: those for distance grids
-/// and guarded touches too where `grids` / `guards` are set.
+/// and guarded touches too where `flags` asks for them.
 fn build_kernels(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
     robot_source: &str,
     guarded_source: String,
-    grids: bool,
-    guards: bool,
+    flags: KernelFlags,
     shape: (usize, usize, usize),
 ) -> Result<Kernels> {
-    let module = compile_module(device, info, robot_source, shape)?;
+    let KernelFlags {
+        grids,
+        guards,
+        subgroups,
+    } = flags;
+    let module = compile_module(device, info, robot_source, shape, subgroups)?;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
     let buffer_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
@@ -3563,13 +3644,47 @@ fn build_kernels(
         next_pipeline(&mut built),
         next_pipeline(&mut built),
     );
+    // On Metal (where wgpu exposes per-pipeline width via get_subgroup_size) or any adapter whose
+    // reported minimum subgroup size is below SHARED_LANES, confirm every compiled subgroup-using
+    // pipeline actually chose a power-of-two subgroup width of at least SHARED_LANES; otherwise
+    // rebuild with the workgroup-memory fallback.
+    if subgroups && (info.backend == wgpu::Backend::Metal || info.subgroup_min_size < SHARED_LANES)
+    {
+        let subgroup_pipes = [
+            &plain.shared.evaluate,
+            &plain.shared.clearance,
+            &plain.shared.ik,
+            &plain.shared.traj_costs,
+            &plain.shared.traj_samples,
+            &traj_search,
+            &lbfgs_direction,
+        ];
+        let ok = subgroup_pipes
+            .into_iter()
+            .all(|p| p.get_subgroup_size().is_some_and(valid_subgroup_size));
+        if !ok {
+            return build_kernels(
+                device,
+                info,
+                robot_source,
+                guarded_source,
+                KernelFlags {
+                    subgroups: false,
+                    ..flags
+                },
+                shape,
+            );
+        }
+    }
     let kept = OnceLock::new();
     if grids {
-        kept.get_or_init(|| Checks::from_built(&mut built, /* constrained */ false));
+        let checks = Checks::from_built(&mut built, /* constrained */ false);
+        verify_checks_subgroups(info, subgroups, &checks, "the kernels for distance grids")?;
+        kept.get_or_init(|| checks);
     }
     let kept_guards = OnceLock::new();
     if guards {
-        let gmod = compile_module(device, info, &guarded_source, shape)?;
+        let gmod = compile_module(device, info, &guarded_source, shape, subgroups)?;
         let mut gbuilt = built_pipelines(
             device,
             info,
@@ -3579,6 +3694,7 @@ fn build_kernels(
             check_entries(/* grids */ true),
         )?;
         let gchecks = Checks::from_built(&mut gbuilt, /* constrained */ false);
+        verify_checks_subgroups(info, subgroups, &gchecks, "the kernels for guarded touches")?;
         kept_guards.get_or_init(|| GuardedChecks {
             module: gmod,
             checks: gchecks,
@@ -3596,6 +3712,7 @@ fn build_kernels(
         gridded: kept,
         guarded_source,
         shape,
+        subgroups,
         guarded: kept_guards,
         ik_offset_readout: OnceLock::new(),
     })
@@ -3724,9 +3841,17 @@ impl GpuBackend {
         let adapter = all.swap_remove(choose(&described, name)?);
         let info = adapter.get_info();
         let adapter_limits = adapter.limits();
+        let mut required_features = wgpu::Features::empty();
+        let may_subgroup = can_use_subgroups(adapter.features(), &info);
+        if may_subgroup {
+            required_features |= wgpu::Features::SUBGROUP;
+            if info.backend == wgpu::Backend::Metal {
+                required_features |= wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE;
+            }
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("batchplan"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: adapter_limits,
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -3735,8 +3860,11 @@ impl GpuBackend {
         }))
         .map_err(|e| Error::Gpu(format!("requesting GPU device: {e}")))?;
 
+        let subgroups = may_subgroup
+            && (info.backend != wgpu::Backend::Vulkan
+                || vulkan_subgroups_are_full(&device, &queue, &info));
         let built = Arc::default();
-        let kernels = kernels_for(&device, &info, &built, robot)?;
+        let kernels = kernels_for(&device, &info, &built, robot, subgroups)?;
         let buffers = RobotBuffers::new(&device, robot)?;
         let (grids, grid_buffers) = Default::default();
         let lanes = Arc::new(Lanes::new(robot));
@@ -4225,7 +4353,13 @@ impl Backend for GpuBackend {
     }
 
     fn with_robot(&self, robot: &Robot) -> Result<Box<dyn Backend>> {
-        let kernels = kernels_for(&self.device, &self.info, &self.built, robot)?;
+        let kernels = kernels_for(
+            &self.device,
+            &self.info,
+            &self.built,
+            robot,
+            self.kernels.subgroups,
+        )?;
         let buffers = RobotBuffers::new(&self.device, robot)?;
         let lanes = Arc::new(Lanes::new(robot));
         Ok(Box::new(Self {
@@ -4824,7 +4958,7 @@ impl GpuBackend {
         // its size with none frozen does: a GPU rounds by its lane count, so its stepping problems
         // return the bits they would with none frozen beside them.
         let lanes = if pushes {
-            ik_lanes(items, self.robot.spheres.len())
+            ik_lanes(items, &self.robot, self.kernels.subgroups)
         } else {
             1
         };
@@ -5140,7 +5274,7 @@ impl GpuBackend {
                 frozen_bg.as_ref(),
             )?;
             if pushes {
-                clearances(&mut enc, items, 0, lanes_for(items));
+                clearances(&mut enc, items, 0, lanes);
             }
             let chosen = (items * 2) as u32;
             let mut choice = self.params(items, &CollisionWeights::NONE);
@@ -5159,12 +5293,16 @@ impl GpuBackend {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.kernels.ik_select);
                 pass.set_bind_group(0, &choice_bg, &[]);
-                dispatch(&mut pass, items);
+                if seeds <= WORKGROUP as usize {
+                    dispatch_groups(&mut pass, items / seeds);
+                } else {
+                    dispatch(&mut pass, items);
+                }
             }
             // The chosen seeds' steps and clearances take the lanes every problem's chosen seeds
             // would, frozen problems' included, as the screening's do (see `lanes`).
             let lanes = if pushes {
-                ik_lanes(full_slots, self.robot.spheres.len())
+                ik_lanes(full_slots, &self.robot, self.kernels.subgroups)
             } else {
                 1
             };
@@ -5370,15 +5508,205 @@ fn constraint_slots(item_region: &[Option<Arc<Region>>], slots: usize) -> Vec<Ve
     out
 }
 
-/// The joints the lanes of a configuration pass each other a round (`grads` in kernels.wgsl), for
-/// a robot of `dof` joints on an adapter with `room` bytes of workgroup memory: all of them where
-/// a float per thread and joint fits beside the reductions' `partial`, as many as fit otherwise,
-/// in more rounds. A pipeline is charged for the variables its entry point uses, and those that
-/// use `reduced` use no `grads`.
+/// The joints the lanes of a configuration pass each other a round (`grads` in
+/// `lanes_workgroup.wgsl`), for a robot of `dof` joints on an adapter with `room` bytes of
+/// workgroup memory: all of them where a float per thread and joint fits beside the reductions'
+/// `partial`, as many as fit otherwise, in more rounds. A pipeline is charged for the variables its
+/// entry point uses, and those that use `reduced` use no `grads`.
 fn staged_joints(dof: usize, room: u32) -> usize {
     let (float, vector) = (4, 16);
     let fit = (room / WORKGROUP).saturating_sub(vector) / float;
     dof.min(fit as usize)
+}
+
+/// Whether `size` is a power-of-two subgroup width that holds whole `SHARED_LANES` lane groups
+/// and evenly divides `WORKGROUP`.
+fn valid_subgroup_size(size: u32) -> bool {
+    (SHARED_LANES..=WORKGROUP).contains(&size) && size.is_power_of_two()
+}
+
+/// Verifies lazily built subgroup pipelines on Metal or adapters whose reported
+/// `subgroup_min_size` is below `SHARED_LANES`.
+fn verify_subgroup_pipelines<'a>(
+    info: &wgpu::AdapterInfo,
+    subgroups: bool,
+    pipelines: impl IntoIterator<Item = &'a wgpu::ComputePipeline>,
+    what: &str,
+) -> Result<()> {
+    if !subgroups
+        || (info.backend != wgpu::Backend::Metal && info.subgroup_min_size >= SHARED_LANES)
+    {
+        return Ok(());
+    }
+    for p in pipelines {
+        let size = p.get_subgroup_size();
+        if !size.is_some_and(valid_subgroup_size) {
+            return Err(Error::Gpu(format!(
+                "{} ({:?}) chose unsupported subgroup size {size:?} for {what}",
+                info.name, info.backend
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `checks`'s multi-lane pipelines when `subgroups` is active on Metal.
+fn verify_checks_subgroups(
+    info: &wgpu::AdapterInfo,
+    subgroups: bool,
+    checks: &Checks,
+    what: &str,
+) -> Result<()> {
+    verify_subgroup_pipelines(
+        info,
+        subgroups,
+        [
+            &checks.shared.evaluate,
+            &checks.shared.clearance,
+            &checks.shared.ik,
+            &checks.shared.traj_costs,
+            &checks.shared.traj_samples,
+        ],
+        what,
+    )?;
+    if let Some(constrained) = checks.constrained.get() {
+        verify_subgroup_pipelines(
+            info,
+            subgroups,
+            [&constrained[1].traj_costs, &constrained[1].traj_samples],
+            what,
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether an adapter can run `lanes_subgroup.wgsl`.
+/// - Metal hardcodes `subgroup_min_size = 4, subgroup_max_size = 64` in wgpu-hal, so
+///   `build_kernels` checks each subgroup-using pipeline's `get_subgroup_size()` directly; MSL
+///   guarantees full SIMD-groups for 1D `WORKGROUP` threadgroups when that width divides it.
+/// - Vulkan sets `ALLOW_VARYING_SUBGROUP_SIZE` without `REQUIRE_FULL_SUBGROUPS` in wgpu-hal 31,
+///   so every width in `[min, max]` must be valid and `vulkan_subgroups_are_full` checks at device
+///   open that a `WORKGROUP` dispatch launches full subgroups bijecting onto `0..WORKGROUP`.
+/// - DX12 is refused because naga lowers `subgroup_id` to `SV_GroupIndex / WaveGetLaneCount()`,
+///   which DirectX does not guarantee to match `WaveGetLaneIndex()`.
+fn can_use_subgroups(features: wgpu::Features, info: &wgpu::AdapterInfo) -> bool {
+    if !features.contains(wgpu::Features::SUBGROUP) {
+        return false;
+    }
+    match info.backend {
+        wgpu::Backend::Metal => {
+            features.contains(wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE)
+                && valid_subgroup_size(info.subgroup_max_size)
+                && info.subgroup_min_size <= info.subgroup_max_size
+        }
+        wgpu::Backend::Vulkan => {
+            valid_subgroup_size(info.subgroup_min_size)
+                && valid_subgroup_size(info.subgroup_max_size)
+                && info.subgroup_min_size <= info.subgroup_max_size
+        }
+        wgpu::Backend::Dx12
+        | wgpu::Backend::Gl
+        | wgpu::Backend::BrowserWebGpu
+        | wgpu::Backend::Noop => false,
+    }
+}
+
+/// Runs one `WORKGROUP`-wide Vulkan compute dispatch to confirm every subgroup is full and
+/// `sg_id * sg_size + sg_lane` covers `0..WORKGROUP` bijectively.
+fn vulkan_subgroups_are_full(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    info: &wgpu::AdapterInfo,
+) -> bool {
+    let source = format!(
+        "@group(0) @binding(0) var<storage, read_write> seen: array<u32>;\n\
+         @compute @workgroup_size({WORKGROUP})\n\
+         fn probe(\n\
+             @builtin(subgroup_id) sg_id: u32,\n\
+             @builtin(subgroup_size) sg_size: u32,\n\
+             @builtin(num_subgroups) n_sg: u32,\n\
+             @builtin(subgroup_invocation_id) sg_lane: u32,\n\
+         ) {{\n\
+             let count = subgroupAdd(1u);\n\
+             let ok = sg_size >= {SHARED_LANES}u && sg_size <= {WORKGROUP}u\n\
+                 && (sg_size & (sg_size - 1u)) == 0u\n\
+                 && n_sg * sg_size == {WORKGROUP}u\n\
+                 && count == sg_size;\n\
+             let idx = sg_id * sg_size + sg_lane;\n\
+             if (ok && idx < {WORKGROUP}u) {{\n\
+                 seen[idx] = 1u;\n\
+             }}\n\
+         }}\n"
+    );
+    let Ok(module) = scoped_module(device, info, "subgroup probe", || {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("subgroup probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    }) else {
+        return false;
+    };
+    let Ok(pipe) = scoped(device, || {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("subgroup probe"),
+            layout: None,
+            module: &module,
+            entry_point: Some("probe"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    }) else {
+        return false;
+    };
+    let bytes = u64::from(WORKGROUP) * 4;
+    let out = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subgroup probe out"),
+        size: bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subgroup probe read"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out, 0, &staging, 0, bytes);
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+        return false;
+    }
+    if rx.recv().ok().and_then(std::result::Result::ok).is_none() {
+        return false;
+    }
+    let ok = {
+        let Ok(mapped) = staging.slice(..).get_mapped_range() else {
+            return false;
+        };
+        let words: &[u32] = bytemuck::cast_slice(&mapped);
+        words.iter().all(|&w| w == 1)
+    };
+    staging.unmap();
+    ok
 }
 
 /// Adapter limits the kernels need beyond what wgpu guarantees; empty when the adapter suffices.
@@ -5659,7 +5987,14 @@ mod tests {
             Err(e) => panic!("no GPU: {e}"),
         };
         let kernels = |robot: &Robot| {
-            kernels_for(&gpu.device, &gpu.info, &gpu.built, robot).expect("the kernels build")
+            kernels_for(
+                &gpu.device,
+                &gpu.info,
+                &gpu.built,
+                robot,
+                gpu.kernels.subgroups,
+            )
+            .expect("the kernels build")
         };
         let before = kernels(&holding("tool0"));
         assert!(
@@ -5914,6 +6249,16 @@ fn f() {
             },
         )
         .expect("two-hand Panda loads");
+        let with_wg = format!(
+            "{}\n{}",
+            include_str!("kernels.wgsl"),
+            include_str!("lanes_workgroup.wgsl")
+        );
+        let with_sg = format!(
+            "{}\n{}",
+            include_str!("kernels.wgsl"),
+            include_str!("lanes_subgroup.wgsl")
+        );
         let sources = [
             robot_wgsl(&one),
             robot_wgsl(&primal),
@@ -5922,31 +6267,45 @@ fn f() {
             robot_wgsl(&two_held),
             robot_wgsl(&dense),
             include_str!("kernels.wgsl").to_owned(),
+            include_str!("lanes_workgroup.wgsl").to_owned(),
+            include_str!("lanes_subgroup.wgsl").to_owned(),
             specialize_kernels(
-                include_str!("kernels.wgsl"),
-                /* frames_in_aux */ false,
-                /* use_move_mask */ false,
+                &with_wg, /* frames_in_aux */ false, /* use_move_mask */ false,
                 /* primal_stack */ false,
             )
             .into_owned(),
             specialize_kernels(
-                include_str!("kernels.wgsl"),
-                /* frames_in_aux */ false,
-                /* use_move_mask */ false,
+                &with_wg, /* frames_in_aux */ false, /* use_move_mask */ false,
                 /* primal_stack */ true,
             )
             .into_owned(),
             specialize_kernels(
-                include_str!("kernels.wgsl"),
-                /* frames_in_aux */ true,
-                /* use_move_mask */ true,
+                &with_wg, /* frames_in_aux */ true, /* use_move_mask */ true,
                 /* primal_stack */ false,
             )
             .into_owned(),
             specialize_kernels(
-                include_str!("kernels.wgsl"),
-                /* frames_in_aux */ true,
-                /* use_move_mask */ true,
+                &with_wg, /* frames_in_aux */ true, /* use_move_mask */ true,
+                /* primal_stack */ true,
+            )
+            .into_owned(),
+            specialize_kernels(
+                &with_sg, /* frames_in_aux */ false, /* use_move_mask */ false,
+                /* primal_stack */ false,
+            )
+            .into_owned(),
+            specialize_kernels(
+                &with_sg, /* frames_in_aux */ false, /* use_move_mask */ false,
+                /* primal_stack */ true,
+            )
+            .into_owned(),
+            specialize_kernels(
+                &with_sg, /* frames_in_aux */ true, /* use_move_mask */ true,
+                /* primal_stack */ false,
+            )
+            .into_owned(),
+            specialize_kernels(
+                &with_sg, /* frames_in_aux */ true, /* use_move_mask */ true,
                 /* primal_stack */ true,
             )
             .into_owned(),
@@ -6174,9 +6533,334 @@ fn f() {
         let relocked = robot
             .relock(&HashMap::from([("shoulder_pan_joint".into(), 1.2)]))
             .expect("the joint was locked");
-        let shared =
-            kernels_for(&gpu.device, &gpu.info, &gpu.built, &relocked).expect("the kernels build");
+        let shared = kernels_for(
+            &gpu.device,
+            &gpu.info,
+            &gpu.built,
+            &relocked,
+            gpu.kernels.subgroups,
+        )
+        .expect("the kernels build");
         assert!(Arc::ptr_eq(&shared, &gpu.kernels));
+    }
+
+    /// A device on `gpu` compiled with `lanes_workgroup.wgsl` and `staged` joints per round.
+    fn workgroup_device(gpu: &GpuBackend, robot: &Robot, staged: usize) -> crate::Device {
+        let built = Arc::default();
+        let kernels = kernels_staged(
+            &gpu.device,
+            &gpu.info,
+            &built,
+            robot,
+            staged,
+            /* subgroups */ false,
+        )
+        .expect("workgroup kernels build");
+        assert!(
+            !kernels.subgroups,
+            "workgroup kernels must not use subgroups"
+        );
+        crate::Device::new(Box::new(GpuBackend {
+            robot: robot.clone(),
+            kernels,
+            built,
+            buffers: RobotBuffers::new(&gpu.device, robot).expect("buffers build"),
+            lanes: Arc::new(Lanes::new(robot)),
+            ..gpu.clone()
+        }))
+    }
+
+    /// `can_use_subgroups` only admits Metal (with `COMPUTE_PIPELINE_SUBGROUP_SIZE`) and Vulkan
+    /// adapters whose subgroup widths are powers of two in `SHARED_LANES..=WORKGROUP`, refusing
+    /// DX12, GL, WebGPU, narrow widths and non-powers-of-two.
+    #[test]
+    fn subgroup_eligibility_checks_backend_and_widths() {
+        use wgpu::{Backend, DeviceType, Features};
+
+        let info_of = |backend: Backend, min: u32, max: u32| wgpu::AdapterInfo {
+            subgroup_min_size: min,
+            subgroup_max_size: max,
+            ..wgpu::AdapterInfo::new(DeviceType::DiscreteGpu, backend)
+        };
+        let sg = Features::SUBGROUP;
+        let metal_sg = Features::SUBGROUP | Features::COMPUTE_PIPELINE_SUBGROUP_SIZE;
+
+        assert!(
+            !can_use_subgroups(Features::empty(), &info_of(Backend::Vulkan, 32, 32)),
+            "adapter without Features::SUBGROUP must be refused"
+        );
+        assert!(
+            can_use_subgroups(sg, &info_of(Backend::Vulkan, 32, 32)),
+            "Vulkan Wave32 must be accepted"
+        );
+        assert!(
+            can_use_subgroups(sg, &info_of(Backend::Vulkan, 8, 64)),
+            "Vulkan 8..=64 must be accepted"
+        );
+        assert!(
+            !can_use_subgroups(sg, &info_of(Backend::Vulkan, 4, 64)),
+            "Vulkan subgroup_min_size < SHARED_LANES must be refused"
+        );
+        assert!(
+            !can_use_subgroups(sg, &info_of(Backend::Vulkan, 32, 128)),
+            "Vulkan subgroup_max_size > WORKGROUP must be refused"
+        );
+        assert!(
+            !can_use_subgroups(sg, &info_of(Backend::Vulkan, 24, 32)),
+            "non-power-of-two subgroup size must be refused"
+        );
+        assert!(
+            !can_use_subgroups(sg, &info_of(Backend::Vulkan, 64, 32)),
+            "inverted Vulkan min/max range must be refused"
+        );
+        assert!(
+            !can_use_subgroups(sg, &info_of(Backend::Metal, 4, 64)),
+            "Metal without COMPUTE_PIPELINE_SUBGROUP_SIZE must be refused"
+        );
+        assert!(
+            can_use_subgroups(metal_sg, &info_of(Backend::Metal, 4, 64)),
+            "Metal with COMPUTE_PIPELINE_SUBGROUP_SIZE and max 64 must be accepted"
+        );
+        assert!(
+            !can_use_subgroups(metal_sg, &info_of(Backend::Metal, 4, 128)),
+            "Metal with max > WORKGROUP must be refused"
+        );
+        for backend in [
+            Backend::Dx12,
+            Backend::Gl,
+            Backend::BrowserWebGpu,
+            Backend::Noop,
+        ] {
+            assert!(
+                !can_use_subgroups(metal_sg, &info_of(backend, 32, 32)),
+                "{backend:?} must be refused for subgroup lanes"
+            );
+        }
+    }
+
+    /// `lanes_subgroup.wgsl` and `lanes_workgroup.wgsl` agree on every multi-lane and
+    /// workgroup-reduction kernel (`evaluate`, `clearance`, `solve_ik` across both `ik_select`
+    /// paths, `traj_costs`, `traj_samples`, `traj_search`, `lbfgs_direction`), on register-frame
+    /// (Panda) and stored-frame (two UR5es) robots.
+    #[test]
+    fn subgroup_lanes_match_workgroup_lanes() {
+        let panda = crate::fixtures::panda();
+        let two = two_ur5es();
+        let gpu = match hardware_or_llvmpipe(&panda) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
+                eprintln!("skipping GPU: {e}");
+                return;
+            }
+            Err(e) => panic!("no GPU: {e}"),
+        };
+        if !gpu.kernels.subgroups {
+            eprintln!(
+                "skipping subgroup parity: {} does not use subgroups",
+                gpu.info.name
+            );
+            return;
+        }
+        let room = gpu.device.limits().max_compute_workgroup_storage_size;
+        let world = World::new(vec![Obstacle::cuboid(
+            Vec3::new(0.45, 0.1, 0.25),
+            Vec3::splat(0.15),
+        )]);
+        let weights = crate::CollisionWeights {
+            world: 1.0,
+            self_collision: 1.0,
+            margin: 0.05,
+            self_margin: 0.02,
+        };
+        let mut rng = crate::rng::Rng::new(19);
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let sg_panda = crate::Device::new(Box::new(gpu.clone()));
+        let sg_two = sg_panda.with_robot(&two).expect("two_ur5es");
+        for (name, robot, sg_dev) in [("panda", &panda, &sg_panda), ("two_ur5es", &two, &sg_two)] {
+            let wg_dev = workgroup_device(&gpu, robot, staged_joints(robot.dof(), room));
+            let n = robot.dof();
+            let q: Vec<f32> = (0..128)
+                .flat_map(|_| {
+                    let joints = robot.lower().iter().zip(robot.upper());
+                    joints
+                        .map(|(&lo, &hi)| rng.range(lo, hi))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let iw = vec![WorldId(0); 128];
+            let (w_sg, w_wg) = (
+                sg_dev.upload(std::slice::from_ref(&world)).expect("upload"),
+                wg_dev.upload(std::slice::from_ref(&world)).expect("upload"),
+            );
+            let e_sg = sg_dev.evaluate(&w_sg, &iw, &q, &weights).expect("eval sg");
+            let e_wg = wg_dev.evaluate(&w_wg, &iw, &q, &weights).expect("eval wg");
+            assert!(
+                e_sg.cost.iter().any(|&c| c > 0.0),
+                "{name}: need collisions"
+            );
+            assert_eq!(e_sg.world_clearance, e_wg.world_clearance, "{name}: world");
+            assert_eq!(e_sg.self_clearance, e_wg.self_clearance, "{name}: self");
+            assert!(max_diff(&e_sg.cost, &e_wg.cost) < 1e-4, "{name}: cost");
+            assert!(
+                max_diff(&e_sg.gradient, &e_wg.gradient) < 1e-4,
+                "{name}: grad"
+            );
+            assert_eq!(
+                sg_dev.clearance(&w_sg, &iw, &q, &[]).expect("clr sg"),
+                wg_dev.clearance(&w_wg, &iw, &q, &[]).expect("clr wg"),
+                "{name}: clearance"
+            );
+            let problems: Vec<crate::IkProblem> = (0..128)
+                .filter(|&i| e_sg.collision_free(i))
+                .take(8)
+                .map(|i| {
+                    let at = &q[i * n..(i + 1) * n];
+                    crate::IkProblem {
+                        targets: (0..robot.hands())
+                            .map(|h| Some(robot.ee_pose(at, Hand(h))))
+                            .collect(),
+                        ..crate::IkProblem::new(robot.ee_pose(at, Hand(0)))
+                    }
+                })
+                .collect();
+            // Cover all three `ik_select` shapes: partial workgroup (`seeds < WORKGROUP`,
+            // `kept = 1` against CPU so any ranking/tie-break bug fails), full shared-memory
+            // workgroup (`seeds == WORKGROUP`), and per-seed fallback (`seeds > WORKGROUP`).
+            let cpu_dev = crate::Device::cpu(robot).expect("cpu");
+            let w_cpu = cpu_dev
+                .upload(std::slice::from_ref(&world))
+                .expect("upload cpu");
+            for (seeds, kept) in [(16usize, 1usize), (64, 4), (96, 4)] {
+                let io = crate::IkOptions {
+                    seeds,
+                    kept,
+                    ..crate::IkOptions::default()
+                };
+                let ik_sg = crate::solve_ik(sg_dev, &w_sg, &problems, &io).expect("ik sg");
+                let ik_wg = crate::solve_ik(&wg_dev, &w_wg, &problems, &io).expect("ik wg");
+                assert!(
+                    ik_sg.success.iter().any(|&s| s),
+                    "{name} (seeds={seeds}): need solved IK"
+                );
+                assert_eq!(
+                    ik_sg.success, ik_wg.success,
+                    "{name} (seeds={seeds}): IK success"
+                );
+                assert!(
+                    max_diff(&ik_sg.q, &ik_wg.q) < 1e-4,
+                    "{name} (seeds={seeds}): IK q"
+                );
+                if seeds == 16 && name == "panda" {
+                    let ik_cpu = crate::solve_ik(&cpu_dev, &w_cpu, &problems, &io).expect("ik cpu");
+                    let cpu_ok = ik_cpu.success.iter().filter(|&&s| s).count();
+                    let gpu_ok = ik_sg.success.iter().filter(|&&s| s).count();
+                    assert!(
+                        gpu_ok + 1 >= cpu_ok && cpu_ok >= 4,
+                        "{name} (seeds=16, kept=1): shared-memory ik_select solved {gpu_ok} vs cpu {cpu_ok}"
+                    );
+                }
+            }
+        }
+        // Trajectory optimization (4 paths x 63 samples -> SHARED_LANES) with a ball blocking each
+        // straight line, calling `trajopt` directly for 4 L-BFGS iterations to cover `traj_costs`,
+        // `traj_samples`, `traj_search` and `lbfgs_direction` (including `workgroup_sum` and
+        // `workgroup_max`) on both register-frame (Panda) and stored-frame (two UR5es) robots.
+        for (name, robot, sg_dev) in [("panda", &panda, &sg_panda), ("two_ur5es", &two, &sg_two)] {
+            let wg_dev = workgroup_device(&gpu, robot, staged_joints(robot.dof(), room));
+            let n = robot.dof();
+            let start = robot.default_q();
+            let settings = crate::trajopt::PlanSettings {
+                iterations: 4,
+                ..crate::trajopt::PlanSettings::default()
+            };
+            let points = settings.control_points;
+            let mut plan_worlds = Vec::new();
+            let mut positions = Vec::new();
+            let mut attempts = 0usize;
+            while plan_worlds.len() < 4 && attempts < 128 {
+                attempts += 1;
+                let joints = robot.lower().iter().zip(robot.upper());
+                let goal: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
+                let mid: Vec<f32> = start
+                    .iter()
+                    .zip(&goal)
+                    .map(|(a, b)| 0.5 * (a + b))
+                    .collect();
+                let ball = Obstacle::sphere(robot.ee_pose(&mid, Hand(0)).position, 0.08);
+                let scene = World::new(vec![ball]);
+                let uploaded = sg_dev.upload(std::slice::from_ref(&scene)).expect("upload");
+                let clr = sg_dev
+                    .clearance(
+                        &uploaded,
+                        &[WorldId(0); 3],
+                        &[start, goal.as_slice(), mid.as_slice()].concat(),
+                        &[],
+                    )
+                    .expect("clearance");
+                let free = |c: crate::Clearance| c.world > 0.0 && c.self_collision > 0.0;
+                if free(clr[0]) && free(clr[1]) && clr[2].world < -0.01 {
+                    plan_worlds.push(scene);
+                    // Clamped cubic B-spline: 3 start points, linear interior, 3 goal points.
+                    let interior = points - 6;
+                    for p in 0..points {
+                        let t = if p < 3 {
+                            0.0
+                        } else if p >= points - 3 {
+                            1.0
+                        } else {
+                            (p - 2) as f32 / (interior + 1) as f32
+                        };
+                        for j in 0..n {
+                            positions.push(start[j] + t * (goal[j] - start[j]));
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                plan_worlds.len(),
+                4,
+                "{name}: found {}/4 straight-line-blocked trajopt problems",
+                plan_worlds.len()
+            );
+            let world_ids: Vec<WorldId> = (0..plan_worlds.len()).map(WorldId).collect();
+            let regions = vec![None; plan_worlds.len()];
+            let (w_sg, w_wg) = (
+                sg_dev.upload(&plan_worlds).expect("upload sg"),
+                wg_dev.upload(&plan_worlds).expect("upload wg"),
+            );
+            let initial = positions.clone();
+            let mut paths_sg = crate::types::JointPaths {
+                dof: n,
+                points,
+                positions: positions.clone(),
+            };
+            let mut paths_wg = crate::types::JointPaths {
+                dof: n,
+                points,
+                positions,
+            };
+            sg_dev
+                .trajopt(&w_sg, &world_ids, &regions, &mut paths_sg, &settings, None)
+                .expect("trajopt sg");
+            wg_dev
+                .trajopt(&w_wg, &world_ids, &regions, &mut paths_wg, &settings, None)
+                .expect("trajopt wg");
+            let moved = max_diff(&paths_sg.positions, &initial);
+            assert!(
+                moved > 1e-2,
+                "{name}: trajopt barely moved the paths ({moved:.2e}); traj_* kernels not exercised"
+            );
+            let diff = max_diff(&paths_sg.positions, &paths_wg.positions);
+            assert!(
+                diff < 1e-4,
+                "{name}: subgroup vs workgroup trajopt control points differ by {diff:.2e}"
+            );
+        }
     }
 
     /// No adapter the suite runs on is small enough to need rounds for a robot it holds, so they
@@ -6196,14 +6880,8 @@ fn f() {
             }
             Err(e) => panic!("no GPU: {e}"),
         };
-        let kernels = kernels_staged(&gpu.device, &gpu.info, &gpu.built, &robot, 4)
-            .expect("the kernels build");
-        assert!(!Arc::ptr_eq(&kernels, &gpu.kernels));
-        let in_rounds = crate::Device::new(Box::new(GpuBackend {
-            kernels,
-            ..gpu.clone()
-        }));
-        let in_one = crate::Device::new(Box::new(gpu));
+        let in_one = workgroup_device(&gpu, &robot, robot.dof());
+        let in_rounds = workgroup_device(&gpu, &robot, 4);
         let world = World::new(vec![Obstacle::cuboid(
             Vec3::new(0.4, 0.0, 0.3),
             Vec3::splat(0.15),
@@ -6294,7 +6972,8 @@ fn f() {
         }))
         .expect("tight-limit GPU device");
         let built = Arc::default();
-        let kernels = kernels_for(&device, &info, &built, &robot).expect("kernels build");
+        let kernels = kernels_for(&device, &info, &built, &robot, /* subgroups */ false)
+            .expect("kernels build");
         let buffers = RobotBuffers::new(&device, &robot).expect("buffers build");
         let lanes = Arc::new(Lanes::new(&robot));
         let pool = Arc::new(ThreadPoolBuilder::new().build().expect("pool builds"));
@@ -6513,14 +7192,26 @@ fn f() {
         assert_eq!(
             declared,
             [
-                "var<workgroup> grads: array<f32, WORKGROUP * STAGED>;",
                 "var<workgroup> partial: array<vec4<f32>, WORKGROUP>;",
                 "var<workgroup> reduced: vec4<f32>;",
             ]
         );
+        let wg_lanes: Vec<&str> = include_str!("lanes_workgroup.wgsl")
+            .lines()
+            .filter(|l| l.starts_with("var<workgroup>"))
+            .collect();
+        assert_eq!(
+            wg_lanes,
+            ["var<workgroup> grads: array<f32, WORKGROUP * STAGED>;"]
+        );
         let two = two_ur5es();
         let generated = [robot_wgsl(&ur5e()), robot_wgsl(&two)];
-        let elsewhere = [&generated[0], &generated[1], include_str!("grid.wgsl")];
+        let elsewhere = [
+            &generated[0],
+            &generated[1],
+            include_str!("lanes_subgroup.wgsl"),
+            include_str!("grid.wgsl"),
+        ];
         assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
         // WebGPU's baseline of 16 KiB holds 60 joints a round: a robot of 61 takes two.
         let baseline = wgpu::Limits::defaults().max_compute_workgroup_storage_size;
@@ -6547,6 +7238,120 @@ fn f() {
         let staged = two.dof();
         let room = 2 * (floats * 4 + WORKGROUP as usize * (staged * 4 + 16)) as u32;
         assert!(use_wg_frames(&two, staged, room) && !use_wg_frames(&two, staged, room - 1));
+    }
+
+    /// `ik_lanes` extends `SHARED_LANES` past `lanes_for` to `64 * spheres` on one-arm subgroup
+    /// devices (`25 * spheres` without subgroups), `25 * hands / 2 * spheres` on two-arm robots,
+    /// and falls straight to `lanes_for` for three or more arms.
+    #[test]
+    fn ik_lanes_scales_with_arms_hands_and_subgroups() {
+        let one = Robot::load(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+            ),
+            &crate::RobotOptions {
+                spheres: crate::SphereOptions {
+                    budget: Some(400),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("dense UR5e loads");
+        let s1 = one.spheres.len();
+        assert!(s1 >= 300, "dense UR5e needs >= 300 spheres, got {s1}");
+        assert_eq!(
+            ik_lanes(48 * s1, &one, /* subgroups */ true),
+            SHARED_LANES,
+            "1-arm subgroup keeps SHARED_LANES at 48 cfg/sphere"
+        );
+        assert_eq!(
+            ik_lanes(48 * s1, &one, /* subgroups */ false),
+            1,
+            "1-arm workgroup drops to 1 lane past 25 cfg/sphere"
+        );
+        assert_eq!(
+            ik_lanes(65 * s1, &one, /* subgroups */ true),
+            1,
+            "1-arm subgroup drops to 1 lane past 64 cfg/sphere"
+        );
+
+        let ur = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let one_model = one.collision_model().clone();
+        let make_arms = |n: usize, hands: usize| {
+            let parts: Vec<crate::Part> = (0..n)
+                .map(|i| crate::Part {
+                    path: ur.into(),
+                    prefix: format!("a{i}_"),
+                    base: crate::Pose::new(Vec3::new(0.0, i as f32, 0.0), Quat::IDENTITY),
+                })
+                .collect();
+            let models: Vec<_> = parts
+                .iter()
+                .map(|p| (p.prefix.as_str(), &one_model))
+                .collect();
+            Robot::assemble(
+                &parts,
+                &crate::RobotOptions {
+                    ee_links: parts
+                        .iter()
+                        .take(hands)
+                        .map(|p| format!("{}tool0", p.prefix))
+                        .collect(),
+                    collision_model: Some(crate::CollisionModel::assemble(&models)),
+                    ..Default::default()
+                },
+            )
+            .expect("multi-arm UR5e assembles")
+        };
+        let two = make_arms(2, 2);
+        let s2 = two.spheres.len();
+        assert!(
+            25 * s2 > LANE_TARGET / SHARED_LANES as usize,
+            "two-arm cutoff must exceed lanes_for (spheres={s2})"
+        );
+        assert_eq!(
+            ik_lanes(20 * s2, &two, /* subgroups */ true),
+            SHARED_LANES,
+            "2-arm 2-hand keeps SHARED_LANES at 20 cfg/sphere"
+        );
+        assert_eq!(
+            ik_lanes(26 * s2, &two, /* subgroups */ true),
+            1,
+            "2-arm 2-hand drops to 1 lane past 25 cfg/sphere"
+        );
+        let two_one = make_arms(2, 1);
+        let s21 = two_one.spheres.len();
+        assert_eq!(
+            ik_lanes(12 * s21, &two_one, /* subgroups */ true),
+            SHARED_LANES,
+            "2-arm 1-hand keeps SHARED_LANES up to 12 cfg/sphere"
+        );
+        assert_eq!(
+            ik_lanes(13 * s21, &two_one, /* subgroups */ true),
+            1,
+            "2-arm 1-hand drops to 1 lane past 12 cfg/sphere"
+        );
+        let three = make_arms(3, 3);
+        let over_lanes_for = LANE_TARGET / SHARED_LANES as usize + 64;
+        assert_eq!(
+            ik_lanes(
+                LANE_TARGET / SHARED_LANES as usize,
+                &three,
+                /* subgroups */ true
+            ),
+            SHARED_LANES,
+            "3-arm keeps SHARED_LANES within lanes_for"
+        );
+        assert_eq!(
+            ik_lanes(over_lanes_for, &three, /* subgroups */ true),
+            1,
+            "3-arm drops to 1 lane immediately past lanes_for"
+        );
     }
 
     #[test]
