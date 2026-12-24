@@ -10,6 +10,18 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- GPU collision, IK and trajectory-optimization kernels now use WGSL subgroup operations
+  (`lanes_subgroup.wgsl`) for lane and workgroup reductions on Metal and Vulkan adapters verified
+  at device creation to execute full power-of-two subgroups of 8 to 64 threads, falling back to
+  workgroup-memory barriers (`lanes_workgroup.wgsl`) elsewhere (including DX12). Also keeps
+  single-hand IK goals in registers without array pressure on multi-hand robots, ranks `ik_select`
+  in shared memory for up to 64 seeds, and retunes the GPU `ik_lanes` cutoff by arm and named-hand
+  count (64 cfg/sphere for one-arm subgroup IK, `25 * hands / 2` for two arms, and `lanes_for` for
+  three or more arms). Against 0.21.0 on an M4 Pro and a Radeon 8060S: 300-target IK on a
+  399-sphere Panda takes 19.7% and 31.5% less time (36.61 to 29.41 ms and 20.85 to 14.28 ms);
+  1,000-target Panda IK in clutter and with a grid takes 3.6–9.4% less on M4 Pro and 2.5–8.5% less
+  on Radeon; and 3–5 arm batches above 4,096 seeds take 14–61% less on M4 Pro and 19–76% less on
+  Radeon (with zero regression on two arms of 398 spheres).
 - `solve_ik` on robots whose hands share joints and have at most 12 degrees of freedom solves the
   stacked damped least-squares system in primal joint space (`Jᵀ J + λ² I`, with null-space
   collision push `λ² (Jᵀ J + λ² I)⁻¹ g`) on CPU, SIMD lanes and GPU. For two hands on a Panda
