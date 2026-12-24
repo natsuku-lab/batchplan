@@ -112,21 +112,51 @@ const IK_ITERS_PER_SUBMIT: u32 = 16;
 /// batch too small to fill the GPU takes as long as one of a batch that does.
 const IK_MOST_STEPS: u32 = 64;
 const IK_CHUNK: usize = 1 << 16;
-/// The largest buffer kept for later calls, and how many are.
-const SPARE_BYTES: u64 = 1 << 16;
+/// The largest general buffer kept for later calls, how many are, and their combined byte cap.
+/// Together with the single kept frames buffer (`KEPT_FRAMES_BYTES`), total kept memory per device
+/// stays capped at 20 MiB (`SPARE_TOTAL_BYTES` + `KEPT_FRAMES_BYTES`). In 3-round alternated A/B
+/// runs on an M4 Pro (Metal) and a Radeon 8060S (RADV) across `latency` and cluttered `trajopt`,
+/// raising the cap to 24 MiB or 80 MiB produced no measurable gain over 20 MiB.
+const SPARE_BYTES: u64 = 1 << 20;
 const SPARE_BUFFERS: usize = 64;
+const SPARE_TOTAL_BYTES: u64 = 1 << 22;
+/// Threshold below which uploaded host buffers reuse spare GPU storage via `queue.write_buffer`
+/// rather than `create_buffer_init` (output-only and staging buffers reuse up to `SPARE_BYTES`).
+const SMALL_UPLOAD_BYTES: u64 = 1 << 16;
 /// What the buffers of stored frames are made for (`aux`, where frames live there): the one kind
 /// past `SPARE_BYTES` a device keeps, one buffer of it, up to `KEPT_FRAMES_BYTES`.
 const FRAMES_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
 /// The largest frames buffer kept: the power of two above the largest of the calls where keeping
-/// one was measured to pay, `evaluate` of 8,192 configurations of two Pandas (9 MiB) and of 4,096
-/// of four UR5es (6 MiB) and of eight (12 MiB), and far below what a trajectory chunk at the
-/// binding limit asks for. Kept, they took 1.52, 1.51 and 5.43 ms on an M4 Pro where a buffer made
-/// for each call took 1.73, 1.72 and 5.76 (four rounds alternated); on a Radeon 8060S as long.
+/// one was measured to pay, `evaluate` of 8,192 configurations of two Pandas (9 MiB), `trajopt` of
+/// 256 four-seed Panda plans (13.9 MiB) and `evaluate` of 4,096 of four UR5es (6 MiB) and of eight
+/// (12 MiB), and far below what a trajectory chunk at the binding limit asks for. Kept, the
+/// evaluate calls took 1.52, 1.51 and 5.43 ms on an M4 Pro where a buffer made for each call took
+/// 1.73, 1.72 and 5.76 (four rounds alternated); on a Radeon 8060S as long.
 const KEPT_FRAMES_BYTES: u64 = 1 << 24;
+/// Upper bounds on trajectory optimization rounds per queue submission: bounded by sphere-samples
+/// (`TRAJ_SPHERE_SAMPLES_PER_SUBMIT`) so a full `TRAJ_CHUNK` (8,192 paths, 516,096 samples) of a
+/// dense robot stays far below driver watchdogs (measured single submission: 34.5 ms on 399-sphere
+/// Panda and 156.5 ms on 1,020-sphere two-UR5e on M4 Pro; 18.3 ms and 61.9 ms on Radeon 8060S,
+/// versus ~1.1-5.0 s if 32 rounds ran in one submission) while medium Panda batches coalesce up to
+/// `TRAJ_MOST_ITERS` rounds when no deadline is set (`TRAJ_ITERS_PER_SUBMIT` with a deadline).
 const TRAJ_ITERS_PER_SUBMIT: u32 = 8;
+const TRAJ_MOST_ITERS: u32 = 32;
+const TRAJ_SPHERE_SAMPLES_PER_SUBMIT: usize = 128_000_000;
 const TRAJ_CHUNK: usize = 1 << 13;
+
+/// Rounds of trajectory optimization packed into one queue submission, bounded by
+/// `TRAJ_SPHERE_SAMPLES_PER_SUBMIT` across `samples` and `spheres` so large high-sphere chunks
+/// cannot stall the GPU past driver watchdogs.
+fn traj_iters_per_submit(samples: usize, spheres: usize, has_deadline: bool) -> u32 {
+    let work = samples.saturating_mul(spheres.max(1)).max(1);
+    let most = if has_deadline {
+        TRAJ_ITERS_PER_SUBMIT
+    } else {
+        TRAJ_MOST_ITERS
+    };
+    (TRAJ_SPHERE_SAMPLES_PER_SUBMIT / work).clamp(1, most as usize) as u32
+}
 
 /// A `vec4<f32>` on the shader side.
 type Vec4 = [f32; 4];
@@ -1086,7 +1116,6 @@ fn link_world_collision(
     world_gate: f32,
     w_world: f32,
     margin: f32,
-    gradient: bool,
     lane: u32,
 ) -> LinkWorld {{
     var res = LinkWorld(0.0, FAR, vec3<f32>(0.0), vec3<f32>(0.0), false);
@@ -1151,16 +1180,91 @@ fn link_world_collision(
             let pen = pair_margin - d;
             if (pen > 0.0) {{
                 res.cost += w_world * pen * pen;
-                if (gradient) {{
-                    let f = -2.0 * w_world * pen * dg.xyz;
-                    res.f += f;
-                    res.m += cross(c, f);
-                    res.hit = true;
-                }}
+                let f = -2.0 * w_world * pen * dg.xyz;
+                res.f += f;
+                res.m += cross(c, f);
+                res.hit = true;
             }}
         }}
     }}
     return res;
+}}
+
+// Distance-only twin of `link_world_collision` for stored-frame `!gradient` calls (`clearance`,
+// `traj_costs`): keeping the scalar branch out of `link_world_collision` avoids a runtime branch
+// and extra register pressure in non-inlined MSL calls (restoring 2.3% on 1,000-target 399-sphere
+// Panda IK and cutting two-Panda trajopt by 3.6% on M4 Pro, 3 rounds alternated). Held to CPU by
+// `evaluate_matches_cpu_for_every_obstacle_kind` in tests/gpu.rs.
+fn link_world_collision_cost(
+    tile: u32,
+    node: u32,
+    range: vec2<u32>,
+    world_gate: f32,
+    w_world: f32,
+    margin: f32,
+    lane: u32,
+) -> vec2<f32> {{
+    var cost = 0.0;
+    var wmin = FAR;
+    let sl = links[node].parent >> 16u;
+    let bc = frame_bound(tile, sl);
+    let rad = links[node].bound.w;
+    let word = node >> 5u;
+    let bit = 1u << (node & 31u);
+    var have_frame = false;
+    var r = mat3x3<f32>();
+    var p = vec3<f32>(0.0);
+    for (var k = 0u; k < range.y; k++) {{
+        let o = obstacles[range.x + k];
+        let touch = u32(o.r0.w);
+        if (touch != 0u && word < world_data[touch]
+            && (world_data[touch + word + 1u] & bit) != 0u) {{
+            continue;
+        }}
+        var pair_clear = 0.0;
+        var pair_margin = margin;
+        var pair_gate = world_gate;
+        let guard_off = u32(o.r2.w);
+        if (guard_off != 0u && node < world_data[guard_off]) {{
+            let gc = bitcast<f32>(world_data[guard_off + 1u + node]);
+            if (gc < 1e20) {{
+                pair_clear = gc;
+                pair_margin = select(0.0, margin, gc > 0.0);
+                pair_gate = max(pair_margin, 0.0);
+            }}
+        }}
+        var gap = 0.0;
+        var skip = false;
+        if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+            let raw = grid_gap(o, bc, rad);
+            gap = raw - pair_clear;
+            skip = (pair_clear >= 0.0 || raw > 0.0) && gap > pair_gate;
+        }} else {{
+            gap = obstacle_distance_prim_scalar(o, bc) - rad - pair_clear;
+            skip = gap > pair_gate;
+        }}
+        if (skip) {{
+            wmin = min(wmin, gap);
+            continue;
+        }}
+        if (!have_frame) {{
+            r = frame_rot(tile, sl);
+            p = frame_pos(tile, sl);
+            have_frame = true;
+        }}
+        let first = links[node].first_sphere;
+        for (var s = first + lane; s < first + links[node].n_spheres; s += LANES) {{
+            let sp = spheres[s];
+            let c = r * sp.c.xyz + p;
+            let d = obstacle_distance_scalar(o, c) - sp.c.w - pair_clear;
+            wmin = min(wmin, d);
+            let pen = pair_margin - d;
+            if (pen > 0.0) {{
+                cost += w_world * pen * pen;
+            }}
+        }}
+    }}
+    return vec2<f32>(cost, wmin);
 }}"
             );
         } else {
@@ -1198,16 +1302,75 @@ fn link_world_collision(
             let pen = margin - d;
             if (pen > 0.0) {{
                 res.cost += w_world * pen * pen;
-                if (gradient) {{
-                    let f = -2.0 * w_world * pen * dg.xyz;
-                    res.f += f;
-                    res.m += cross(c, f);
-                    res.hit = true;
-                }}
+                let f = -2.0 * w_world * pen * dg.xyz;
+                res.f += f;
+                res.m += cross(c, f);
+                res.hit = true;
             }}
         }}
     }}
     return res;
+}}
+
+// Distance-only twin of `link_world_collision` for stored-frame `!gradient` calls (`clearance`,
+// `traj_costs`): keeping the scalar branch out of `link_world_collision` avoids a runtime branch
+// and extra register pressure in non-inlined MSL calls (restoring 2.3% on 1,000-target 399-sphere
+// Panda IK and cutting two-Panda trajopt by 3.6% on M4 Pro, 3 rounds alternated). Held to CPU by
+// `evaluate_matches_cpu_for_every_obstacle_kind` in tests/gpu.rs.
+fn link_world_collision_cost(
+    tile: u32,
+    node: u32,
+    range: vec2<u32>,
+    world_gate: f32,
+    w_world: f32,
+    margin: f32,
+    lane: u32,
+) -> vec2<f32> {{
+    var cost = 0.0;
+    var wmin = FAR;
+    let sl = links[node].parent >> 16u;
+    let bc = frame_bound(tile, sl);
+    let rad = links[node].bound.w;
+    let word = node >> 5u;
+    let bit = 1u << (node & 31u);
+    var have_frame = false;
+    var r = mat3x3<f32>();
+    var p = vec3<f32>(0.0);
+    for (var k = 0u; k < range.y; k++) {{
+        let o = obstacles[range.x + k];
+        let touch = u32(o.r0.w);
+        if (touch != 0u && word < world_data[touch]
+            && (world_data[touch + word + 1u] & bit) != 0u) {{
+            continue;
+        }}
+        var gap = 0.0;
+        if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+            gap = grid_gap(o, bc, rad);
+        }} else {{
+            gap = obstacle_distance_prim_scalar(o, bc) - rad;
+        }}
+        if (gap > world_gate) {{
+            wmin = min(wmin, gap);
+            continue;
+        }}
+        if (!have_frame) {{
+            r = frame_rot(tile, sl);
+            p = frame_pos(tile, sl);
+            have_frame = true;
+        }}
+        let first = links[node].first_sphere;
+        for (var s = first + lane; s < first + links[node].n_spheres; s += LANES) {{
+            let sp = spheres[s];
+            let c = r * sp.c.xyz + p;
+            let d = obstacle_distance_scalar(o, c) - sp.c.w;
+            wmin = min(wmin, d);
+            let pen = margin - d;
+            if (pen > 0.0) {{
+                cost += w_world * pen * pen;
+            }}
+        }}
+    }}
+    return vec2<f32>(cost, wmin);
 }}"
             );
         }
@@ -1832,13 +1995,19 @@ fn collision(
                             let _ = write!(
                                 w,
                                 r"        if (!partial_ik || ({cmask}u & moving_mask) != 0u) {{
-            let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, gradient, lane);
-            cost += lw.cost;
-            wmin = min(wmin, lw.wmin);
-            if (gradient && lw.hit) {{
-                wf_{slot} += lw.f;
-                wm_{slot} += lw.m;
-                wh_{slot} = true;
+            if (gradient) {{
+                let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, lane);
+                cost += lw.cost;
+                wmin = min(wmin, lw.wmin);
+                if (lw.hit) {{
+                    wf_{slot} += lw.f;
+                    wm_{slot} += lw.m;
+                    wh_{slot} = true;
+                }}
+            }} else {{
+                let lw = link_world_collision_cost(tile, {node}u, range, world_gate, w_world, margin, lane);
+                cost += lw.x;
+                wmin = min(wmin, lw.y);
             }}
         }}
 "
@@ -1847,13 +2016,19 @@ fn collision(
                             let _ = write!(
                                 w,
                                 r"        {{
-            let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, gradient, lane);
-            cost += lw.cost;
-            wmin = min(wmin, lw.wmin);
-            if (gradient && lw.hit) {{
-                wf_{slot} += lw.f;
-                wm_{slot} += lw.m;
-                wh_{slot} = true;
+            if (gradient) {{
+                let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, lane);
+                cost += lw.cost;
+                wmin = min(wmin, lw.wmin);
+                if (lw.hit) {{
+                    wf_{slot} += lw.f;
+                    wm_{slot} += lw.m;
+                    wh_{slot} = true;
+                }}
+            }} else {{
+                let lw = link_world_collision_cost(tile, {node}u, range, world_gate, w_world, margin, lane);
+                cost += lw.x;
+                wmin = min(wmin, lw.y);
             }}
         }}
 "
@@ -1892,8 +2067,11 @@ fn collision(
                     let raw = grid_gap(o, bc, bl.w);
                     gap = raw - pair_clear;
                     skip = (pair_clear >= 0.0 || raw > 0.0) && gap > pair_gate;
-                }} else {{
+                }} else if (gradient) {{
                     gap = obstacle_distance(o, bc).w - bl.w - pair_clear;
+                    skip = gap > pair_gate;
+                }} else {{
+                    gap = obstacle_distance_prim_scalar(o, bc) - bl.w - pair_clear;
                     skip = gap > pair_gate;
                 }}
                 if (skip) {{
@@ -1904,17 +2082,24 @@ fn collision(
                 for (var s = first + lane; s < first + links[{node}u].n_spheres; s += LANES) {{
                     let sp = spheres[s];
                     let c = rot_{node} * sp.c.xyz + pos_{node};
-                    let dg = obstacle_distance(o, c);
-                    let d = dg.w - sp.c.w - pair_clear;
-                    wmin = min(wmin, d);
-                    let pen = pair_margin - d;
-                    if (pen > 0.0) {{
-                        cost += w_world * pen * pen;
-                        if (gradient) {{
+                    if (gradient) {{
+                        let dg = obstacle_distance(o, c);
+                        let d = dg.w - sp.c.w - pair_clear;
+                        wmin = min(wmin, d);
+                        let pen = pair_margin - d;
+                        if (pen > 0.0) {{
+                            cost += w_world * pen * pen;
                             let f = -2.0 * w_world * pen * dg.xyz;
                             wf_{slot} += f;
                             wm_{slot} += cross(c, f);
                             wh_{slot} = true;
+                        }}
+                    }} else {{
+                        let d = obstacle_distance_scalar(o, c) - sp.c.w - pair_clear;
+                        wmin = min(wmin, d);
+                        let pen = pair_margin - d;
+                        if (pen > 0.0) {{
+                            cost += w_world * pen * pen;
                         }}
                     }}
                 }}
@@ -1940,8 +2125,10 @@ fn collision(
                 var gap = 0.0;
                 if (HAS_GRIDS && u32(o.center.w) == SDF) {{
                     gap = grid_gap(o, bc, bl.w);
-                }} else {{
+                }} else if (gradient) {{
                     gap = obstacle_distance(o, bc).w - bl.w;
+                }} else {{
+                    gap = obstacle_distance_prim_scalar(o, bc) - bl.w;
                 }}
                 if (gap > world_gate) {{
                     wmin = min(wmin, gap);
@@ -1951,17 +2138,24 @@ fn collision(
                 for (var s = first + lane; s < first + links[{node}u].n_spheres; s += LANES) {{
                     let sp = spheres[s];
                     let c = rot_{node} * sp.c.xyz + pos_{node};
-                    let dg = obstacle_distance(o, c);
-                    let d = dg.w - sp.c.w;
-                    wmin = min(wmin, d);
-                    let pen = margin - d;
-                    if (pen > 0.0) {{
-                        cost += w_world * pen * pen;
-                        if (gradient) {{
+                    if (gradient) {{
+                        let dg = obstacle_distance(o, c);
+                        let d = dg.w - sp.c.w;
+                        wmin = min(wmin, d);
+                        let pen = margin - d;
+                        if (pen > 0.0) {{
+                            cost += w_world * pen * pen;
                             let f = -2.0 * w_world * pen * dg.xyz;
                             wf_{slot} += f;
                             wm_{slot} += cross(c, f);
                             wh_{slot} = true;
+                        }}
+                    }} else {{
+                        let d = obstacle_distance_scalar(o, c) - sp.c.w;
+                        wmin = min(wmin, d);
+                        let pen = margin - d;
+                        if (pen > 0.0) {{
+                            cost += w_world * pen * pen;
                         }}
                     }}
                 }}
@@ -2550,7 +2744,6 @@ struct Kernels {
     layout0: wgpu::BindGroupLayout,
     ik_select: wgpu::ComputePipeline,
     traj_search: wgpu::ComputePipeline,
-    traj_grad: wgpu::ComputePipeline,
     lbfgs_direction: wgpu::ComputePipeline,
     /// The module and layout every pipeline is built from, for those built when first needed.
     module: wgpu::ShaderModule,
@@ -3460,8 +3653,8 @@ fn specialize_kernels(
     );
     replace_exact(
         &mut s,
-        "            if (going) {\n                for (var j = 0u; j < MAX_DOF; j++) {\n                    q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)\n                        + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);\n                }\n                if (at.y == 0u) {\n                    fk(at.x);\n                }\n            }",
-        "            if (going && at.y == 0u) {\n                for (var j = 0u; j < MAX_DOF; j++) {\n                    q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)\n                        + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);\n                }\n                fk(at.x);\n            }",
+        "            if (step_going) {\n                load_candidate_q(item, span, w, alpha);\n                if (at.y == 0u) {\n                    fk(at.x);\n                }\n            }",
+        "            if (step_going && at.y == 0u) {\n                load_candidate_q(item, span, w, alpha);\n                fk(at.x);\n            }",
         1,
     );
     replace_exact(
@@ -3630,7 +3823,7 @@ fn build_kernels(
         constrained: false,
         grids: false,
     };
-    let rest = ["ik_select", "traj_search", "traj_grad", "lbfgs_direction"];
+    let rest = ["ik_select", "traj_search", "lbfgs_direction"];
     let gridded = check_entries(/* grids */ true).take(if grids { 2 * COLLISION.len() } else { 0 });
     let entries = check_entries(/* grids */ false)
         .chain(rest.map(|entry| (entry, single)))
@@ -3638,8 +3831,7 @@ fn build_kernels(
     let what = "the kernels";
     let mut built = built_pipelines(device, info, &pl_main, &module, what, entries)?;
     let plain = Checks::from_built(&mut built, /* constrained */ false);
-    let (ik_select, traj_search, traj_grad, lbfgs_direction) = (
-        next_pipeline(&mut built),
+    let (ik_select, traj_search, lbfgs_direction) = (
         next_pipeline(&mut built),
         next_pipeline(&mut built),
         next_pipeline(&mut built),
@@ -3704,7 +3896,6 @@ fn build_kernels(
         layout0,
         ik_select,
         traj_search,
-        traj_grad,
         lbfgs_direction,
         module,
         layout: pl_main,
@@ -4055,32 +4246,31 @@ impl GpuBackend {
         self.kernels.checks(worlds.grids, worlds.guards)
     }
 
-    fn uniform(&self, params: &GpuParams) -> wgpu::Buffer {
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params"),
-                contents: bytemuck::bytes_of(params),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
-    }
-
-    /// A buffer of `usage` with room for `bytes`: one kept from an earlier call where a small one,
-    /// or a frames buffer up to `KEPT_FRAMES_BYTES`, fits (its contents are whatever that call
-    /// left), or a new one.
+    /// A buffer of `usage` with room for `bytes`: best-fit among those kept from earlier calls up
+    /// to `SPARE_BYTES`, or a kept frames buffer up to `KEPT_FRAMES_BYTES` (contents are whatever
+    /// the prior call left), or a new one.
     fn lend(&self, usage: wgpu::BufferUsages, bytes: u64) -> wgpu::Buffer {
         let bytes = bytes.max(16);
+        let target = bytes.next_power_of_two().max(256);
         if bytes <= SPARE_BYTES || (usage == FRAMES_USAGE && bytes <= KEPT_FRAMES_BYTES) {
             let mut spare = self.spare.lock().expect("no panic holds the spare buffers");
-            let fits = |b: &wgpu::Buffer| b.usage() == usage && b.size() >= bytes;
-            if let Some(i) = spare.iter().position(fits) {
-                return spare.swap_remove(i);
+            let best = spare
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    b.usage() == usage
+                        && b.size() >= bytes
+                        && (usage == FRAMES_USAGE || b.size() <= target * 2)
+                })
+                .min_by_key(|(_, b)| b.size())
+                .map(|(i, _)| i);
+            if let Some(i) = best {
+                // Preserve insertion order so `give_back`'s FIFO eviction drops the oldest spare
+                // rather than a newer buffer swapped into slot `i`.
+                return spare.remove(i);
             }
         }
-        let size = if bytes <= SPARE_BYTES {
-            bytes.next_power_of_two().max(256)
-        } else {
-            bytes
-        };
+        let size = if bytes <= SPARE_BYTES { target } else { bytes };
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -4089,20 +4279,43 @@ impl GpuBackend {
         })
     }
 
-    /// Keeps the small ones of `buffers`, whose work is over, for later calls, and the largest
-    /// frames buffer up to `KEPT_FRAMES_BYTES` in place of a smaller one kept.
+    /// Keeps reusable buffers up to `SPARE_BYTES` (bounded by `SPARE_BUFFERS` and
+    /// `SPARE_TOTAL_BYTES`, evicting oldest general spares first so a large spike cannot wedge the
+    /// pool), and the largest frames buffer up to `KEPT_FRAMES_BYTES`.
     fn give_back(&self, buffers: impl IntoIterator<Item = wgpu::Buffer>) {
         let mut spare = self.spare.lock().expect("no panic holds the spare buffers");
         for b in buffers {
-            if b.size() <= SPARE_BYTES {
-                if spare.len() < SPARE_BUFFERS {
-                    spare.push(b);
-                }
-            } else if b.usage() == FRAMES_USAGE && b.size() <= KEPT_FRAMES_BYTES {
-                match spare.iter().position(|kept| kept.size() > SPARE_BYTES) {
+            if b.usage() == FRAMES_USAGE && b.size() > SPARE_BYTES && b.size() <= KEPT_FRAMES_BYTES
+            {
+                match spare
+                    .iter()
+                    .position(|kept| kept.usage() == FRAMES_USAGE && kept.size() > SPARE_BYTES)
+                {
                     Some(i) if spare[i].size() < b.size() => spare[i] = b,
                     Some(_) => {}
                     None => spare.push(b),
+                }
+            } else if b.size() <= SPARE_BYTES {
+                let mut total: u64 = spare
+                    .iter()
+                    .filter(|kept| kept.size() <= SPARE_BYTES)
+                    .map(|kept| kept.size())
+                    .sum();
+                let mut count = spare
+                    .iter()
+                    .filter(|kept| kept.size() <= SPARE_BYTES)
+                    .count();
+                while total + b.size() > SPARE_TOTAL_BYTES || count >= SPARE_BUFFERS {
+                    let Some(oldest) = spare.iter().position(|kept| kept.size() <= SPARE_BYTES)
+                    else {
+                        break;
+                    };
+                    let evicted = spare.remove(oldest);
+                    total -= evicted.size();
+                    count -= 1;
+                }
+                if total + b.size() <= SPARE_TOTAL_BYTES && count < SPARE_BUFFERS {
+                    spare.push(b);
                 }
             }
         }
@@ -4183,15 +4396,6 @@ impl GpuBackend {
                 self.info.name, self.info.backend
             ))
         })
-    }
-
-    fn submit_pass(&self, f: impl FnOnce(&mut wgpu::ComputePass)) -> Result<()> {
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            f(&mut pass);
-        }
-        self.submit(enc.finish())
     }
 
     /// Blocks until the GPU has finished everything submitted so far.
@@ -4296,18 +4500,44 @@ impl GpuBackend {
         w: &CollisionWeights,
     ) -> Result<Vec<f32>> {
         let items = item_world.len();
-        let params = self.uniform(&self.params(items, w));
+        let storage_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let mut lent = Vec::new();
+        let mut lend = |usage: wgpu::BufferUsages, bytes: &[u8], room: usize| {
+            let buffer = self.lend(usage, room as u64);
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&buffer, 0, bytes);
+            }
+            lent.push(buffer.clone());
+            buffer
+        };
+        let params_val = self.params(items, w);
+        let params_bytes = bytemuck::bytes_of(&params_val);
+        let params = lend(uniform_usage, params_bytes, params_bytes.len());
         let item_world: Vec<u32> = item_world.iter().map(|w| w.0 as u32).collect();
-        let world_buf = storage(&self.device, "item world", &item_world);
-        let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
+        let small = std::mem::size_of_val(q) as u64 <= SMALL_UPLOAD_BYTES;
+        let world_buf = if small {
+            lend(storage_usage, bytemuck::cast_slice(&item_world), 4 * items)
+        } else {
+            storage(&self.device, "item world", &item_world)
+        };
+        let no_targets = lend(storage_usage, &[], 16);
         // Frames, where they live in `aux`, are written before they are read.
         let aux = if self.uses_frames() {
-            self.lend(FRAMES_USAGE, (self.frame_floats(items) * 4) as u64)
+            lend(FRAMES_USAGE, &[], self.frame_floats(items) * 4)
         } else {
-            storage::<f32>(&self.device, "unused aux", &[])
+            lend(storage_usage, &[], 16)
         };
-        let q_buf = storage(&self.device, "q", q);
-        let out = storage_zeroed(&self.device, "out", items * stride);
+        let q_buf = if small {
+            let qb: &[u8] = bytemuck::cast_slice(q);
+            lend(storage_usage, qb, qb.len())
+        } else {
+            storage(&self.device, "q", q)
+        };
+        // Every output float that is read back is written by `kernel`.
+        let out = lend(storage_usage, &[], items * stride * 4);
         let checks = self.checks_in(worlds);
         let bg = self.bind_main(&CallBuffers {
             params: &params,
@@ -4318,16 +4548,16 @@ impl GpuBackend {
             aux: &aux,
             out: &out,
         });
-        self.submit_pass(|pass| {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
             let lanes = lanes_for(items);
             pass.set_pipeline(kernel(checks.collision(lanes)));
             pass.set_bind_group(0, &bg, &[]);
-            dispatch(pass, items * lanes as usize);
-        })?;
-        let res = self.read(&out, items * stride)?;
-        if self.uses_frames() {
-            self.give_back([aux]);
+            dispatch(&mut pass, items * lanes as usize);
         }
+        let [res] = self.read_after(enc, [(&out, items * stride)])?;
+        self.give_back(lent);
         Ok(res)
     }
 }
@@ -4998,7 +5228,7 @@ impl GpuBackend {
         let storage_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        let small = std::mem::size_of_val(q) as u64 <= SPARE_BYTES;
+        let small = std::mem::size_of_val(q) as u64 <= SMALL_UPLOAD_BYTES;
         let lent = RefCell::new(Vec::new());
         let lend = |usage: wgpu::BufferUsages, bytes: &[u8], room: usize| {
             let buffer = self.lend(usage, room as u64);
@@ -5115,17 +5345,8 @@ impl GpuBackend {
         let floats = items * 2 + slots;
         let out_floats = floats + indices.len();
         let clear_floats = if has_spheres || slots > 0 { floats } else { 0 };
-        let (out, clear_out) = if small {
-            (
-                lend(storage_usage, &[], 4 * out_floats),
-                lend(storage_usage, &[], 4 * clear_floats),
-            )
-        } else {
-            (
-                storage_zeroed(&self.device, "ik errors", out_floats),
-                storage_zeroed(&self.device, "clearance", clear_floats),
-            )
-        };
+        let out = lend(storage_usage, &[], 4 * out_floats);
+        let clear_out = lend(storage_usage, &[], 4 * clear_floats);
         let active_off = if mixed { floats as u32 } else { 0 };
         if mixed {
             let bytes: &[u8] = bytemuck::cast_slice(&indices);
@@ -5405,24 +5626,58 @@ impl GpuBackend {
         if uses_frames {
             params.frames_offset = lbfgs_floats as u32;
         }
-        let params_buf = self.uniform(&params);
+        let storage_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let mut lent = Vec::new();
+        let mut lend = |usage: wgpu::BufferUsages, bytes: &[u8], room: usize| {
+            let buffer = self.lend(usage, room as u64);
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&buffer, 0, bytes);
+            }
+            lent.push(buffer.clone());
+            buffer
+        };
+        let params_bytes = bytemuck::bytes_of(&params);
+        let params_buf = lend(uniform_usage, params_bytes, params_bytes.len());
         let item_world: Vec<u32> = item_world.iter().map(|w| w.0 as u32).collect();
-        let world_buf = storage(&self.device, "item world", &item_world);
-        let constraints = storage(
-            &self.device,
-            "constraints",
-            &constraint_slots(item_region, slots),
-        );
-        let q_buf = storage(&self.device, "trajectories", traj);
-        // A buffer kept from an earlier call holds what that call left: the L-BFGS state is cleared
-        // before the first round, and the frames past it are written before they are read.
-        let aux = if uses_frames {
-            let total = lbfgs_floats + self.frame_floats(samples);
-            self.lend(FRAMES_USAGE, (total * 4) as u64)
+        let small = std::mem::size_of_val(traj) as u64 <= SMALL_UPLOAD_BYTES;
+        let world_buf = if small {
+            lend(storage_usage, bytemuck::cast_slice(&item_world), 4 * items)
+        } else {
+            storage(&self.device, "item world", &item_world)
+        };
+        let constraint_data = constraint_slots(item_region, slots);
+        let constraints =
+            if std::mem::size_of_val(constraint_data.as_slice()) as u64 <= SMALL_UPLOAD_BYTES {
+                let bytes: &[u8] = bytemuck::cast_slice(&constraint_data);
+                lend(storage_usage, bytes, bytes.len())
+            } else {
+                storage(&self.device, "constraints", &constraint_data)
+            };
+        let q_buf = if small {
+            let bytes: &[u8] = bytemuck::cast_slice(traj);
+            lend(storage_usage, bytes, bytes.len())
+        } else {
+            storage(&self.device, "trajectories", traj)
+        };
+        // Reuse a kept buffer (cleared in the first command encoder) whenever the state fits
+        // `KEPT_FRAMES_BYTES`, avoiding per-call allocation and destruction of multi-MiB scratch.
+        let aux_floats = lbfgs_floats
+            + if uses_frames {
+                self.frame_floats(samples)
+            } else {
+                0
+            };
+        let aux_bytes = (aux_floats * 4) as u64;
+        let reuse_aux = uses_frames || aux_bytes <= KEPT_FRAMES_BYTES;
+        let aux = if reuse_aux {
+            lend(FRAMES_USAGE, &[], aux_floats * 4)
         } else {
             storage_zeroed(&self.device, "L-BFGS state", lbfgs_floats)
         };
-        let out = storage::<f32>(&self.device, "unused out", &[]);
+        let out = lend(storage_usage, &[], 16);
         let bg = self.bind_main(&CallBuffers {
             params: &params_buf,
             worlds,
@@ -5434,11 +5689,14 @@ impl GpuBackend {
         });
         // The first round only prices the seeds: their directions are still zero.
         let rounds = o.iterations + 1;
+        let per_submit =
+            traj_iters_per_submit(samples, self.robot.spheres.len(), deadline.is_some());
         let mut k = 0;
+        let mut final_enc = None;
         while k < rounds {
-            let end = (k + TRAJ_ITERS_PER_SUBMIT).min(rounds);
+            let end = (k + per_submit).min(rounds);
             let mut enc = self.device.create_command_encoder(&Default::default());
-            if uses_frames && k == 0 {
+            if reuse_aux && k == 0 {
                 enc.clear_buffer(&aux, 0, Some((lbfgs_floats * 4) as u64));
             }
             {
@@ -5459,14 +5717,17 @@ impl GpuBackend {
                     }
                     pass.set_pipeline(traj_samples);
                     dispatch(&mut pass, samples * lanes as usize);
-                    pass.set_pipeline(&self.kernels.traj_grad);
-                    dispatch(&mut pass, items * (points - 6));
                     pass.set_pipeline(&self.kernels.lbfgs_direction);
                     dispatch_groups(&mut pass, items);
                 }
             }
-            self.submit(enc.finish())?;
             k = end;
+            // Fuse the final readback into the last encoder once all rounds are encoded.
+            if k == rounds {
+                final_enc = Some(enc);
+                break;
+            }
+            self.submit(enc.finish())?;
             // Waiting for the GPU is only needed to keep a deadline.
             if let Some(d) = deadline {
                 self.wait()?;
@@ -5475,10 +5736,12 @@ impl GpuBackend {
                 }
             }
         }
-        traj.copy_from_slice(&self.read(&q_buf, traj.len())?);
-        if uses_frames {
-            self.give_back([aux]);
-        }
+        let enc =
+            final_enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        self.read_into(enc, [(&q_buf, traj.len())], |[solved]: [&[f32]; 1]| {
+            traj.copy_from_slice(solved);
+        })?;
+        self.give_back(lent);
         Ok(())
     }
 }
@@ -6261,8 +6524,10 @@ fn f() {
         );
         let sources = [
             robot_wgsl(&one),
+            robot_wgsl_inner(&one, /* wg_frames */ false, /* guarded */ true),
             robot_wgsl(&primal),
             robot_wgsl(&two),
+            robot_wgsl_inner(&two, /* wg_frames */ false, /* guarded */ true),
             robot_wgsl_with(&two, /* wg_frames */ true),
             robot_wgsl(&two_held),
             robot_wgsl(&dense),
@@ -7352,6 +7617,116 @@ fn f() {
             1,
             "3-arm drops to 1 lane immediately past lanes_for"
         );
+    }
+
+    #[test]
+    fn traj_iters_per_submit_bounds_work_by_samples_and_spheres() {
+        // Medium Panda batch (256 problems x 4 seeds x 63 samples, 61 spheres): coalesces up to
+        // TRAJ_MOST_ITERS without a deadline and TRAJ_ITERS_PER_SUBMIT with one.
+        let panda_med = 1024 * 63;
+        assert_eq!(
+            traj_iters_per_submit(panda_med, 61, /* has_deadline */ false),
+            TRAJ_MOST_ITERS,
+            "medium Panda batch should coalesce to TRAJ_MOST_ITERS"
+        );
+        assert_eq!(
+            traj_iters_per_submit(panda_med, 61, /* has_deadline */ true),
+            TRAJ_ITERS_PER_SUBMIT,
+            "medium Panda batch with deadline should keep TRAJ_ITERS_PER_SUBMIT"
+        );
+        // Full TRAJ_CHUNK of high-sphere robots (399-sphere Panda, 1,020-sphere two_ur5e) scales
+        // down to 1 round per submission so one submission cannot trip driver watchdogs.
+        assert_eq!(
+            traj_iters_per_submit(TRAJ_CHUNK * 63, 399, /* has_deadline */ false),
+            1,
+            "full 399-sphere chunk must submit 1 round at a time"
+        );
+        assert_eq!(
+            traj_iters_per_submit(2048 * 63, 1020, /* has_deadline */ false),
+            1,
+            "large 1,020-sphere chunk must submit 1 round at a time"
+        );
+        assert_eq!(
+            traj_iters_per_submit(2048 * 63, 1020, /* has_deadline */ true),
+            1,
+            "deadline path must also obey the work bound on huge high-sphere chunks"
+        );
+        // Edge cases: zero samples or zero spheres never divide by zero or return zero.
+        assert_eq!(
+            traj_iters_per_submit(0, 0, /* has_deadline */ false),
+            TRAJ_MOST_ITERS,
+            "zero-work edge case must clamp cleanly"
+        );
+    }
+
+    #[test]
+    fn spare_buffer_pool_enforces_byte_cap_and_evicts_stale_entries() {
+        let robot = ur5e();
+        let gpu = match hardware_or_llvmpipe(&robot) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
+                eprintln!("skipping GPU: {e}");
+                return;
+            }
+            Err(e) => panic!("no GPU: {e}"),
+        };
+        let storage_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        // Return more than SPARE_TOTAL_BYTES of SPARE_BYTES-sized general buffers, plus a valid
+        // frames buffer and an oversized frames buffer.
+        let big: Vec<wgpu::Buffer> = (0..6)
+            .map(|_| gpu.lend(storage_usage, SPARE_BYTES))
+            .collect();
+        gpu.give_back(big);
+        let frames_ok = gpu.lend(FRAMES_USAGE, KEPT_FRAMES_BYTES);
+        let frames_over = gpu.lend(FRAMES_USAGE, KEPT_FRAMES_BYTES + 4096);
+        gpu.give_back([frames_ok, frames_over]);
+        {
+            let spare = gpu.spare.lock().expect("no panic holds spare");
+            let general: u64 = spare
+                .iter()
+                .filter(|b| b.size() <= SPARE_BYTES)
+                .map(|b| b.size())
+                .sum();
+            let frames: Vec<u64> = spare
+                .iter()
+                .filter(|b| b.size() > SPARE_BYTES)
+                .map(|b| b.size())
+                .collect();
+            assert!(
+                general <= SPARE_TOTAL_BYTES,
+                "general spares held {general} bytes > SPARE_TOTAL_BYTES ({SPARE_TOTAL_BYTES})"
+            );
+            assert_eq!(
+                frames,
+                vec![KEPT_FRAMES_BYTES],
+                "frames slot must keep only the largest buffer <= KEPT_FRAMES_BYTES"
+            );
+            assert!(
+                general + frames.iter().sum::<u64>() <= SPARE_TOTAL_BYTES + KEPT_FRAMES_BYTES,
+                "total kept memory must stay within SPARE_TOTAL_BYTES + KEPT_FRAMES_BYTES"
+            );
+        }
+        // Returning a smaller buffer when the general pool is full must evict an older entry so
+        // steady-state small calls are never wedged by an earlier large spike.
+        let extra = gpu.lend(storage_usage, SPARE_BYTES);
+        let small = gpu.lend(storage_usage, 4096);
+        gpu.give_back([small]);
+        // Pool now holds three 1 MiB buffers plus the newer 4 KiB buffer (3 MiB + 4 KiB). Lending
+        // one 1 MiB buffer and returning two triggers eviction; FIFO order must evict an older
+        // 1 MiB entry rather than reordering the newer 4 KiB buffer to the front and evicting it.
+        let b1 = gpu.lend(storage_usage, SPARE_BYTES);
+        gpu.give_back([b1, extra]);
+        let before = gpu.spare.lock().expect("no panic holds spare").len();
+        let reused = gpu.lend(storage_usage, 4096);
+        let after = gpu.spare.lock().expect("no panic holds spare").len();
+        assert_eq!(
+            after + 1,
+            before,
+            "FIFO eviction must keep the newer 4 KiB buffer when older 1 MiB entries are lent and returned"
+        );
+        gpu.give_back([reused]);
     }
 
     #[test]

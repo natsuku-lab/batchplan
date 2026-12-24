@@ -213,18 +213,22 @@ fn evaluate_matches_cpu_for_every_obstacle_kind() {
         margin: 0.02,
         self_margin: 0.0,
     };
-    let a = cpu
-        .evaluate(&cpu.upload(&worlds).unwrap(), &item_world, &q, &w)
-        .unwrap();
-    let b = gpu
-        .evaluate(&gpu.upload(&worlds).unwrap(), &item_world, &q, &w)
-        .unwrap();
+    let w_cpu = cpu.upload(&worlds).unwrap();
+    let w_gpu = gpu.upload(&worlds).unwrap();
+    let a = cpu.evaluate(&w_cpu, &item_world, &q, &w).unwrap();
+    let b = gpu.evaluate(&w_gpu, &item_world, &q, &w).unwrap();
+    let clear = gpu.clearance(&w_gpu, &item_world, &q, &[]).unwrap();
     for (kind, name) in kinds.iter().enumerate() {
-        let (mut colliding, mut worst_clearance, mut worst_grad) = (0, 0.0f32, 0.0f32);
+        let (mut colliding, mut worst_clearance, mut worst_grad, mut worst_scalar) =
+            (0, 0.0f32, 0.0f32, 0.0f32);
         for i in (kind..items).step_by(6) {
             colliding += usize::from(a.cost[i] > 0.0);
             worst_clearance =
                 worst_clearance.max((a.world_clearance[i] - b.world_clearance[i]).abs());
+            let (got, want) = (clear[i].world, a.world_clearance[i]);
+            if !(got > 0.0 && want > 0.0) {
+                worst_scalar = worst_scalar.max((got - want).abs());
+            }
             let (ga, gb) = (
                 &a.gradient[i * n..(i + 1) * n],
                 &b.gradient[i * n..(i + 1) * n],
@@ -239,15 +243,104 @@ fn evaluate_matches_cpu_for_every_obstacle_kind() {
             worst_grad = worst_grad.max(diff / norm);
         }
         eprintln!(
-            "{name}: {colliding} colliding, clearance {worst_clearance:.2e}, grad {worst_grad:.2e}"
+            "{name}: {colliding} colliding, clearance {worst_clearance:.2e}, scalar {worst_scalar:.2e}, grad {worst_grad:.2e}"
         );
         assert!(
             colliding > items / 6 / 20,
             "only {colliding} configurations touch the {name}"
         );
         assert!(
-            worst_clearance < 1e-4 && worst_grad < 1e-3,
-            "the {name} differs between devices"
+            worst_clearance < 1e-4 && worst_scalar < 1e-4 && worst_grad < 1e-3,
+            "the {name} differs between devices (eval={worst_clearance:.2e}, scalar={worst_scalar:.2e}, grad={worst_grad:.2e})"
+        );
+    }
+    // Stored-frame robot (`link_world_collision_cost` with scalar distance helpers) across all six
+    // obstacle kinds.
+    let two = common::two_pandas().unwrap();
+    let (two_gpu, two_cpu) = (gpu.with_robot(&two).unwrap(), cpu.with_robot(&two).unwrap());
+    let two_items = 2400usize;
+    let two_q: Vec<f32> = (0..two_items)
+        .flat_map(|_| common::random_q(&two, &mut rng))
+        .collect();
+    let two_wids: Vec<WorldId> = (0..two_items).map(|i| WorldId(i % 6)).collect();
+    let two_a = two_cpu
+        .evaluate(&two_cpu.upload(&worlds).unwrap(), &two_wids, &two_q, &w)
+        .unwrap();
+    let two_clear = two_gpu
+        .clearance(&two_gpu.upload(&worlds).unwrap(), &two_wids, &two_q, &[])
+        .unwrap();
+    for (kind, name) in kinds.iter().enumerate() {
+        let (mut colliding, mut worst_scalar) = (0usize, 0.0f32);
+        for i in (kind..two_items).step_by(6) {
+            let (got, want) = (two_clear[i].world, two_a.world_clearance[i]);
+            colliding += usize::from(want <= 0.0);
+            if !(got > 0.0 && want > 0.0) {
+                worst_scalar = worst_scalar.max((got - want).abs());
+            }
+        }
+        assert!(
+            colliding > two_items / 6 / 20,
+            "two_pandas: only {colliding} configurations touch the {name}"
+        );
+        assert!(
+            worst_scalar < 1e-4,
+            "two_pandas {name}: scalar clearance differs from CPU by {worst_scalar:.2e}"
+        );
+    }
+    // Guarded touches on the same stored-frame robot (`uses_frames && guarded`), exercising both
+    // positive and negative clearance guards in `link_world_collision` and
+    // `link_world_collision_cost` across primitives and SDF grids.
+    let guards = [
+        Touch {
+            clearance: Some(0.05),
+            ..Touch::new(["left_panda_hand", "left_panda_link7", "left_panda_link6"])
+        },
+        Touch {
+            clearance: Some(-0.03),
+            ..Touch::new(["right_panda_hand", "right_panda_link7", "right_panda_link6"])
+        },
+    ];
+    let guarded_worlds: Vec<World> = worlds
+        .iter()
+        .map(|world| {
+            let obs = world
+                .iter()
+                .map(|(_, o)| {
+                    let mut o = o.clone();
+                    o.touch.extend(guards.iter().cloned());
+                    o
+                })
+                .collect();
+            World::new(obs)
+        })
+        .collect();
+    let gw_cpu = two_cpu.upload(&guarded_worlds).unwrap();
+    let gw_gpu = two_gpu.upload(&guarded_worlds).unwrap();
+    let two_ga = two_cpu.evaluate(&gw_cpu, &two_wids, &two_q, &w).unwrap();
+    let two_gb = two_gpu.evaluate(&gw_gpu, &two_wids, &two_q, &w).unwrap();
+    let two_gclear = two_gpu.clearance(&gw_gpu, &two_wids, &two_q, &[]).unwrap();
+    for (kind, name) in kinds.iter().enumerate() {
+        let (mut colliding, mut changed, mut worst_eval, mut worst_scalar) =
+            (0usize, 0usize, 0.0f32, 0.0f32);
+        for i in (kind..two_items).step_by(6) {
+            let want = two_ga.world_clearance[i];
+            colliding += usize::from(want <= 0.0);
+            if (want - two_a.world_clearance[i]).abs() > 1e-3 {
+                changed += 1;
+            }
+            worst_eval = worst_eval.max((want - two_gb.world_clearance[i]).abs());
+            let got = two_gclear[i].world;
+            if !(got > 0.0 && want > 0.0) {
+                worst_scalar = worst_scalar.max((got - want).abs());
+            }
+        }
+        assert!(
+            colliding > two_items / 6 / 20 && changed > 10,
+            "two_pandas guarded {name}: colliding={colliding}, changed={changed}"
+        );
+        assert!(
+            worst_eval < 1e-4 && worst_scalar < 1e-4,
+            "two_pandas guarded {name}: eval={worst_eval:.2e}, scalar={worst_scalar:.2e}"
         );
     }
 }
