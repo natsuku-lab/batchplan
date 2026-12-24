@@ -779,13 +779,84 @@ fn fk_barrier() {{
     // either, one hand's system being a `Chol6`.
     let stacked = robot.hands_share_joints();
     let stack = if stacked { 6 * hands.len() } else { 6 };
+    // When hands share joints and the joint-space normal matrix (dof x dof) fits `<= 12`, solve
+    // `(J^T J + d^2 I)` in primal form without `stack_jac`; the null-space push reduces to
+    // `d^2 (J^T J + d^2 I)^-1 g`. Generated with constant indices so `chol` stays in registers:
+    // written as ordinary WGSL loops over `chol`, two-hand IK (`latency`, 1 to 1,000 targets,
+    // 3 alternated rounds) took 1.14-1.27x longer on an M4 Pro (1.60/1.81/3.20/13.76 ms vs
+    // 1.29/1.42/2.80/11.55 ms) and 1.93-2.39x longer on a Radeon 8060S (1.31/1.47/2.37/9.49 ms vs
+    // 0.55/0.61/1.18/4.92 ms). Omitted when false so non-primal robots compile the exact same WGSL
+    // as before.
+    let primal_stack = cpu::use_primal_stack(robot);
     let dof4 = dof.div_ceil(4);
     let _ = writeln!(
         w,
         "const STACKED: bool = {stacked};\nconst STACK: u32 = {stack}u;\nconst STACK_JAC4: u32 = {}u;\nconst STACK_CHOL: u32 = {}u;",
-        if stacked { stack * dof4 } else { 1 },
-        if stacked { stack * stack } else { 1 },
+        if stacked && !primal_stack {
+            stack * dof4
+        } else {
+            1
+        },
+        if primal_stack {
+            dof * (dof + 1) / 2
+        } else if stacked {
+            stack * stack
+        } else {
+            1
+        },
     );
+    if primal_stack {
+        w += "const PRIMAL_STACK: bool = true;\n";
+        let tri = |i: usize, j: usize| i * (i + 1) / 2 + j;
+        w += "\nfn primal_init(d2: f32) {\n";
+        for i in 0..dof {
+            for j in 0..=i {
+                let val = if i == j { "d2" } else { "0.0" };
+                let _ = writeln!(w, "    chol[{}u] = {val};", tri(i, j));
+            }
+        }
+        w += "}\n\nfn primal_add_jac() {\n";
+        for i in 0..dof {
+            for j in 0..=i {
+                let _ = writeln!(
+                    w,
+                    "    chol[{}u] += dot(jac_p[{i}u], jac_p[{j}u]) + dot(jac_o[{i}u], jac_o[{j}u]);",
+                    tri(i, j)
+                );
+            }
+        }
+        w += "}\n\nfn primal_factor() {\n";
+        for i in 0..dof {
+            for j in 0..=i {
+                let idx = tri(i, j);
+                let _ = write!(w, "    {{ var s = chol[{idx}u]");
+                for k in 0..j {
+                    let _ = write!(w, " - chol[{}u] * chol[{}u]", tri(i, k), tri(j, k));
+                }
+                if i == j {
+                    let _ = writeln!(w, "; chol[{idx}u] = 1.0 / sqrt(max(s, 1e-12)); }}");
+                } else {
+                    let _ = writeln!(w, "; chol[{idx}u] = s * chol[{}u]; }}", tri(j, j));
+                }
+            }
+        }
+        w += "}\n\nfn primal_solve(b: array<f32, MAX_DOF>) -> array<f32, MAX_DOF> {\n    var x = b;\n";
+        for i in 0..dof {
+            let _ = write!(w, "    {{ var s = x[{i}u]");
+            for k in 0..i {
+                let _ = write!(w, " - chol[{}u] * x[{k}u]", tri(i, k));
+            }
+            let _ = writeln!(w, "; x[{i}u] = s * chol[{}u]; }}", tri(i, i));
+        }
+        for i in (0..dof).rev() {
+            let _ = write!(w, "    {{ var s = x[{i}u]");
+            for k in (i + 1)..dof {
+                let _ = write!(w, " - chol[{}u] * x[{k}u]", tri(k, i));
+            }
+            let _ = writeln!(w, "; x[{i}u] = s * chol[{}u]; }}", tri(i, i));
+        }
+        w += "    return x;\n}\n";
+    }
     let cases = |w: &mut String, body: &dyn Fn(&mut String, usize)| {
         w.push_str("    switch h {\n");
         for (h, &ee) in hands.iter().enumerate().skip(1) {
@@ -3069,17 +3140,25 @@ fn kernels_staged(
     Ok(kernels)
 }
 
-/// `kernels.wgsl` as a robot whose frames are stored (`frames_in_aux`) compiles it; every other
-/// robot compiles the file as it is. Each rewrite asserts how many times its text appears, so one
-/// that stops matching fails the first build of such a robot. The rewrites stay out of the shared
-/// text because there, behind constants that fold them away for the other robots, they still cost
-/// those robots time on RADV: written into `kernels.wgsl` (against `b5f5dc4`, which is without
-/// them), they made the Panda's GPU `plan` of 16 and 256 problems from its default configuration
-/// past a ball at each hand's halfway pose (4 seeds) 1.3 to 2.1% slower on a Radeon 8060S (RADV),
-/// and its GPU `solve_ik` of 1,000 reachable targets 6.3 to 7.4% slower at the lower quartile, in
-/// two alternated rounds; on an M3 Max (Metal) they moved under 1% either way. They can go into
-/// the shared text when those two runs read the same on RADV with them there.
-fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) -> Cow<'_, str> {
+/// `kernels.wgsl` as a robot whose frames are stored (`frames_in_aux`) or whose stacked hands
+/// solve in primal form (`primal_stack`) compiles it; every other robot compiles the file with
+/// only the register-frame `collision` clearance flag added. Each rewrite asserts how many times
+/// its text appears, so one that stops matching fails the first build of such a robot. The
+/// rewrites stay out of the shared text because there, behind constants that fold them away for
+/// the other robots, they can still cost those robots time on RADV: written into `kernels.wgsl`
+/// (against `b5f5dc4`, which is without them), `frames_in_aux` made the Panda's GPU `plan` of 16
+/// and 256 problems from its default configuration past a ball at each hand's halfway pose (4
+/// seeds) 1.3 to 2.1% slower on a Radeon 8060S (RADV), and its GPU `solve_ik` of 1,000 reachable
+/// targets 6.3 to 7.4% slower at the lower quartile, in two alternated rounds; on an M3 Max
+/// (Metal) they moved under 1% either way. Keeping `primal_stack` out of shared `ik_step` leaves
+/// every non-primal robot's compiled WGSL bit-identical. They can go into the shared text when
+/// those runs read the same on RADV with them there.
+fn specialize_kernels(
+    source: &str,
+    frames_in_aux: bool,
+    use_move_mask: bool,
+    primal_stack: bool,
+) -> Cow<'_, str> {
     let replace_exact = |s: &mut String, from: &str, to: &str, expected: usize| {
         let count = s.matches(from).count();
         assert_eq!(
@@ -3089,6 +3168,115 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
         *s = s.replace(from, to);
     };
     let mut s = source.to_owned();
+    if primal_stack {
+        replace_exact(
+            &mut s,
+            "        } else if (STACKED) {\n\
+             \x20           rows = stack_system(cfg, target_base);\n\
+             \x20           var e: array<f32, STACK>;\n\
+             \x20           var r = 0u;\n\
+             \x20           for (var h = 0u; h < HANDS; h++) {\n\
+             \x20               let t = target_base + h * 4u;\n\
+             \x20               let gp = targets[t];\n\
+             \x20               if (gp.w > 0.5) {\n\
+             \x20                   let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);\n\
+             \x20                   let ep = gp.xyz - ee_pos(cfg, h);\n\
+             \x20                   let eo = rot_log(gr * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;\n\
+             \x20                   e[r] = ep.x;\n\
+             \x20                   e[r + 1u] = ep.y;\n\
+             \x20                   e[r + 2u] = ep.z;\n\
+             \x20                   e[r + 3u] = eo.x;\n\
+             \x20                   e[r + 4u] = eo.y;\n\
+             \x20                   e[r + 5u] = eo.z;\n\
+             \x20                   r += 6u;\n\
+             \x20               }\n\
+             \x20           }\n\
+             \x20           dq = stack_solve(e, rows);",
+            "        } else if (PRIMAL_STACK) {\n\
+             \x20           primal_init(P.damping * P.damping);\n\
+             \x20           for (var h = 0u; h < HANDS; h++) {\n\
+             \x20               let t = target_base + h * 4u;\n\
+             \x20               let gp = targets[t];\n\
+             \x20               if (gp.w > 0.5) {\n\
+             \x20                   let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);\n\
+             \x20                   let ep = gp.xyz - ee_pos(cfg, h);\n\
+             \x20                   let eo = rot_log(gr * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;\n\
+             \x20                   ee_jacobian(cfg, h);\n\
+             \x20                   hold_columns();\n\
+             \x20                   primal_add_jac();\n\
+             \x20                   dq = add_dof(dq, jac_t(ep, eo));\n\
+             \x20               }\n\
+             \x20           }\n\
+             \x20           primal_factor();\n\
+             \x20           dq = primal_solve(dq);",
+            1,
+        );
+        replace_exact(
+            &mut s,
+            "        if (pushes) {\n\
+             \x20           var push: array<f32, MAX_DOF>;\n\
+             \x20           if (HANDS == 1u) {\n\
+             \x20               push = null_part(last_chol);\n\
+             \x20           } else if (STACKED) {\n\
+             \x20               var g4: array<vec4<f32>, DOF4>;\n\
+             \x20               for (var k = 0u; k < DOF4; k++) {\n\
+             \x20                   let i = k * 4u;\n\
+             \x20                   var v = vec4<f32>(0.0);\n\
+             \x20                   if (i < MAX_DOF) { v.x = grad[min(i, MAX_DOF - 1u)]; }\n\
+             \x20                   if (i + 1u < MAX_DOF) { v.y = grad[min(i + 1u, MAX_DOF - 1u)]; }\n\
+             \x20                   if (i + 2u < MAX_DOF) { v.z = grad[min(i + 2u, MAX_DOF - 1u)]; }\n\
+             \x20                   if (i + 3u < MAX_DOF) { v.w = grad[min(i + 3u, MAX_DOF - 1u)]; }\n\
+             \x20                   g4[k] = v;\n\
+             \x20               }\n\
+             \x20               var jg: array<f32, STACK>;\n\
+             \x20               for (var r = 0u; r < rows; r++) {\n\
+             \x20                   var s = 0.0;\n\
+             \x20                   for (var k = 0u; k < DOF4; k++) {\n\
+             \x20                       s += dot(stack_jac[r * DOF4 + k], g4[k]);\n\
+             \x20                   }\n\
+             \x20                   jg[r] = s;\n\
+             \x20               }\n\
+             \x20               push = stack_solve(jg, rows);\n\
+             \x20           } else {\n\
+             \x20               // The last hand's system is still in jac_p, jac_o and last_chol: its part first,\n\
+             \x20               // then the others'.\n\
+             \x20               push = null_part(last_chol);\n\
+             \x20               for (var h = 0u; h < HANDS; h++) {\n\
+             \x20                   if (goal_pos[h].w > 0.5 && h != last) {\n\
+             \x20                       push = add_dof(push, null_part(hand_system(cfg, h)));\n\
+             \x20                   }\n\
+             \x20               }\n\
+             \x20           }\n\
+             \x20           for (var j = 0u; j < n; j++) {\n\
+             \x20               if (moving[j]) {\n\
+             \x20                   dq[j] -= P.collision_step * (grad[j] - push[j]);\n\
+             \x20               }\n\
+             \x20           }\n\
+             \x20       }",
+            "        if (pushes) {\n\
+             \x20           var touched = false;\n\
+             \x20           for (var j = 0u; j < n; j++) {\n\
+             \x20               if (moving[j] && grad[j] != 0.0) {\n\
+             \x20                   touched = true;\n\
+             \x20               }\n\
+             \x20           }\n\
+             \x20           if (touched) {\n\
+             \x20               var g_in: array<f32, MAX_DOF>;\n\
+             \x20               for (var j = 0u; j < n; j++) {\n\
+             \x20                   g_in[j] = select(0.0, grad[j], moving[j]);\n\
+             \x20               }\n\
+             \x20               let null_dir = primal_solve(g_in);\n\
+             \x20               let push_scale = P.collision_step * (P.damping * P.damping);\n\
+             \x20               for (var j = 0u; j < n; j++) {\n\
+             \x20                   if (moving[j]) {\n\
+             \x20                       dq[j] -= push_scale * null_dir[j];\n\
+             \x20                   }\n\
+             \x20               }\n\
+             \x20           }\n\
+             \x20       }",
+            1,
+        );
+    }
     if !frames_in_aux {
         // Register-frame `collision` takes `clearance` after `gradient`, leaving `lead` and the
         // `q`-loading loops untouched.
@@ -3219,7 +3407,13 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
 fn module_source(robot_source: &str, (dof, hands, staged): (usize, usize, usize)) -> String {
     let frames_in_aux = robot_source.contains("const FRAMES_IN_AUX: bool = true;");
     let use_move_mask = robot_source.contains("fn set_move_mask()");
-    let kernels = specialize_kernels(include_str!("kernels.wgsl"), frames_in_aux, use_move_mask);
+    let primal_stack = robot_source.contains("const PRIMAL_STACK: bool = true;");
+    let kernels = specialize_kernels(
+        include_str!("kernels.wgsl"),
+        frames_in_aux,
+        use_move_mask,
+        primal_stack,
+    );
     // Constants and shared structs are generated from their Rust definitions.
     [
         "alias Vec4 = vec4<f32>;\n",
@@ -5712,15 +5906,50 @@ fn f() {
             },
         )
         .expect("dense UR5e loads");
+        let primal = Robot::load(
+            crate::fixtures::PANDA,
+            &crate::RobotOptions {
+                ee_links: vec!["panda_hand".into(), "panda_link4".into()],
+                ..crate::fixtures::panda_options()
+            },
+        )
+        .expect("two-hand Panda loads");
         let sources = [
             robot_wgsl(&one),
+            robot_wgsl(&primal),
             robot_wgsl(&two),
             robot_wgsl_with(&two, /* wg_frames */ true),
             robot_wgsl(&two_held),
             robot_wgsl(&dense),
             include_str!("kernels.wgsl").to_owned(),
-            specialize_kernels(include_str!("kernels.wgsl"), false, false).into_owned(),
-            specialize_kernels(include_str!("kernels.wgsl"), true, true).into_owned(),
+            specialize_kernels(
+                include_str!("kernels.wgsl"),
+                /* frames_in_aux */ false,
+                /* use_move_mask */ false,
+                /* primal_stack */ false,
+            )
+            .into_owned(),
+            specialize_kernels(
+                include_str!("kernels.wgsl"),
+                /* frames_in_aux */ false,
+                /* use_move_mask */ false,
+                /* primal_stack */ true,
+            )
+            .into_owned(),
+            specialize_kernels(
+                include_str!("kernels.wgsl"),
+                /* frames_in_aux */ true,
+                /* use_move_mask */ true,
+                /* primal_stack */ false,
+            )
+            .into_owned(),
+            specialize_kernels(
+                include_str!("kernels.wgsl"),
+                /* frames_in_aux */ true,
+                /* use_move_mask */ true,
+                /* primal_stack */ true,
+            )
+            .into_owned(),
             include_str!("grid.wgsl").to_owned(),
         ];
         // A strided loop's bound, and what the function it is in may set each name in it to. An
