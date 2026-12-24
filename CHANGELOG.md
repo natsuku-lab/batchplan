@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-24
+
 ### Changed
 
 - GPU trajectory optimization, collision evaluation and buffer reuse now fuse `traj_grad` into
@@ -1819,7 +1821,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.21.1...HEAD
+[0.21.1]: https://github.com/natsuku-lab/batchplan/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/natsuku-lab/batchplan/compare/v0.20.3...v0.21.0
 [0.20.3]: https://github.com/natsuku-lab/batchplan/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/natsuku-lab/batchplan/compare/v0.20.1...v0.20.2
